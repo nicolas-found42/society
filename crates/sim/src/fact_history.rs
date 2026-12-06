@@ -64,6 +64,28 @@ struct PackedFact {
 
 const _: () = assert!(size_of::<PackedFact>() == 8);
 
+impl PackedFact {
+    const fn offsets(self) -> (u16, u16) {
+        (self.valid_at, self.invalid_at)
+    }
+}
+
+const fn pack_offset(value: u16, escape: u16) -> Option<u16> {
+    match value {
+        EXTENDED => Some(escape),
+        value if value < escape => Some(value),
+        _ => None,
+    }
+}
+
+const fn unpack_offset(value: u16, escape: u16) -> u16 {
+    if value == escape {
+        EXTENDED
+    } else {
+        value
+    }
+}
+
 /// Two text symbols and two date offsets in the original field order.
 #[derive(Clone, Copy, Debug)]
 struct CompactFact([u16; 3]);
@@ -72,15 +94,11 @@ const _: () = assert!(size_of::<CompactFact>() == 6);
 
 impl CompactFact {
     fn pack(fact: PackedFact) -> Option<Self> {
-        let offset = |value| match value {
-            EXTENDED => Some(COMPACT_ESCAPE),
-            value if value < COMPACT_ESCAPE => Some(value),
-            _ => None,
-        };
         let bits = u64::from(fact.subject)
             | (u64::from(fact.text) << SYMBOL_BITS)
-            | (u64::from(offset(fact.valid_at)?) << (2 * SYMBOL_BITS))
-            | (u64::from(offset(fact.invalid_at)?) << (2 * SYMBOL_BITS + DATE_BITS));
+            | (u64::from(pack_offset(fact.valid_at, COMPACT_ESCAPE)?) << (2 * SYMBOL_BITS))
+            | (u64::from(pack_offset(fact.invalid_at, COMPACT_ESCAPE)?)
+                << (2 * SYMBOL_BITS + DATE_BITS));
         Some(Self([
             bits as u16,
             (bits >> 16) as u16,
@@ -91,14 +109,8 @@ impl CompactFact {
     fn unpack(self) -> PackedFact {
         let [low, middle, high] = self.0;
         let bits = u64::from(low) | (u64::from(middle) << 16) | (u64::from(high) << 32);
-        let offset = |shift| {
-            let value = ((bits >> shift) as u16) & COMPACT_ESCAPE;
-            if value == COMPACT_ESCAPE {
-                EXTENDED
-            } else {
-                value
-            }
-        };
+        let offset =
+            |shift| unpack_offset(((bits >> shift) as u16) & COMPACT_ESCAPE, COMPACT_ESCAPE);
         PackedFact {
             subject: (bits & SYMBOL_MASK) as u16,
             text: ((bits >> SYMBOL_BITS) & SYMBOL_MASK) as u16,
@@ -108,8 +120,94 @@ impl CompactFact {
     }
 }
 
+// Each word stores 10 text bits, 10 valid-offset bits and 12 invalid-offset
+// bits. A separate column holds two four-bit subject indices per byte.
+const DENSE_TEXT_BITS: u32 = 10;
+const DENSE_TEXT_MASK: u32 = (1 << DENSE_TEXT_BITS) - 1;
+const DENSE_VALID_ESCAPE: u16 = (1 << 10) - 1;
+const DENSE_INVALID_SHIFT: u32 = DENSE_TEXT_BITS + 10;
+const DENSE_INVALID_ESCAPE: u16 = (1 << 12) - 1;
+const SUBJECT_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct DenseFact(u32);
+
+impl DenseFact {
+    fn pack(fact: PackedFact) -> Option<Self> {
+        let text = u32::from(fact.text);
+        if text > DENSE_TEXT_MASK {
+            return None;
+        }
+        let valid = u32::from(pack_offset(fact.valid_at, DENSE_VALID_ESCAPE)?);
+        let invalid = u32::from(pack_offset(fact.invalid_at, DENSE_INVALID_ESCAPE)?);
+        Some(Self(
+            text | (valid << DENSE_TEXT_BITS) | (invalid << DENSE_INVALID_SHIFT),
+        ))
+    }
+
+    const fn offsets(self) -> (u16, u16) {
+        (
+            unpack_offset(
+                (self.0 >> DENSE_TEXT_BITS) as u16 & DENSE_VALID_ESCAPE,
+                DENSE_VALID_ESCAPE,
+            ),
+            unpack_offset((self.0 >> DENSE_INVALID_SHIFT) as u16, DENSE_INVALID_ESCAPE),
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DenseFactBlock {
+    rows: Box<[DenseFact]>,
+    subjects: Box<[u8; BLOCK / 2]>,
+    subject_symbols: Box<[u16]>,
+}
+
+impl DenseFactBlock {
+    fn pack(facts: &[PackedFact]) -> Option<Self> {
+        let mut rows = Vec::with_capacity(BLOCK);
+        let mut subjects = Box::new([0_u8; BLOCK / 2]);
+        let mut symbols = [u8::MAX; 2 * BLOCK];
+        let mut subject_symbols = Vec::new();
+        for (index, &fact) in facts.iter().enumerate() {
+            rows.push(DenseFact::pack(fact)?);
+            let symbol = &mut symbols[usize::from(fact.subject)];
+            if *symbol == u8::MAX {
+                if subject_symbols.len() == SUBJECT_SLOTS {
+                    return None;
+                }
+                *symbol = subject_symbols.len() as u8;
+                subject_symbols.push(fact.subject);
+            }
+            subjects[index / 2] |= *symbol << (4 * (index % 2));
+        }
+        Some(Self {
+            rows: rows.into_boxed_slice(),
+            subjects,
+            subject_symbols: subject_symbols.into_boxed_slice(),
+        })
+    }
+
+    fn subject(&self, offset: usize) -> u16 {
+        let symbol = (self.subjects[offset / 2] >> (4 * (offset % 2))) & 15;
+        self.subject_symbols[usize::from(symbol)]
+    }
+
+    fn at(&self, offset: usize) -> PackedFact {
+        let row = self.rows[offset];
+        let (valid_at, invalid_at) = row.offsets();
+        PackedFact {
+            subject: self.subject(offset),
+            text: (row.0 & DENSE_TEXT_MASK) as u16,
+            valid_at,
+            invalid_at,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum FactBlock {
+    Dense(DenseFactBlock),
     Compact(Box<[CompactFact]>),
     Wide(Box<[PackedFact]>),
 }
@@ -117,6 +215,13 @@ enum FactBlock {
 impl FactBlock {
     fn seal(rows: Vec<PackedFact>) -> Self {
         debug_assert_eq!(rows.len(), BLOCK);
+        if let Some(dense) = DenseFactBlock::pack(&rows) {
+            return Self::Dense(dense);
+        }
+        Self::seal_compact(rows)
+    }
+
+    fn seal_compact(rows: Vec<PackedFact>) -> Self {
         let mut compact = Vec::with_capacity(BLOCK);
         for &row in &rows {
             let Some(row) = CompactFact::pack(row) else {
@@ -129,13 +234,24 @@ impl FactBlock {
 
     fn at(&self, offset: usize) -> PackedFact {
         match self {
+            Self::Dense(block) => block.at(offset),
             Self::Compact(rows) => rows[offset].unpack(),
             Self::Wide(rows) => rows[offset],
         }
     }
 
-    fn replace(&mut self, index: usize, fact: PackedFact) {
+    fn replace_dates(&mut self, index: usize, fact: PackedFact) {
         match self {
+            Self::Dense(block) => {
+                debug_assert_eq!(block.subject(index), fact.subject);
+                if let Some(row) = DenseFact::pack(fact) {
+                    block.rows[index] = row;
+                } else {
+                    let mut rows: Vec<_> = (0..BLOCK).map(|offset| block.at(offset)).collect();
+                    rows[index] = fact;
+                    *self = Self::seal_compact(rows);
+                }
+            },
             Self::Compact(rows) => {
                 if let Some(compact) = CompactFact::pack(fact) {
                     rows[index] = compact;
@@ -187,21 +303,31 @@ impl FactHistory {
             .map_or_else(|| self.active[offset], |block| block.at(offset))
     }
 
-    fn dates(&self, index: usize, fact: PackedFact) -> Dates {
-        if fact.valid_at == EXTENDED {
+    fn dates(&self, index: usize, (valid_at, invalid_at): (u16, u16)) -> Dates {
+        if valid_at == EXTENDED {
             self.extended[&index]
         } else {
             let base = self.date_bases[index / DATE_BLOCK];
             Dates {
-                valid: base + u64::from(fact.valid_at),
-                invalid: if fact.invalid_at == EXTENDED {
+                valid: base + u64::from(valid_at),
+                invalid: if invalid_at == EXTENDED {
                     None
                 } else {
-                    Some(base + u64::from(fact.invalid_at))
+                    Some(base + u64::from(invalid_at))
                 },
                 expired: None,
             }
         }
+    }
+
+    fn dates_at(&self, index: usize) -> Dates {
+        let offset = index % BLOCK;
+        let offsets = match self.sealed.get(index / BLOCK) {
+            Some(FactBlock::Dense(block)) => block.rows[offset].offsets(),
+            Some(block) => block.at(offset).offsets(),
+            None => self.active[offset].offsets(),
+        };
+        self.dates(index, offsets)
     }
 
     pub fn push(&mut self, fact: Fact) {
@@ -285,12 +411,12 @@ impl FactHistory {
     }
 
     pub(crate) fn invalid_at(&self, index: usize) -> Option<u64> {
-        self.dates(index, self.row_at(index)).invalid
+        self.dates_at(index).invalid
     }
 
     pub(crate) fn set_invalid_at(&mut self, index: usize, invalid_at: Option<u64>) {
         let mut fact = self.row_at(index);
-        let mut dates = self.dates(index, fact);
+        let mut dates = self.dates(index, fact.offsets());
         dates.invalid = invalid_at;
         (fact.valid_at, fact.invalid_at) = Self::encode_dates(
             &mut self.extended,
@@ -301,14 +427,14 @@ impl FactHistory {
         );
         let offset = index % BLOCK;
         if let Some(block) = self.sealed.get_mut(index / BLOCK) {
-            block.replace(offset, fact);
+            block.replace_dates(offset, fact);
         } else {
             self.active[offset] = fact;
         }
     }
 
     pub(crate) fn live_offsets(&self, tick: u64) -> impl Iterator<Item = usize> + '_ {
-        (0..self.len()).filter(move |&index| self.dates(index, self.row_at(index)).live(tick))
+        (0..self.len()).filter(move |&index| self.dates_at(index).live(tick))
     }
 
     #[must_use]
@@ -320,7 +446,7 @@ impl FactHistory {
     }
 
     fn view(&self, index: usize, fact: PackedFact) -> Fact<&HistoryText> {
-        let dates = self.dates(index, fact);
+        let dates = self.dates(index, fact.offsets());
         let texts = self.text.at(index);
         Fact {
             id: self
@@ -661,5 +787,87 @@ mod tests {
         assert_eq!(boundary.next().unwrap().id, ordinal_id(BLOCK - 2));
         assert_eq!(boundary.next_back().unwrap().valid_at, first_wide);
         assert_eq!(boundary.len(), 2);
+    }
+
+    #[test]
+    fn dense_facts_preserve_both_subject_indices_and_promote_on_late_edits() {
+        let base = 1_000;
+        let mut original: Vec<_> = (0..=2 * BLOCK)
+            .map(|index| Fact {
+                id: ordinal_id(index),
+                subject: format!("subject {}", index % SUBJECT_SLOTS).into(),
+                text: format!("text {}", index % 23).into(),
+                valid_at: base,
+                invalid_at: None,
+                expired_at: None,
+                confidence: COMMON_CONFIDENCE,
+            })
+            .collect();
+        original[BLOCK - 1].valid_at = base + u64::from(DENSE_VALID_ESCAPE) - 1;
+        original[BLOCK - 1].invalid_at = Some(base + u64::from(DENSE_INVALID_ESCAPE) - 1);
+        let mut history = FactHistory::default();
+        history.extend(original.iter().cloned());
+        let assert_history = |history: &FactHistory, original: &[Fact]| {
+            let expected = serde_json::to_vec(original).unwrap();
+            assert_eq!(serde_json::to_vec(history).unwrap(), expected);
+            for tick in [base - 1, base, base + 4_095, u64::MAX] {
+                assert!(history.live_offsets(tick).eq(original
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, fact)| fact.live(tick).then_some(index))));
+            }
+        };
+        assert!(matches!(
+            &history.sealed[..],
+            [FactBlock::Dense(_), FactBlock::Dense(_)]
+        ));
+        assert_history(&history, &original);
+
+        // The absolute-date table can still be used from a dense block.
+        history.set_invalid_at(1, Some(u64::MAX));
+        original[1].invalid_at = Some(u64::MAX);
+        assert!(matches!(history.sealed[0], FactBlock::Dense(_)));
+        assert_history(&history, &original);
+
+        let compact_date = Some(base + u64::from(DENSE_INVALID_ESCAPE));
+        history.set_invalid_at(1, compact_date);
+        original[1].invalid_at = compact_date;
+        assert!(matches!(history.sealed[0], FactBlock::Compact(_)));
+        assert_history(&history, &original);
+
+        let wide_date = Some(base + u64::from(COMPACT_ESCAPE));
+        history.set_invalid_at(BLOCK + 1, wide_date);
+        original[BLOCK + 1].invalid_at = wide_date;
+        assert!(matches!(history.sealed[1], FactBlock::Wide(_)));
+        assert_history(&history, &original);
+    }
+
+    #[test]
+    fn dense_facts_reject_large_text_symbols_subject_tables_and_valid_offsets() {
+        let fitting = PackedFact {
+            subject: 0,
+            text: DENSE_TEXT_MASK as u16,
+            valid_at: DENSE_VALID_ESCAPE - 1,
+            invalid_at: EXTENDED,
+        };
+        assert!(DenseFact::pack(fitting).is_some());
+        assert!(DenseFact::pack(PackedFact {
+            text: fitting.text + 1,
+            ..fitting
+        })
+        .is_none());
+        assert!(DenseFact::pack(PackedFact {
+            valid_at: DENSE_VALID_ESCAPE,
+            ..fitting
+        })
+        .is_none());
+        let mut many_subjects = vec![fitting; BLOCK];
+        for (subject, row) in many_subjects.iter_mut().take(SUBJECT_SLOTS + 1).enumerate() {
+            row.subject = subject as u16;
+        }
+        assert!(matches!(
+            FactBlock::seal(many_subjects),
+            FactBlock::Compact(_)
+        ));
     }
 }
