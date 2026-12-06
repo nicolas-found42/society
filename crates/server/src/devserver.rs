@@ -753,19 +753,22 @@ struct LogQuery {
     filter: crate::diagnostics::Filter,
 }
 
-#[allow(
-    clippy::significant_drop_tightening,
-    reason = "the run lock is held while the in-memory tail is merged on purpose"
-)]
-async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Json<Value> {
-    let since = q.since_turn.unwrap_or(0);
-    let limit = q.limit.unwrap_or(20);
-    let merge_live = q.filter.is_empty();
-    let save_path = s.save_path.clone();
-    let evidence = scan_diagnostics(move || {
-        crate::diagnostics::query_journal(&save_path, since, limit, &q.filter)
+async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Response {
+    use crate::telemetry::OPERATION;
+
+    let operation = OPERATION.try_with(Clone::clone).ok();
+    let bytes = scan_diagnostics(move || {
+        let read = || encode_log(&s, &q);
+        operation.map_or_else(read, |operation| OPERATION.sync_scope(operation, read))
     })
     .await;
+    json_response(bytes)
+}
+
+fn encode_log(s: &AppState, q: &LogQuery) -> Vec<u8> {
+    let since = q.since_turn.unwrap_or(0);
+    let limit = q.limit.unwrap_or(20);
+    let evidence = crate::diagnostics::query_journal(&s.save_path, since, limit, &q.filter);
     let world = s.telemetry.context().world_id;
     // Only the current world's rows can have a live counterpart in `run`.
     // Membership, not the newest turn, decides what to merge: a sink that fails
@@ -785,18 +788,11 @@ async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Json<
         truncated: journal_truncated,
         files_read,
     } = evidence;
-    let mut rows: Vec<turn::TurnRecord> = Vec::with_capacity(entries.len());
-    let mut envelopes: Vec<Value> = Vec::with_capacity(entries.len());
-    let mut mine: Vec<bool> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        mine.push(entry.context.world_id == world);
-        envelopes.push(journal_envelope(&entry));
-        rows.push(entry.record);
-    }
+    let mut rows: Vec<_> = entries.iter().map(LogRow::Journal).collect();
     // Time and identity filters cannot be applied to a memory-only row, so they
     // exclude the merge rather than silently ignoring it.
-    if merge_live {
-        let run = s.run.lock().await;
+    if q.filter.is_empty() {
+        let run = s.run.blocking_lock();
         for record in run.iter() {
             if record.turn < since || durable.contains(&record.turn) {
                 continue;
@@ -809,35 +805,90 @@ async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Json<
             }
             // Insert before the first later row of this incarnation, or append,
             // so both a boundary turn and an interior gap keep the read order.
-            let at = (0..rows.len())
-                .find(|i| mine[*i] && rows[*i].turn > record.turn)
+            let at = rows
+                .iter()
+                .position(|row| row.belongs_to(&world) && row.record().turn > record.turn)
                 .unwrap_or(rows.len());
-            rows.insert(at, record.as_ref().clone());
-            envelopes.insert(at, Value::Null);
-            mine.insert(at, true);
+            rows.insert(at, LogRow::Live(Arc::clone(record)));
         }
     }
     let dropped = rows.len().saturating_sub(limit);
     if dropped > 0 {
         rows.drain(..dropped);
-        envelopes.drain(..dropped);
     }
-    let from_memory = envelopes.iter().filter(|e| e.is_null()).count();
+    let from_memory = rows.iter().filter(|r| matches!(r, LogRow::Live(_))).count();
     let from_journal = rows.len() - from_memory;
     let truncated = journal_truncated || dropped > 0;
-    Json(json!({
+    let Value::Object(fields) = json!({
         "turns": rows.len(),
         "memory_cap": crate::TURN_LOG_CAP,
         "from_memory": from_memory,
         "from_journal": from_journal,
-        "rows": rows,
-        "envelopes": envelopes,
+        "rows": null,
+        "envelopes": null,
         "envelope_scope": "one per row: the durable envelope, or null for a turn held only in memory",
         "evidence": {"corrupt_lines": corrupt_lines, "read_errors": read_errors,
             "head_missing": head_missing, "truncated": truncated, "files_read": files_read},
         "order": "append order; most recent matching tail",
         "telemetry": s.telemetry.status(),
-    }))
+    }) else {
+        unreachable!("the log reply has named fields");
+    };
+    serde_json::to_vec(&LogReply { fields, rows }).expect("the log reply serializes")
+}
+
+enum LogRow<'a> {
+    Journal(&'a crate::diagnostics::JournalEntry),
+    Live(Arc<turn::TurnRecord>),
+}
+
+impl LogRow<'_> {
+    fn belongs_to(&self, world: &str) -> bool {
+        match self {
+            Self::Journal(entry) => entry.context.world_id == world,
+            Self::Live(_) => true,
+        }
+    }
+
+    fn record(&self) -> &turn::TurnRecord {
+        match self {
+            Self::Journal(entry) => &entry.record,
+            Self::Live(record) => record,
+        }
+    }
+
+    fn envelope(&self) -> Value {
+        match self {
+            Self::Journal(entry) => journal_envelope(entry),
+            Self::Live(_) => Value::Null,
+        }
+    }
+}
+
+struct LogReply<'a> {
+    fields: serde_json::Map<String, Value>,
+    rows: Vec<LogRow<'a>>,
+}
+
+impl Serialize for LogReply<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
+        for (key, value) in &self.fields {
+            match key.as_str() {
+                "rows" => map.serialize_entry(
+                    key,
+                    &JsonRows(self.rows.iter().map(|row| RecordValue(row.record()))),
+                ),
+                "envelopes" => {
+                    map.serialize_entry(key, &JsonRows(self.rows.iter().map(LogRow::envelope)))
+                },
+                _ => map.serialize_entry(key, value),
+            }?;
+        }
+        map.end()
+    }
 }
 
 /// The durable envelope around one turn record, without the record itself.
@@ -967,7 +1018,10 @@ impl Serialize for TurnReply<'_> {
         let mut map = serializer.serialize_map(Some(self.fields.len()))?;
         for (key, value) in &self.fields {
             if key == "records" {
-                map.serialize_entry(key, &TurnReplyRecords(self.records))?;
+                map.serialize_entry(
+                    key,
+                    &JsonRows(self.records.iter().map(|record| RecordValue(record))),
+                )?;
             } else {
                 map.serialize_entry(key, value)?;
             }
@@ -976,20 +1030,27 @@ impl Serialize for TurnReply<'_> {
     }
 }
 
-struct TurnReplyRecords<'a>(&'a [Arc<turn::TurnRecord>]);
+struct JsonRows<I>(I);
 
-impl Serialize for TurnReplyRecords<'_> {
+impl<I: Clone + Iterator> Serialize for JsonRows<I>
+where
+    I::Item: Serialize,
+{
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{Error as _, SerializeSeq as _};
+        serializer.collect_seq(self.0.clone())
+    }
+}
 
+struct RecordValue<'a>(&'a turn::TurnRecord);
+
+impl Serialize for RecordValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
         // The prior JSON response went through Value, including its float
         // representation and map order. Retain only one such tree at a time.
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for record in self.0 {
-            let row = serde_json::to_value(record.as_ref()).map_err(S::Error::custom)?;
-            seq.serialize_element(&row)?;
-        }
-        seq.end()
+        serde_json::to_value(self.0)
+            .map_err(S::Error::custom)?
+            .serialize(serializer)
     }
 }
 
@@ -2263,16 +2324,7 @@ mod tests {
             .unwrap();
         s.record([missed.clone()]).await;
         drop(w);
-        let body = log_tail(
-            State(s.clone()),
-            Query(LogQuery {
-                since_turn: None,
-                limit: Some(10),
-                filter: crate::diagnostics::Filter::default(),
-            }),
-        )
-        .await
-        .0;
+        let body = log_body(&s, None, 10).await;
         assert_eq!(body["turns"], 2, "{body}");
         assert_eq!(body["from_memory"], 1, "{body}");
         assert_eq!(body["from_journal"], 1, "{body}");
@@ -2283,11 +2335,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    async fn log_body(s: &AppState, since_turn: Option<u64>, limit: usize) -> Value {
+        let response = log_tail(
+            State(s.clone()),
+            Query(LogQuery {
+                since_turn,
+                limit: Some(limit),
+                filter: crate::diagnostics::Filter::default(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     async fn step_once(s: &AppState) {
         let response = run_turns(State(s.clone()), None, Json(TurnRequest { turns: Some(1) }))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn log_reply_keeps_legacy_bytes_for_mixed_rows_and_operation_context() {
+        let (s, root) = test_state("log-wire-bytes");
+        step_once(&s).await;
+        let durable = crate::diagnostics::scan_journal(&s.save_path, 0, 10)
+            .entries
+            .pop()
+            .unwrap();
+        let mut live = turn::step(&mut *s.world.lock().await).unwrap();
+        live.agents[0].factors = vec![("signed".into(), -0.0), ("rounded".into(), 0.7)];
+        s.record([live.clone()]).await;
+        crate::telemetry::OPERATION
+            .scope("log-wire-operation".into(), async {
+                let legacy = json!({
+                    "turns": 2,
+                    "memory_cap": crate::TURN_LOG_CAP,
+                    "from_memory": 1,
+                    "from_journal": 1,
+                    "rows": [durable.record, live],
+                    "envelopes": [journal_envelope(&durable), Value::Null],
+                    "envelope_scope": "one per row: the durable envelope, or null for a turn held only in memory",
+                    "evidence": {"corrupt_lines": 0, "read_errors": 0,
+                        "head_missing": false, "truncated": false, "files_read": 1},
+                    "order": "append order; most recent matching tail",
+                    "telemetry": s.telemetry.status(),
+                });
+                let response = log_tail(State(s.clone()), Query(LogQuery {
+                    since_turn: None,
+                    limit: Some(10),
+                    filter: crate::diagnostics::Filter::default(),
+                })).await;
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                assert_eq!(bytes, serde_json::to_vec(&legacy).unwrap());
+            })
+            .await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -2304,16 +2411,7 @@ mod tests {
         step_once(&s).await;
         std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
         step_once(&s).await;
-        let body = log_tail(
-            State(s.clone()),
-            Query(LogQuery {
-                since_turn: None,
-                limit: Some(10),
-                filter: crate::diagnostics::Filter::default(),
-            }),
-        )
-        .await
-        .0;
+        let body = log_body(&s, None, 10).await;
         assert_eq!(body["turns"], 3, "{body}");
         assert_eq!(body["from_memory"], 1, "{body}");
         assert_eq!(body["from_journal"], 2, "{body}");
@@ -2336,16 +2434,7 @@ mod tests {
         step_once(&s).await;
         std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
         step_once(&s).await;
-        let body = log_tail(
-            State(s.clone()),
-            Query(LogQuery {
-                since_turn: Some(1),
-                limit: Some(10),
-                filter: crate::diagnostics::Filter::default(),
-            }),
-        )
-        .await
-        .0;
+        let body = log_body(&s, Some(1), 10).await;
         assert_eq!(body["turns"], 2, "{body}");
         assert_eq!(body["from_memory"], 1, "{body}");
         assert_eq!(body["from_journal"], 1, "{body}");
@@ -2367,16 +2456,7 @@ mod tests {
         step_once(&s).await;
         std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
         step_once(&s).await;
-        let body = log_tail(
-            State(s.clone()),
-            Query(LogQuery {
-                since_turn: None,
-                limit: Some(1),
-                filter: crate::diagnostics::Filter::default(),
-            }),
-        )
-        .await
-        .0;
+        let body = log_body(&s, None, 1).await;
         assert_eq!(body["turns"], 1, "{body}");
         assert_eq!(body["from_memory"], 0, "{body}");
         assert_eq!(body["rows"][0]["turn"], 2, "{body}");
@@ -2393,16 +2473,7 @@ mod tests {
         for _ in 0..3 {
             step_once(&s).await;
         }
-        let body = log_tail(
-            State(s.clone()),
-            Query(LogQuery {
-                since_turn: None,
-                limit: Some(1),
-                filter: crate::diagnostics::Filter::default(),
-            }),
-        )
-        .await
-        .0;
+        let body = log_body(&s, None, 1).await;
         assert_eq!(body["turns"], 1, "{body}");
         assert_eq!(body["from_memory"], 1, "{body}");
         assert_eq!(body["from_journal"], 0, "{body}");
