@@ -70,8 +70,29 @@ const _: () = assert!(size_of::<CompactEvent>() == 8);
 const MAX_LABEL_SETS: usize =
     ((size_of::<PackedEvent>() - size_of::<CompactEvent>()) * BLOCK - 1) / size_of::<EventLabels>();
 
+// Low to high: 9 label bits, 10 text bits, 5 rating bits, 8 turn bits.
+// The label table also holds kind, place and flags in their original order.
+type DenseLabels = [u16; 4];
+const DENSE_TEXT_SHIFT: u32 = 9;
+const DENSE_LABEL_MASK: u32 = (1 << DENSE_TEXT_SHIFT) - 1;
+const DENSE_TEXT_MASK: u32 = (1 << 10) - 1;
+const DENSE_RATING_SHIFT: u32 = DENSE_TEXT_SHIFT + 10;
+const DENSE_RATING_MASK: u32 = (1 << 5) - 1;
+const DENSE_TURN_SHIFT: u32 = DENSE_RATING_SHIFT + 5;
+const _: () = {
+    assert!(DENSE_TURN_SHIFT + u8::BITS == u32::BITS);
+    assert!(
+        size_of::<u32>() * BLOCK + (1 << DENSE_TEXT_SHIFT) * size_of::<DenseLabels>()
+            <= size_of::<CompactEvent>() * BLOCK
+    );
+};
+
 #[derive(Clone, Debug)]
 enum EventBlock {
+    Dense {
+        rows: Box<[u32]>,
+        labels: Box<[DenseLabels]>,
+    },
     Compact {
         rows: Box<[CompactEvent]>,
         labels: Box<[EventLabels]>,
@@ -82,6 +103,9 @@ enum EventBlock {
 impl EventBlock {
     fn seal(events: Vec<PackedEvent>) -> Self {
         debug_assert_eq!(events.len(), BLOCK);
+        if let Some(dense) = Self::seal_dense(&events) {
+            return dense;
+        }
         let mut indices = HashMap::new();
         let mut labels = Vec::new();
         let mut rows = Vec::with_capacity(BLOCK);
@@ -107,8 +131,60 @@ impl EventBlock {
         }
     }
 
+    fn seal_dense(events: &[PackedEvent]) -> Option<Self> {
+        let mut indices = HashMap::new();
+        let mut labels = Vec::new();
+        let mut rows = Vec::with_capacity(BLOCK);
+        for event in events {
+            let turn = event.metadata & u32::from(TURN_MASK);
+            let rating = (event.metadata >> RATING_SHIFT) & RATING_MASK;
+            let text = u32::from(event.text);
+            if turn > u32::from(u8::MAX) || rating > DENSE_RATING_MASK || text > DENSE_TEXT_MASK {
+                // Longer offsets and both timestamp markers retain their wider rows.
+                return None;
+            }
+            let key = [
+                event.actor,
+                event.action,
+                event.social,
+                (event.metadata >> KIND_SHIFT) as u16,
+            ];
+            let label = *indices.entry(key).or_insert_with(|| {
+                let id = labels.len() as u32;
+                labels.push(key);
+                id
+            });
+            if label > DENSE_LABEL_MASK {
+                return None;
+            }
+            rows.push(
+                label
+                    | (text << DENSE_TEXT_SHIFT)
+                    | (rating << DENSE_RATING_SHIFT)
+                    | (turn << DENSE_TURN_SHIFT),
+            );
+        }
+        Some(Self::Dense {
+            rows: rows.into_boxed_slice(),
+            labels: labels.into_boxed_slice(),
+        })
+    }
+
     fn at(&self, offset: usize) -> PackedEvent {
         match self {
+            Self::Dense { rows, labels } => {
+                let row = rows[offset];
+                let [actor, action, social, attributes] = labels[(row & DENSE_LABEL_MASK) as usize];
+                PackedEvent {
+                    actor,
+                    action,
+                    social,
+                    text: ((row >> DENSE_TEXT_SHIFT) & DENSE_TEXT_MASK) as u16,
+                    metadata: (u32::from(attributes) << KIND_SHIFT)
+                        | (((row >> DENSE_RATING_SHIFT) & DENSE_RATING_MASK) << RATING_SHIFT)
+                        | (row >> DENSE_TURN_SHIFT),
+                }
+            },
             Self::Compact { rows, labels } => {
                 let row = rows[offset];
                 let [actor, action, social] = labels[usize::from(row.labels)];
@@ -637,7 +713,7 @@ mod tests {
         let [compact, full] = history.sealed.as_slice() else {
             panic!("the two complete blocks must be sealed");
         };
-        assert!(matches!(compact, EventBlock::Compact { labels, .. } if labels.len() == 2));
+        assert!(matches!(compact, EventBlock::Dense { labels, .. } if labels.len() == 2));
         assert!(matches!(full, EventBlock::Full(rows) if rows.len() == BLOCK));
         assert_eq!(history.active.len(), 1);
         assert_eq!(serde_json::to_vec(&history.clone()).unwrap(), plain_json);
@@ -654,5 +730,40 @@ mod tests {
             history.last().unwrap().intensity.unwrap().to_bits(),
             (-0.0_f32).to_bits()
         );
+    }
+
+    #[test]
+    fn dense_event_rows_exactly_preserve_limits_and_widen_on_overflow() {
+        let seal = |label_count, text, rating: u32, turn| {
+            let expected = (0xdab << KIND_SHIFT) | (rating << RATING_SHIFT) | turn;
+            let rows = (0..BLOCK)
+                .map(|i| PackedEvent {
+                    actor: (i % label_count) as u16,
+                    action: 123,
+                    social: NO_TEXT,
+                    text,
+                    metadata: expected,
+                })
+                .collect();
+            let block = EventBlock::seal(rows);
+            for i in [0, label_count - 1, BLOCK - 1] {
+                let row = block.at(i);
+                assert_eq!(row.actor as usize, i % label_count);
+                assert_eq!((row.action, row.social, row.text), (123, NO_TEXT, text));
+                assert_eq!(row.metadata, expected);
+            }
+            block
+        };
+        assert!(matches!(seal(512, 1023, 31, 255), EventBlock::Dense { .. }));
+        for block in [
+            seal(513, 1023, 31, 255),
+            seal(512, 1024, 31, 255),
+            seal(512, 1023, 32, 255),
+            seal(512, 1023, 31, 256),
+            seal(512, 1023, 31, u32::from(MEDIUM_TURN)),
+            seal(512, 1023, 31, u32::from(WIDE_TURN)),
+        ] {
+            assert!(matches!(block, EventBlock::Compact { .. }));
+        }
     }
 }
