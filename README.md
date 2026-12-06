@@ -243,6 +243,9 @@ and [Swedish mortality records](https://share.scb.se/OV9993/Data/Historisk%20sta
 as reference points. [Historical London](https://www.campop.geog.cam.ac.uk/research/projects/earlymodernlondon/)
 illustrates how migration can contribute to urban growth. The surrounding
 region supplies an annual quota without tracking its population individually.
+Small villages occasionally receive individual workers through that quota.
+An unmet grain ration can keep births lower for a year after provisions
+recover. Grain delivered before rationing can prevent the shortfall.
 An existing save uses these rules when its next ward census runs.
 
 To reach both targets headlessly and save the first qualifying turn in a

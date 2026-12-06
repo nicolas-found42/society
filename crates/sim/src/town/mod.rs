@@ -2,7 +2,7 @@
 //! annual census updates their age groups and assigns local labor in batches.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU8};
 
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +126,8 @@ struct Stores {
     grain: u32,
     water: u32,
     timber: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grain_shortfall_pct: Option<NonZeroU8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -356,6 +358,12 @@ impl Ward {
     }
 
     fn ration(&mut self, year: u64, rng: &mut Rng) -> (u64, u32) {
+        let grain_short = self.residents.saturating_sub(self.stores.grain);
+        self.stores.grain_shortfall_pct = if grain_short == 0 {
+            None
+        } else {
+            NonZeroU8::new((u64::from(grain_short) * 100 / u64::from(self.residents)) as u8)
+        };
         let supplied = self.stores.grain.min(self.stores.water).min(self.residents);
         let short = self.residents - supplied;
         self.stores.grain = self.stores.grain.saturating_sub(self.residents);
@@ -477,6 +485,7 @@ impl Ward {
         next_resident: &mut u64,
         rng: &mut Rng,
     ) -> Census {
+        let prior_grain_shortfall = self.stores.grain_shortfall_pct;
         let (hunger_deaths, shortfall) = self.ration(year, rng);
         let departures = self.depart(year, shortfall, rng);
         self.build(builders * 2, year);
@@ -486,8 +495,13 @@ impl Ward {
         let headroom = capacity.housing().saturating_sub(self.residents);
         let reserve = self.residents.div_ceil(4).max(1);
         let security = supply.min(reserve) * RATE_SCALE / reserve;
+        // Allow household plans to recover for one census after a grain gap.
+        // A wholly unmet ration reduces the next year's birth rate by a quarter.
+        let fertility_security = prior_grain_shortfall.map_or(security, |gap| {
+            security * (RATE_SCALE - u32::from(gap.get().min(100)) * 25) / RATE_SCALE
+        });
         let births = self
-            .potential_births(year, security, rng)
+            .potential_births(year, fertility_security, rng)
             .min(headroom)
             .min(supply);
         let mut infant_deaths = 0;
@@ -561,6 +575,7 @@ impl Ward {
             grain: MIGRANTS,
             water: MIGRANTS,
             timber: 16,
+            grain_shortfall_pct: None,
         };
         self.stores.grain -= MIGRANTS;
         self.stores.water -= MIGRANTS;
@@ -705,6 +720,7 @@ impl Town {
             grain: 24,
             water: 24,
             timber: 16,
+            grain_shortfall_pct: None,
         };
         self.totals.arrivals = u64::from(CAMP_BEDS);
         self.wards.push(ward);
@@ -1137,6 +1153,44 @@ mod tests {
     }
 
     #[test]
+    fn a_grain_shortfall_delays_births_after_reserves_recover() {
+        let mut next_id = 1;
+        let mut hungry = Ward::new(1, None, None, Place::Hut, 0, 0);
+        hungry.add_people(allocate(&mut next_id, 80, 100));
+        hungry.buildings.push(WardBuilding {
+            plot: 1,
+            kind: WardBuildingKind::Tenement,
+            begun_year: 129,
+            finished_year: Some(130),
+            labor_left: 0,
+        });
+        hungry.stores.grain = 32;
+        hungry.stores.water = 160;
+        let hardship = hungry.census(131, 0, 0, &mut next_id, &mut Rng::new(7));
+        assert_eq!(hardship.births, 0);
+        assert_eq!(hungry.stores.grain_shortfall_pct, NonZeroU8::new(60));
+
+        let mut control = hungry.clone();
+        control.stores = Stores::default();
+        for ward in [&mut hungry, &mut control] {
+            ward.stores.grain = 160;
+            ward.stores.water = 160;
+        }
+        let recovered = hungry.census(132, 0, 0, &mut next_id, &mut Rng::new(7));
+        let supplied = control.census(132, 0, 0, &mut next_id, &mut Rng::new(7));
+        assert!(
+            recovered.births < supplied.births,
+            "{recovered:?} vs {supplied:?}"
+        );
+        assert_eq!(hungry.stores.grain_shortfall_pct, None);
+
+        control.stores.grain = 160;
+        control.stores.water = 1;
+        assert!(control.ration(133, &mut Rng::new(7)).1 > 0);
+        assert_eq!(control.stores.grain_shortfall_pct, None);
+    }
+
+    #[test]
     fn a_small_ward_varies_births_and_gives_a_pair_time_to_care_for_an_infant() {
         let mut pair = Ward::new(1, None, None, Place::Hut, 0, 0);
         let mut next_id = 1;
@@ -1305,6 +1359,7 @@ mod tests {
             grain: 2 * MIGRANTS,
             water: 2 * MIGRANTS,
             timber: 16,
+            grain_shortfall_pct: None,
         };
         source.send_settlers(
             &mut destination,

@@ -171,12 +171,7 @@ impl Serialize for WardRow<'_, '_> {
             plot_from,
             new_plots,
             residents,
-            stores:
-                Stores {
-                    grain,
-                    water,
-                    timber,
-                },
+            stores,
             birth_credit,
             infant_risk,
             fertility_credit,
@@ -188,7 +183,7 @@ impl Serialize for WardRow<'_, '_> {
             plot_from,
             PlotRows(new_plots),
             residents,
-            (grain, water, timber),
+            StoreRow(stores),
             birth_credit,
             infant_risk,
             fertility_credit,
@@ -211,6 +206,20 @@ impl Serialize for CohortRows<'_> {
             } = cohort;
             (first_id, size, born, legacy_lifespan)
         }))
+    }
+}
+
+struct StoreRow<'a>(&'a Stores);
+
+impl Serialize for StoreRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let stores = self.0;
+        if stores.grain_shortfall_pct.is_some() {
+            // Named fields let earlier readers skip the added record of hardship.
+            stores.serialize(serializer)
+        } else {
+            (stores.grain, stores.water, stores.timber).serialize(serializer)
+        }
     }
 }
 
@@ -363,12 +372,7 @@ fn serialize_ward_rows<S: Serializer>(wards: &[Ward], serializer: S) -> Result<S
             buildings,
             cohorts,
             residents,
-            stores:
-                Stores {
-                    grain,
-                    water,
-                    timber,
-                },
+            stores,
             birth_credit,
             infant_risk,
             fertility_credit,
@@ -383,7 +387,7 @@ fn serialize_ward_rows<S: Serializer>(wards: &[Ward], serializer: S) -> Result<S
             PlotRows(buildings),
             CohortRows(cohorts, 0),
             residents,
-            (grain, water, timber),
+            StoreRow(stores),
             birth_credit,
             infant_risk,
             fertility_credit,
@@ -644,6 +648,50 @@ mod tests {
         assert!(earlier["new_wards"][0].is_object());
         let decoded: CensusUpdate<'static> = serde_json::from_value(earlier).unwrap();
         assert_eq!(decoded.new_wards.as_ref(), std::slice::from_ref(&ward));
+    }
+
+    #[test]
+    fn grain_shortfall_survives_checkpoints_and_census_deltas() {
+        use std::num::NonZeroU8;
+
+        #[derive(Deserialize)]
+        struct LegacyStores {
+            grain: u32,
+            water: u32,
+            timber: u32,
+        }
+
+        let mut world = Town {
+            year: 200,
+            wards: vec![Ward::new(1, None, None, Place::Hut, 0, 0)],
+            ..Town::default()
+        };
+        let before = world.clone();
+        let anchor = CensusAnchor::capture(&world, YEAR_TURNS).unwrap();
+        world.wards[0].stores.grain_shortfall_pct = NonZeroU8::new(60);
+
+        let checkpoint = serde_json::to_vec(&world).unwrap();
+        let checkpoint_world: Town = serde_json::from_slice(&checkpoint).unwrap();
+        assert_eq!(checkpoint_world, world);
+
+        let update = CensusUpdate::capture(&anchor, &world).unwrap();
+        let data = serde_json::to_value(&update).unwrap();
+        let stores = &data["wards"][0][6];
+        assert_eq!(stores["grain_shortfall_pct"], 60);
+        let legacy: LegacyStores = serde_json::from_value(stores.clone()).unwrap();
+        assert_eq!((legacy.grain, legacy.water, legacy.timber), (0, 0, 0));
+        let mut replayed = before.clone();
+        let loaded: CensusUpdate<'static> = serde_json::from_value(data).unwrap();
+        loaded.apply(&mut replayed);
+        assert_eq!(replayed, world);
+
+        world.wards[0].stores.grain_shortfall_pct = None;
+        let cleared = CensusUpdate::capture(&anchor, &world).unwrap();
+        let data = serde_json::to_value(&cleared).unwrap();
+        assert_eq!(data["wards"][0][6], serde_json::json!([0, 0, 0]));
+        let loaded: CensusUpdate<'static> = serde_json::from_value(data).unwrap();
+        loaded.apply(&mut replayed);
+        assert_eq!(replayed, before);
     }
 
     #[test]

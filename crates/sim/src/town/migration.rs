@@ -23,8 +23,12 @@ impl Arrival {
 
     fn draw(population: u64, rng: &mut Rng) -> Self {
         // Larger towns draw a greater share of independent young workers.
-        let worker_weight = population.saturating_sub(1_000).min(10_000) * 2;
-        if worker_weight > 0 && (rng.below(30_000) as u64) < worker_weight {
+        const MIN_WORKER_WEIGHT: u64 = 3_750;
+        const MAX_WORKER_WEIGHT: u64 = 20_000;
+        let growth = population.saturating_sub(1_000).min(10_000);
+        let worker_weight =
+            MIN_WORKER_WEIGHT + growth * (MAX_WORKER_WEIGHT - MIN_WORKER_WEIGHT) / 10_000;
+        if (rng.below(30_000) as u64) < worker_weight {
             Self::Worker
         } else {
             Self::Household(rng.range_u32(0, 2))
@@ -182,6 +186,7 @@ impl Ward {
         if self.residents == 0 {
             self.birth_credit = 0;
             self.fertility_credit = None;
+            self.stores.grain_shortfall_pct = None;
         }
         match arrival {
             Arrival::Worker => {
@@ -260,6 +265,7 @@ mod tests {
             grain: 15,
             water: 15,
             timber: 0,
+            grain_shortfall_pct: None,
         };
         ward.buildings.push(WardBuilding {
             plot: 1,
@@ -295,6 +301,7 @@ mod tests {
         };
         let mut vacant = Ward::new(1, None, None, Place::Hut, 0, 0);
         vacant.stores.grain = 1;
+        vacant.stores.grain_shortfall_pct = std::num::NonZeroU8::new(50);
         vacant.birth_credit = 7;
         vacant.fertility_credit = std::num::NonZeroU16::new(8_000);
         vacant.buildings.push(WardBuilding {
@@ -346,6 +353,7 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!((ward.birth_credit, ward.fertility_credit), (0, None));
+        assert_eq!(ward.stores.grain_shortfall_pct, None);
         assert_eq!((ward.workers(201), town.next_resident), (2, 28));
 
         let labor = ward.harvest(ward.workers(201), ward.capacity(), 100, CISTERN_REFILL);
@@ -422,6 +430,37 @@ mod tests {
             (19, 19)
         );
         assert!((16..=24).contains(&town.resident(48).unwrap().age));
+    }
+
+    #[test]
+    fn a_small_villages_annual_quota_can_send_a_worker_to_its_last_bed() {
+        let mut town = Town {
+            year: 200,
+            next_resident: 1,
+            ..Town::default()
+        };
+        let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+        ward.buildings.push(home(1, WardBuildingKind::Rowhouses));
+        ward.add_people(allocate(&mut town.next_resident, 47, 170));
+        ward.stores.grain = 13;
+        ward.stores.water = 13;
+        town.wards.push(ward);
+        let occupied = WardLocations::new(&town.wards);
+        let mut accepted = 0;
+        for seed in 0..2_048 {
+            let mut sample = town.clone();
+            let mut census = Census::default();
+            sample.welcome_arrivals(&occupied, &mut census, &mut Rng::new(seed));
+            if census.arrivals > 0 {
+                accepted += 1;
+                assert_eq!(census.arrivals, 1);
+                let newcomer = sample.resident(48).unwrap();
+                assert!((16..=24).contains(&newcomer.age));
+                assert_eq!(sample.wards[0].stores.water, 12);
+                assert_eq!(sample.wards[0].stores.grain, 12);
+            }
+        }
+        assert!(accepted > 0, "no solo workers came from the annual quota");
     }
 
     #[test]
