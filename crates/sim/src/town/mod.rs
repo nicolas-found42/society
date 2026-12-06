@@ -6,6 +6,7 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
 
+mod cohorts;
 pub(crate) mod delta;
 mod demography;
 mod migration;
@@ -13,6 +14,7 @@ mod migration;
 use crate::rng::Rng;
 use crate::{Event, EventKind, Place, World};
 
+use self::cohorts::Cohorts;
 use self::demography::{
     fertility, fertility_without_infant, losses, mortality, INFANT_MORTALITY, RATE_SCALE,
     SMALL_GROUP,
@@ -132,7 +134,7 @@ pub struct Ward {
     pub x: i32,
     pub y: i32,
     pub buildings: Vec<WardBuilding>,
-    cohorts: Vec<Cohort>,
+    cohorts: Cohorts,
     residents: u32,
     stores: Stores,
     // Both fields are carried through version 2 exports and historical deltas.
@@ -253,7 +255,7 @@ impl Ward {
             x,
             y,
             buildings: Vec::new(),
-            cohorts: Vec::new(),
+            cohorts: Cohorts::default(),
             residents: 0,
             stores: Stores::default(),
             birth_credit: 0,
@@ -304,13 +306,12 @@ impl Ward {
 
     fn remove_natural_deaths(&mut self, year: u64, child_crowding: u32, rng: &mut Rng) -> u64 {
         let before = self.residents;
-        self.cohorts.retain_mut(|cohort| {
+        self.cohorts.retain_sizes(|cohort| {
             let age = cohort.age(year);
             let crowding_risk = u32::from((1..5).contains(&age)) * child_crowding;
             let deaths = losses(cohort.size, mortality(age) + crowding_risk, rng);
-            cohort.size -= deaths;
             self.residents -= deaths;
-            cohort.size != 0
+            cohort.size - deaths
         });
         u64::from(before - self.residents)
     }
@@ -353,7 +354,7 @@ impl Ward {
         let before = self.residents;
         let [young, school_age, adult, older] = [1_500_u64, 750, 550, 1_100]
             .map(|rate| (rate * u64::from(short) / u64::from(before)) as u32);
-        self.cohorts.retain_mut(|cohort| {
+        self.cohorts.retain_sizes(|cohort| {
             let rate = match cohort.age(year) {
                 ..5 => young,
                 5..15 => school_age,
@@ -361,9 +362,8 @@ impl Ward {
                 _ => older,
             };
             let deaths = losses(cohort.size, rate, rng);
-            cohort.size -= deaths;
             self.residents -= deaths;
-            cohort.size > 0
+            cohort.size - deaths
         });
         (u64::from(before - self.residents), short)
     }
@@ -511,7 +511,7 @@ impl Ward {
             adults: 0,
             children: 0,
         };
-        for cohort in &self.cohorts {
+        for cohort in self.cohorts.iter() {
             match cohort.age(year) {
                 ..ADULT_AGE => party.children += cohort.size,
                 20..=41 => party.adults += cohort.size,
@@ -526,13 +526,13 @@ impl Ward {
         let adults = MIGRANTS - children;
         let mut seen_children = 0;
         let mut seen_adults = 0;
-        for cohort in &mut self.cohorts {
+        self.cohorts.retain_sizes(|mut cohort| {
             // Take proportional shares across birth years and retain ID order
             // in both wards. The split transfers the original resident IDs.
             let (total, quota, seen) = match cohort.age(year) {
                 ..ADULT_AGE => (party.children, children, &mut seen_children),
                 20..=41 => (party.adults, adults, &mut seen_adults),
-                _ => continue,
+                _ => return cohort.size,
             };
             let moved = *seen * quota / total;
             *seen += cohort.size;
@@ -540,8 +540,8 @@ impl Ward {
             if people > 0 {
                 destination.add_people(cohort.split(people));
             }
-        }
-        self.cohorts.retain(|c| c.size > 0);
+            cohort.size
+        });
         self.residents -= MIGRANTS;
         destination.stores = Stores {
             grain: MIGRANTS,

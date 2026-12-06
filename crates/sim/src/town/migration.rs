@@ -213,7 +213,8 @@ impl Ward {
     pub(super) fn depart(&mut self, year: u64, shortfall: u32, rng: &mut Rng) -> u64 {
         const WORK_DEPARTURE_RATE: u32 = 4;
         const SHORTAGE_DEPARTURE_RATE: u32 = 250;
-        if self.cohorts.is_empty() {
+        let len = self.cohorts.len();
+        if len == 0 {
             return 0;
         }
         let ordinary_departures = if self.has_migration_route() {
@@ -226,13 +227,13 @@ impl Ward {
         if seeking_work == 0 {
             return 0;
         }
-        let start = rng.below(self.cohorts.len());
-        let (earlier, later) = self.cohorts.split_at_mut(start);
+        let start = rng.below(len);
         let before = self.residents;
-        for cohort in later.iter_mut().chain(earlier) {
+        for index in (start..len).chain(0..start) {
+            let cohort = self.cohorts.get(index).expect("cohort index is in range");
             if (18..=39).contains(&cohort.age(year)) {
                 let leaving = seeking_work.min(cohort.size);
-                cohort.size -= leaving;
+                self.cohorts.set_size(index, cohort.size - leaving);
                 self.residents -= leaving;
                 seeking_work -= leaving;
                 if seeking_work == 0 {
@@ -240,7 +241,7 @@ impl Ward {
                 }
             }
         }
-        self.cohorts.retain(|cohort| cohort.size > 0);
+        self.cohorts.retain_sizes(|cohort| cohort.size);
         u64::from(before - self.residents)
     }
 }
@@ -276,7 +277,7 @@ mod tests {
         assert_eq!(ward.arrival_supply_gap(4), Some((0, 0)));
         ward.settle_arrival(200, Arrival::Household(2), &mut ids, &mut Rng::new(42));
         assert_eq!((ward.residents, ward.stores.water, ids), (26, 7, 27));
-        let ages: Vec<_> = ward.cohorts[1..].iter().map(|c| c.age(200)).collect();
+        let ages: Vec<_> = ward.cohorts.iter_from(1).map(|c| c.age(200)).collect();
         assert!(ages[..2].iter().all(|age| (22..=35).contains(age)));
         assert!(ages[2..].iter().all(|age| (1..=8).contains(age)));
         ward.add_people(allocate(&mut ids, 20, 170));
@@ -385,8 +386,8 @@ mod tests {
             });
             assert_eq!(ward.arrival_supply_gap(4), Some((0, 0)));
             ward.settle_arrival(200, Arrival::Household(2), &mut 1, &mut Rng::new(seed));
-            for adult in &ward.cohorts[..2] {
-                for child in &ward.cohorts[2..] {
+            for adult in ward.cohorts.iter().take(2) {
+                for child in ward.cohorts.iter_from(2) {
                     assert!(adult.age(200) >= child.age(200) + 18);
                 }
             }

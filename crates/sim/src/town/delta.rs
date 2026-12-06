@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::{Census, Cohort, Stores, Town, Ward, WardBuilding, YEAR_TURNS};
+use super::{Census, Cohort, Cohorts, Stores, Town, Ward, WardBuilding, YEAR_TURNS};
 
 #[derive(Debug)]
 struct WardAnchor {
@@ -79,8 +79,8 @@ impl CensusAnchor {
             };
             for ward in &town.wards {
                 let start = anchor.cohorts.entries.len();
-                let cohort_base = ward.cohorts.first().map_or(0, |cohort| cohort.first_id);
-                for cohort in &ward.cohorts {
+                let cohort_base = ward.cohorts.get(0).map_or(0, |cohort| cohort.first_id);
+                for cohort in ward.cohorts.iter() {
                     anchor
                         .cohorts
                         .push(cohort_base, cohort.first_id, cohort.size);
@@ -100,7 +100,7 @@ impl CensusAnchor {
 struct WardUpdate<'a> {
     prior_cohorts: usize,
     cohort_sizes: CohortEdits,
-    new_cohorts: Cow<'a, [Cohort]>,
+    new_cohorts: CohortTail<'a>,
     plot_from: usize,
     new_plots: Cow<'a, [WardBuilding]>,
     residents: u32,
@@ -112,6 +112,27 @@ struct WardUpdate<'a> {
 }
 
 type CohortEdit = (usize, u32);
+
+#[derive(Debug)]
+enum CohortTail<'a> {
+    Captured(CohortRows<'a>),
+    Decoded(Cohorts),
+}
+
+impl CohortTail<'_> {
+    const fn rows(&self) -> CohortRows<'_> {
+        match self {
+            Self::Captured(rows) => *rows,
+            Self::Decoded(cohorts) => CohortRows(cohorts, 0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CohortTail<'_> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Cohorts::deserialize(deserializer).map(Self::Decoded)
+    }
+}
 
 #[derive(Debug)]
 enum CohortEdits {
@@ -163,7 +184,7 @@ impl Serialize for WardRow<'_, '_> {
         (
             prior_cohorts,
             cohort_sizes.in_buffer(self.buffer),
-            CohortRows(new_cohorts),
+            new_cohorts.rows(),
             plot_from,
             PlotRows(new_plots),
             residents,
@@ -176,11 +197,12 @@ impl Serialize for WardRow<'_, '_> {
     }
 }
 
-struct CohortRows<'a>(&'a [Cohort]);
+#[derive(Clone, Copy, Debug)]
+struct CohortRows<'a>(&'a Cohorts, usize);
 
 impl Serialize for CohortRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|cohort| {
+        serializer.collect_seq(self.0.iter_from(self.1).map(|cohort| {
             let Cohort {
                 first_id,
                 size,
@@ -217,17 +239,17 @@ impl<'a> WardUpdate<'a> {
         sizes: &mut Vec<CohortEdit>,
     ) -> Result<Self, &'static str> {
         let start = sizes.len();
-        let mut current = ward.cohorts.as_slice();
+        let mut current = 0;
         for (i, (id, old_size)) in cohorts
             .range(anchor.cohorts.clone(), anchor.cohort_base)
             .enumerate()
         {
-            let size = match current {
-                [cohort, rest @ ..] if cohort.first_id == id => {
-                    current = rest;
+            let size = match ward.cohorts.get(current) {
+                Some(cohort) if cohort.first_id == id => {
+                    current += 1;
                     cohort.size
                 },
-                [cohort, ..] if cohort.first_id < id => {
+                Some(cohort) if cohort.first_id < id => {
                     return Err("census inserted a cohort inside an existing ward's history");
                 },
                 _ => 0,
@@ -239,7 +261,7 @@ impl<'a> WardUpdate<'a> {
         Ok(Self {
             prior_cohorts: anchor.cohorts.len(),
             cohort_sizes: CohortEdits::Captured(start..sizes.len()),
-            new_cohorts: Cow::Borrowed(current),
+            new_cohorts: CohortTail::Captured(CohortRows(&ward.cohorts, current)),
             plot_from: anchor.completed_plots,
             new_plots: Cow::Borrowed(
                 ward.buildings
@@ -263,21 +285,23 @@ impl<'a> WardUpdate<'a> {
     }
 
     fn apply(self, ward: &mut Ward, buffer: &[CohortEdit]) {
-        let mut sizes = self
-            .cohort_sizes
-            .in_buffer(buffer)
-            .iter()
-            .copied()
-            .peekable();
+        let edits = self.cohort_sizes.in_buffer(buffer);
+        if let Some(size) = edits.iter().map(|&(_, size)| size).max() {
+            ward.cohorts.widen_for_size(size);
+        }
+        let mut sizes = edits.iter().copied().peekable();
         let mut offset = 0;
-        ward.cohorts.retain_mut(|cohort| {
-            if let Some((_, size)) = sizes.next_if(|(i, _)| *i == offset) {
-                cohort.size = size;
-            }
+        ward.cohorts.retain_sizes(|cohort| {
+            let size = sizes
+                .next_if(|(i, _)| *i == offset)
+                .map_or(cohort.size, |(_, size)| size);
             offset += 1;
-            cohort.size != 0
+            size
         });
-        ward.cohorts.extend(self.new_cohorts.into_owned());
+        let CohortRows(cohorts, start) = self.new_cohorts.rows();
+        for cohort in cohorts.iter_from(start) {
+            ward.cohorts.push(cohort);
+        }
 
         ward.buildings.truncate(self.plot_from);
         ward.buildings.extend(self.new_plots.into_owned());
@@ -357,7 +381,7 @@ fn serialize_ward_rows<S: Serializer>(wards: &[Ward], serializer: S) -> Result<S
             x,
             y,
             PlotRows(buildings),
-            CohortRows(cohorts),
+            CohortRows(cohorts, 0),
             residents,
             (grain, water, timber),
             birth_credit,
@@ -440,8 +464,9 @@ mod tests {
         after.year += 1;
         after.next_resident = 102;
         let first = &mut after.wards[0];
-        first.cohorts.remove(0);
-        first.cohorts[0].size = 1;
+        first.cohorts.set_size(0, 0);
+        first.cohorts.set_size(1, 1);
+        first.cohorts.retain_sizes(|cohort| cohort.size);
         first.residents = 4;
         first.add_people(Cohort {
             first_id: 100,
@@ -449,7 +474,7 @@ mod tests {
             born: 196,
             legacy_lifespan: 55,
         });
-        after.wards[2].cohorts[0].size = 2;
+        after.wards[2].cohorts.set_size(0, 2);
         after.wards[2].residents = 8;
 
         let captured = CensusUpdate::capture(&anchor, &after).unwrap();
@@ -562,8 +587,8 @@ mod tests {
         named.apply(&mut expected, &[]);
         compact.apply(&mut prior, &[]);
         assert_eq!(prior, expected);
-        assert_eq!(prior.cohorts[0].size, 3);
-        assert_eq!(prior.cohorts[1].first_id, 13);
+        assert_eq!(prior.cohorts.get(0).unwrap().size, 3);
+        assert_eq!(prior.cohorts.get(1).unwrap().first_id, 13);
         assert_eq!(prior.stores.water, 73);
         assert_eq!(prior.birth_credit, 3);
         assert_eq!(prior.infant_risk, 42);
@@ -616,5 +641,63 @@ mod tests {
         assert!(earlier["new_wards"][0].is_object());
         let decoded: CensusUpdate<'static> = serde_json::from_value(earlier).unwrap();
         assert_eq!(decoded.new_wards.as_ref(), std::slice::from_ref(&ward));
+    }
+
+    #[test]
+    fn old_delta_can_widen_existing_rows_before_appending_a_full_width_tail() {
+        let legacy = serde_json::json!({
+            "prior_cohorts": 2,
+            "cohort_sizes": [[0, 400], [1, 0]],
+            "new_cohorts": [
+                {"first_id": u64::MAX - 1, "size": 1, "born": u64::MAX, "lifespan": 243}
+            ],
+            "plot_from": 0,
+            "new_plots": [],
+            "residents": 401,
+            "stores": {"grain": 220, "water": 73, "timber": 4},
+            "birth_credit": 3,
+            "infant_risk": 42
+        });
+        let named: WardUpdate<'static> = serde_json::from_value(legacy).unwrap();
+        let encoded = serde_json::to_value(WardRow {
+            ward: &named,
+            buffer: &[],
+        })
+        .unwrap();
+        assert_eq!(
+            encoded[2][0],
+            serde_json::json!([u64::MAX - 1, 1, u64::MAX, 243])
+        );
+        let positional: WardUpdate<'static> = serde_json::from_value(encoded).unwrap();
+
+        let mut prior = Ward::new(1, None, None, Place::Hut, 0, 0);
+        let first = Cohort {
+            first_id: 1,
+            size: 2,
+            born: 140,
+            legacy_lifespan: 55,
+        };
+        prior.add_people(first);
+        prior.add_people(Cohort {
+            first_id: 500,
+            ..first
+        });
+        assert!(named.matches(&prior, &[]) && positional.matches(&prior, &[]));
+        let mut restored = prior.clone();
+        named.apply(&mut restored, &[]);
+        positional.apply(&mut prior, &[]);
+        assert_eq!(prior, restored);
+        assert_eq!(restored.cohorts.get(0), Some(Cohort { size: 400, ..first }));
+        assert_eq!(
+            restored.cohorts.get(1),
+            Some(Cohort {
+                first_id: u64::MAX - 1,
+                size: 1,
+                born: u64::MAX,
+                legacy_lifespan: 243,
+            })
+        );
+        assert_eq!(restored.cohorts.len(), 2);
+        assert_eq!(restored.residents, 401);
     }
 }
