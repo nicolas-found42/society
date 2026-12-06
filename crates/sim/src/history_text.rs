@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
-use std::sync::Arc;
 
+use arcstr::ArcStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const RECENT_SLOTS: usize = 2048;
@@ -45,14 +45,12 @@ pub fn intern_history_during<R>(read: impl FnOnce() -> R) -> R {
     read()
 }
 
-/// Shared string storage for persistent events and facts. Keeping the length
-/// in the shared allocation leaves one pointer in each history record.
+/// Shared string storage for events and facts. The bytes and reference count
+/// occupy one allocation behind a single pointer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::rc_buffer,
-    reason = "one pointer per history entry saves space when a million entries share a few strings"
-)]
-pub struct HistoryText(Arc<String>);
+pub struct HistoryText(ArcStr);
+
+const _: () = assert!(size_of::<HistoryText>() == size_of::<usize>());
 
 impl HistoryText {
     #[must_use]
@@ -61,30 +59,25 @@ impl HistoryText {
     }
 
     pub(crate) fn allocation_id(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        self.as_str().as_ptr() as usize
     }
 
-    fn recent(value: impl AsRef<str> + Into<String>) -> Self {
-        let text = value.as_ref();
+    fn recent(text: &str) -> Self {
         if text.len() > MAX_RECENT_BYTES {
-            return Self(Arc::new(value.into()));
+            return Self(ArcStr::from(text));
         }
         let mut hash = DefaultHasher::new();
         text.hash(&mut hash);
         let index = (hash.finish() % RECENT_SLOTS as u64) as usize;
         RECENT.with_borrow_mut(|recent| {
             if let Some(shared) = &recent[index] {
-                if shared.as_str() == value.as_ref() {
+                if shared.as_str() == text {
                     return shared.clone();
                 }
             }
             // Only the cache's reference is replaced. All history records
             // retain their previous text when a slot is reused.
-            let mut owned = value.into();
-            if owned.capacity() > MAX_RECENT_BYTES {
-                owned = owned.into_boxed_str().into_string();
-            }
-            let shared = Self(Arc::new(owned));
+            let shared = Self(ArcStr::from(text));
             recent[index] = Some(shared.clone());
             shared
         })
@@ -119,7 +112,7 @@ impl From<&str> for HistoryText {
 
 impl From<String> for HistoryText {
     fn from(value: String) -> Self {
-        Self::recent(value)
+        Self::recent(&value)
     }
 }
 
@@ -164,7 +157,7 @@ impl serde::de::Visitor<'_> for TextVisitor {
             if let Some(shared) = table.get(value) {
                 return shared.clone();
             }
-            let new = HistoryText(Arc::new(value.to_owned()));
+            let new = HistoryText(ArcStr::from(value));
             table.insert(new.clone());
             new
         }))
@@ -186,8 +179,8 @@ mod tests {
         let json = br#"["spoken text","another phrase","spoken text"]"#;
         let history: Vec<HistoryText> =
             intern_history_during(|| serde_json::from_slice(json)).unwrap();
-        assert!(Arc::ptr_eq(&history[0].0, &history[2].0));
-        assert!(!Arc::ptr_eq(&history[0].0, &history[1].0));
+        assert_eq!(history[0].allocation_id(), history[2].allocation_id());
+        assert_ne!(history[0].allocation_id(), history[1].allocation_id());
         assert_eq!(serde_json::to_vec(&history).unwrap(), json);
     }
 
@@ -195,24 +188,40 @@ mod tests {
     fn live_strings_reuse_storage_without_retaining_unbounded_input() {
         let first = HistoryText::from(String::from("Ada"));
         let repeated = HistoryText::from("Ada");
-        assert!(Arc::ptr_eq(&first.0, &repeated.0));
+        assert_eq!(first.allocation_id(), repeated.allocation_id());
         let long = "a".repeat(MAX_RECENT_BYTES + 1);
         let a = HistoryText::from(long.as_str());
         let b = HistoryText::from(long);
         assert_eq!(a, b);
-        assert!(!Arc::ptr_eq(&a.0, &b.0));
+        assert_ne!(a.allocation_id(), b.allocation_id());
         let mut reserved = String::with_capacity(MAX_RECENT_BYTES * 8);
         reserved.push_str("preallocated input");
         let cached = HistoryText::from(reserved);
-        assert!(cached.0.capacity() <= MAX_RECENT_BYTES);
-        assert!(Arc::ptr_eq(
-            &cached.0,
-            &HistoryText::from("preallocated input").0
-        ));
+        assert_eq!(
+            cached.allocation_id(),
+            HistoryText::from("preallocated input").allocation_id()
+        );
         for index in 0..RECENT_SLOTS * 2 {
             let _ = HistoryText::from(index.to_string());
         }
         assert_eq!(first.as_str(), "Ada");
         RECENT.with_borrow(|cache| assert_eq!(cache.len(), RECENT_SLOTS));
+    }
+
+    #[test]
+    fn empty_and_long_unicode_text_keep_exact_hash_and_bytes() {
+        let long = "é\0雪".repeat(MAX_RECENT_BYTES);
+        let original = ["", long.as_str(), "", long.as_str()];
+        let bytes = serde_json::to_vec(&original).unwrap();
+        let loaded: Vec<HistoryText> =
+            intern_history_during(|| serde_json::from_slice(&bytes)).unwrap();
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), bytes);
+        assert_eq!(loaded[0].allocation_id(), loaded[2].allocation_id());
+        assert_eq!(loaded[1].allocation_id(), loaded[3].allocation_id());
+        assert_ne!(loaded[0].allocation_id(), loaded[1].allocation_id());
+        let indexed: HashSet<_> = loaded.into_iter().collect();
+        assert_eq!(indexed.len(), 2);
+        assert!(indexed.contains(""));
+        assert!(indexed.contains(long.as_str()));
     }
 }
