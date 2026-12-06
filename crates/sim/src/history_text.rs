@@ -5,7 +5,7 @@ use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::thread::LocalKey;
@@ -17,6 +17,7 @@ const RECENT_SLOTS: usize = 2048;
 const MAX_RECENT_BYTES: usize = 256;
 const CHECKPOINT_TEXT_ENTRIES: usize = 1 << 18;
 const CHECKPOINT_TEXT_BYTES: usize = 32 << 20;
+const CHECKPOINT_LOOKUP_SLOTS: usize = 512;
 
 thread_local! {
     static STRINGS: RefCell<Option<HashSet<HistoryText>>> = const { RefCell::new(None) };
@@ -98,25 +99,34 @@ impl<'de> Deserialize<'de> for CheckpointTextTable {
 #[derive(Debug)]
 struct CheckpointTextIndex {
     table: CheckpointTextTable,
-    // One word per slot. The positive ID points to the owning text handle,
-    // so slots do not also store an address for collision checks.
+    hash: RandomState,
+    // A positive slot holds a one-based ID into the text table, which also
+    // owns the value used for collision checks.
     slots: Vec<u32>,
+    recent: RefCell<Box<[Option<CheckpointTextHit>]>>,
+}
+
+#[derive(Clone, Debug)]
+struct CheckpointTextHit {
+    text: HistoryText,
+    id: u32,
 }
 
 impl CheckpointTextIndex {
     fn new() -> Self {
         Self {
             table: CheckpointTextTable(Vec::new()),
+            hash: RandomState::new(),
             slots: vec![0; 1024],
+            recent: RefCell::new(vec![None; CHECKPOINT_LOOKUP_SLOTS].into_boxed_slice()),
         }
     }
 
-    fn slot(&self, address: usize) -> usize {
+    fn slot(&self, text: &HistoryText) -> usize {
         let mask = self.slots.len() - 1;
-        let hash = (address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut slot = (hash >> (64 - self.slots.len().ilog2())) as usize;
+        let mut slot = self.hash.hash_one(text.as_str()) as usize & mask;
         while let Some(index) = self.slots[slot].checked_sub(1) {
-            if self.table.0[index as usize].allocation_id() == address {
+            if self.table.0[index as usize] == *text {
                 break;
             }
             slot = (slot + 1) & mask;
@@ -125,22 +135,44 @@ impl CheckpointTextIndex {
     }
 
     fn insert(&mut self, text: &HistoryText) -> bool {
-        let address = text.allocation_id();
-        let mut slot = self.slot(address);
+        let mut slot = self.slot(text);
         if self.slots[slot] != 0 {
             return false;
         }
         if self.table.0.len() >= self.slots.len() - self.slots.len() / 4 {
             self.slots = vec![0; self.slots.len() * 2];
             for index in 0..self.table.0.len() {
-                let slot = self.slot(self.table.0[index].allocation_id());
+                let slot = self.slot(&self.table.0[index]);
                 self.slots[slot] = index as u32 + 1;
             }
-            slot = self.slot(address);
+            slot = self.slot(text);
         }
         self.table.0.push(text.clone());
         self.slots[slot] = self.table.0.len() as u32;
         true
+    }
+
+    fn reference(&self, text: &HistoryText) -> Option<u32> {
+        if text.len() > MAX_RECENT_BYTES {
+            return self.slots[self.slot(text)].checked_sub(1);
+        }
+        // Archive rows often refer to the same few strings. Own a small
+        // number of recent aliases so a reused address cannot hit stale text.
+        let address = text.allocation_id();
+        let hash = (address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = (hash >> (64 - CHECKPOINT_LOOKUP_SLOTS.ilog2())) as usize;
+        let mut recent = self.recent.borrow_mut();
+        if let Some(hit) = &recent[slot] {
+            if hit.text.allocation_id() == address {
+                return Some(hit.id);
+            }
+        }
+        let id = self.slots[self.slot(text)].checked_sub(1)?;
+        recent[slot] = Some(CheckpointTextHit {
+            text: text.clone(),
+            id,
+        });
+        Some(id)
     }
 }
 
@@ -185,7 +217,7 @@ impl Serialize for CheckpointText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let index = CHECKPOINT_INDICES.with_borrow(|indices| {
             let indices = indices.as_ref()?;
-            indices.slots[indices.slot(self.0.allocation_id())].checked_sub(1)
+            indices.reference(self.0)
         });
         match index {
             Some(index) => serializer.serialize_u32(index),
@@ -373,6 +405,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkpoint_shares_equal_text_from_separate_allocations() {
+        let original = HistoryText(ArcStr::from("An equal checkpoint line"));
+        let alias = HistoryText(ArcStr::from("An equal checkpoint line"));
+        let other = HistoryText(ArcStr::from("A distinct checkpoint line"));
+        assert_ne!(original.allocation_id(), alias.allocation_id());
+        let mut index = CheckpointTextIndex::new();
+        assert!(index.insert(&original));
+        assert!(!index.insert(&alias));
+        assert!(index.insert(&other));
+        let encoded = CheckpointTextEncoder(Rc::new(index));
+        assert_eq!(encoded.table().0.len(), 2);
+        encoded.encode(|| {
+            for (text, wire) in [(&original, "0"), (&alias, "0"), (&other, "1")] {
+                assert_eq!(serde_json::to_string(&CheckpointText(text)).unwrap(), wire);
+            }
+        });
+    }
+
+    #[test]
     fn checkpoint_write_indices_survive_growth_and_keep_missing_text_literal() {
         let mut index = CheckpointTextIndex::new();
         let values: Vec<_> = (0..3_000)
@@ -383,10 +434,7 @@ mod tests {
         }
         for (expected, value) in values.iter().enumerate() {
             assert!(!index.insert(value));
-            assert_eq!(
-                index.slots[index.slot(value.allocation_id())],
-                expected as u32 + 1
-            );
+            assert_eq!(index.slots[index.slot(value)], expected as u32 + 1);
         }
         let absent = HistoryText::from("unlisted text");
         let encoded = CheckpointTextEncoder(Rc::new(index));
