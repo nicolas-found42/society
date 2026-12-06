@@ -269,14 +269,13 @@ pub fn append_audit_context(
     )
 }
 
-/// Retain the request's lock acquisition and first turn start together.
+/// Retain two adjacent audit rows with a single durability barrier.
 pub(crate) fn append_audit_pair(
     save_path: &Path,
-    turn: u64,
-    rows: [(&str, Value); 2],
+    rows: [(&str, u64, Value); 2],
     context: &Context,
 ) -> Result<(), String> {
-    let entries = rows.map(|(action, detail)| AuditEntry {
+    let entries = rows.map(|(action, turn, detail)| AuditEntry {
         context: context.clone(),
         wall_time: wall_now(),
         action: action.into(),

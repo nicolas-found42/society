@@ -291,7 +291,7 @@ pub fn step(w: &mut World) -> Result<TurnRecord, String> {
                         .collect()
                 })
                 .unwrap_or_default(),
-            generation: w.agent(&e.actor).map_or(0, |a| a.generation),
+            generation: w.agent(e.actor).map_or(0, |a| a.generation),
             place: e.place.id().to_owned(),
         })
         .collect();

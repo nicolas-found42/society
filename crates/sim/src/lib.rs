@@ -18,6 +18,7 @@ mod action;
 mod building;
 mod catalog;
 mod check;
+mod event_history;
 mod fact_history;
 mod grammar;
 mod grammar_first;
@@ -47,6 +48,7 @@ pub use action::{
 pub use building::{Building, BuildingKind, Settlement};
 pub use catalog::{meta_for, ActionMeta, Category, Need, ACTIONS, GO_META, SPEECH_MENU};
 pub use check::{grounded, settle, Claim, Pred, Verdict, DISCREDITED, GROUNDED};
+pub use event_history::EventHistory;
 pub use fact_history::FactHistory;
 pub use grammar::{count_rules, missing_cells, FIRST_FLOOR, REGISTER_KEYS, SECOND_FLOOR};
 pub use history::{History, HistoryIter};

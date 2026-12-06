@@ -962,10 +962,10 @@ impl VillageReport {
                     .events
                     .iter()
                     .rev()
-                    .find(|e| e.kind == EventKind::Death && e.actor == a.name)
+                    .find(|e| e.kind == EventKind::Death && e.actor.as_str() == a.name)
                     .map_or_else(
                         || (w.turn, "passed away".into()),
-                        |e| (e.turn, death_cause(&e.text)),
+                        |e| (e.turn, death_cause(e.text)),
                     );
                 MemorialView {
                     name: a.name.clone(),
@@ -1082,10 +1082,12 @@ impl Snapshot {
                                     w.events
                                         .iter()
                                         .rev()
-                                        .find(|e| e.kind == EventKind::Death && e.actor == a.name)
+                                        .find(|e| {
+                                            e.kind == EventKind::Death && e.actor.as_str() == a.name
+                                        })
                                         .map(|e| DeathView {
                                             turn: e.turn,
-                                            cause: death_cause(&e.text),
+                                            cause: death_cause(e.text),
                                         })
                                 })
                         })
@@ -1119,7 +1121,7 @@ impl Snapshot {
                 .iter()
                 .rev()
                 .take(400)
-                .cloned()
+                .map(Event::into_owned)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
@@ -4051,7 +4053,7 @@ mod tests {
             world.events = records_for_events
                 .events
                 .iter()
-                .cloned()
+                .map(Event::into_owned)
                 .cycle()
                 .take(100_000)
                 .collect();

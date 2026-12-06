@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use society_sim::save_delta::{SaveAnchor, TurnDelta};
 use society_sim::{Event, EventKind, Place, World};
 
+mod checkpoint_blocks;
 mod compact;
 
 /// Bumped whenever the serialised shape changes incompatibly. A save carrying

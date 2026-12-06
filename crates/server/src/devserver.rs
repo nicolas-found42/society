@@ -181,6 +181,17 @@ impl AppState {
             ),
         );
     }
+
+    fn audit_pair(&self, rows: [(&str, u64, Value); 2]) {
+        let mut context = self.telemetry.context();
+        context
+            .operation_id
+            .get_or_insert_with(crate::telemetry::operation_id);
+        self.telemetry.outcome(
+            "audit",
+            &crate::diagnostics::append_audit_pair(&self.save_path, rows, &context),
+        );
+    }
     /// Native observers already hold the world lock; persist without awaiting
     /// another lock. Prose remains only in the existing save, never audit detail.
     #[must_use]
@@ -225,19 +236,10 @@ impl AppState {
         let started = std::time::Instant::now();
         let detail = json!({"source": source, "state": crate::village_digest(world), "event_count": world.events.len()});
         if let Some(wait) = lock_wait {
-            let mut context = self.telemetry.context();
-            context
-                .operation_id
-                .get_or_insert_with(crate::telemetry::operation_id);
-            self.telemetry.outcome(
-                "audit",
-                &crate::diagnostics::append_audit_pair(
-                    &self.save_path,
-                    world.turn,
-                    [("world_lock_acquired", wait), ("turn_started", detail)],
-                    &context,
-                ),
-            );
+            self.audit_pair([
+                ("world_lock_acquired", world.turn, wait),
+                ("turn_started", world.turn, detail),
+            ]);
         } else {
             self.audit("turn_started", world.turn, detail);
         }
@@ -337,6 +339,12 @@ fn route_category(path: &str) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+struct TurnRequestAudit {
+    turn: u64,
+    detail: Value,
+}
+
 /// Retain mutations and errors; reads are deliberately unsampled only on error.
 async fn observe_request(
     State(s): State<AppState>,
@@ -350,8 +358,14 @@ async fn observe_request(
     crate::telemetry::OPERATION.scope(id.clone(), async {
         if mutation { s.audit("request_started", 0, json!({"route": path})); }
         let mut response = next.run(request).await;
-        if mutation || response.status().is_client_error() || response.status().is_server_error() {
-            s.audit("request_finished", 0, json!({"route": path, "status": response.status().as_u16(), "elapsed_us": started.elapsed().as_micros()}));
+        let status = response.status();
+        if mutation || status.is_client_error() || status.is_server_error() {
+            let detail = json!({"route": path, "status": status.as_u16(), "elapsed_us": started.elapsed().as_micros()});
+            if let Some(summary) = response.extensions_mut().remove::<TurnRequestAudit>() {
+                s.audit_pair([("turns", summary.turn, summary.detail), ("request_finished", 0, detail)]);
+            } else {
+                s.audit("request_finished", 0, detail);
+            }
         }
         if let Ok(value) = id.parse() { response.headers_mut().insert("x-society-operation-id", value); }
         response
@@ -558,20 +572,48 @@ struct EventQuery {
     limit: Option<usize>,
 }
 
+#[derive(serde::Serialize)]
+struct EventPage<'a> {
+    total: usize,
+    since: usize,
+    events: EventPageRows<'a>,
+}
+
+struct EventPageRows<'a> {
+    history: &'a society_sim::EventHistory,
+    range: std::ops::Range<usize>,
+}
+
+impl serde::Serialize for EventPageRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Preserve the numeric representation of the previous JSON Value
+        // response without retaining all those values in memory together.
+        serializer.collect_seq(
+            self.history
+                .range(self.range.clone())
+                .map(|event| serde_json::to_value(event).expect("an event serializes")),
+        )
+    }
+}
+
 #[allow(
     clippy::significant_drop_tightening,
     reason = "the world lock is held for the whole request on purpose"
 )]
-async fn events(State(s): State<AppState>, Query(q): Query<EventQuery>) -> Json<Value> {
+async fn events(State(s): State<AppState>, Query(q): Query<EventQuery>) -> Response {
     let w = s.world.lock().await;
-    let since = q.since.unwrap_or(0).min(w.events.len());
+    let total = w.events.len();
+    let since = q.since.unwrap_or(0).min(total);
     let limit = q.limit.unwrap_or(200);
-    let slice: Vec<&Event> = w.events.range(since..w.events.len()).take(limit).collect();
-    Json(json!({
-        "total": w.events.len(),
-        "since": since,
-        "events": slice,
-    }))
+    let page = EventPage {
+        total,
+        since,
+        events: EventPageRows {
+            history: &w.events,
+            range: since..since.saturating_add(limit).min(total),
+        },
+    };
+    json_response(serde_json::to_vec(&page).expect("the event page serializes"))
 }
 
 #[derive(Deserialize)]
@@ -763,7 +805,7 @@ struct TurnRequest {
     clippy::significant_drop_tightening,
     reason = "the world lock is held for the whole request on purpose"
 )]
-async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> impl IntoResponse {
+async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> Response {
     let n = req.turns.unwrap_or(1).min(200);
     let waiting = std::time::Instant::now();
     let mut world = s.world.lock().await;
@@ -777,7 +819,8 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> i
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "halted", "reason": reason })),
-        );
+        )
+            .into_response();
     }
     // The engine is synchronous, in-process code, so a turn either completes
     // or reports its error. There is no hung daemon to fence with a budget.
@@ -819,14 +862,10 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> i
                 "telemetry": telemetry,
                 "turn": world_turn,
             })),
-        );
+        )
+            .into_response();
     }
-    s.audit(
-        "turns",
-        world_turn,
-        json!({"committed": committed, "telemetry": telemetry}),
-    );
-    (
+    let mut response = (
         StatusCode::OK,
         Json(json!({
             "turns": committed,
@@ -836,6 +875,14 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> i
             "records": records,
         })),
     )
+        .into_response();
+    // The middleware retains this summary beside request_finished, after the
+    // individual saves and journal entries and before returning the response.
+    response.extensions_mut().insert(TurnRequestAudit {
+        turn: world_turn,
+        detail: json!({"committed": committed, "telemetry": telemetry}),
+    });
+    response
 }
 
 #[derive(Deserialize)]
@@ -1559,12 +1606,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_pages_keep_legacy_json_numbers_and_offsets() {
+        let (s, root) = test_state("event-page");
+        {
+            let mut world = s.world.lock().await;
+            for turn in 0..1030 {
+                world.events.push(Event {
+                    turn,
+                    actor: "Ada".into(),
+                    place: Place::Hut,
+                    kind: society_sim::EventKind::Speech,
+                    action: "speak".into(),
+                    text: "Look at the stars".into(),
+                    spoken: true,
+                    social: None,
+                    intensity: Some(0.34),
+                    grounded: Some(-0.0),
+                    divine: false,
+                });
+            }
+        }
+        for (since, limit) in [(1023, 4), (1023, usize::MAX), (usize::MAX, 1)] {
+            let expected = {
+                let world = s.world.lock().await;
+                let total = world.events.len();
+                let since = since.min(total);
+                let flat: Vec<_> = world.events.iter().skip(since).take(limit).collect();
+                let value = json!({"total": total, "since": since, "events": flat});
+                drop(world);
+                serde_json::to_vec(&value).unwrap()
+            };
+            let response = events(
+                State(s.clone()),
+                Query(EventQuery {
+                    since: Some(since),
+                    limit: Some(limit),
+                }),
+            )
+            .await;
+            let data = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(data.as_ref(), expected.as_slice());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn successful_turn_request_retains_ordered_terminal_audit_rows() {
+        let (s, root) = test_state("terminal-audit");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/turn", listener.local_addr().unwrap());
+        let app = router(s.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(&url)
+            .json(&json!({"turns": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let operation = response.headers()["x-society-operation-id"]
+            .to_str()
+            .unwrap();
+        let evidence = crate::diagnostics::scan_audit(&s.save_path, 100);
+        let records: Vec<_> = evidence
+            .entries
+            .iter()
+            .filter(|entry| entry.context.operation_id.as_deref() == Some(operation))
+            .map(|entry| (entry.action.as_str(), entry.turn))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                ("request_started", 0),
+                ("world_lock_acquired", 0),
+                ("turn_started", 0),
+                ("state_saved", 1),
+                ("turn_completed", 1),
+                ("turn_started", 1),
+                ("state_saved", 2),
+                ("turn_completed", 2),
+                ("turns", 2),
+                ("request_finished", 0),
+            ]
+        );
+
+        let invalid = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let operation = invalid.headers()["x-society-operation-id"]
+            .to_str()
+            .unwrap();
+        let evidence = crate::diagnostics::scan_audit(&s.save_path, 100);
+        let actions: Vec<_> = evidence
+            .entries
+            .iter()
+            .filter(|entry| entry.context.operation_id.as_deref() == Some(operation))
+            .map(|entry| entry.action.as_str())
+            .collect();
+        assert_eq!(actions, ["request_started", "request_finished"]);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn audit_failure_is_visible_without_breaking_application_mutations() {
         let (s, root) = test_state("audit-failure");
         std::fs::create_dir(crate::diagnostics::audit_path(&s.save_path)).unwrap();
-        let response = run_turns(State(s.clone()), Json(TurnRequest { turns: Some(1) }))
-            .await
-            .into_response();
+        let response = run_turns(State(s.clone()), Json(TurnRequest { turns: Some(1) })).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(s.telemetry.status()["write_failures"].as_u64().unwrap() > 0);
         assert_eq!(

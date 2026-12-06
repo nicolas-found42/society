@@ -957,8 +957,8 @@ pub(crate) fn threatened_this_turn(w: &World, a: &Agent) -> bool {
         .any(|e| {
             e.turn == w.turn
                 && e.place == a.place
-                && e.actor != a.name
-                && e.social.as_deref() == Some("threat")
+                && e.actor.as_str() != a.name
+                && e.social.map(crate::HistoryText::as_str) == Some("threat")
         })
 }
 

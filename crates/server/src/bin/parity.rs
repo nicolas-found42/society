@@ -574,7 +574,7 @@ fn side_by_side() -> Result<(), String> {
     }
     let mut births = 0_u64;
     let mut deaths = 0_u64;
-    for e in &w.events {
+    for e in w.events.iter() {
         match e.kind {
             society_sim::EventKind::Birth => births += 1,
             society_sim::EventKind::Death => deaths += 1,

@@ -10,11 +10,13 @@ use society_sim::save_delta::TurnDelta;
 use society_sim::World;
 
 use super::{
-    format_error, io_error, temp_path, EnvelopeRef, SaveError, WorldEnvelope, SAVE_VERSION,
+    checkpoint_blocks, format_error, io_error, temp_path, EnvelopeRef, SaveError, WorldEnvelope,
+    SAVE_VERSION,
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"SOCSAVE3";
 const CHECKPOINT_HEADER: u64 = 20;
+const CHECKPOINT_PACKED: u64 = 1 << 63;
 const FRAME_HEADER: u64 = 12;
 const MAX_FRAME: u32 = 192 * 1024 * 1024;
 pub(super) const PACKED_FLAG: u32 = 1 << 31;
@@ -150,12 +152,23 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
     let mut checkpoint_id = [0; 12];
     reader.read_exact(&mut magic).map_err(read_error)?;
     reader.read_exact(&mut checkpoint_id).map_err(read_error)?;
-    let (bytes, crc) = checkpoint_header(checkpoint_id);
+    let (size, crc) = checkpoint_header(checkpoint_id);
+    let bytes = size & !CHECKPOINT_PACKED;
     let mut pos = CHECKPOINT_HEADER
         .checked_add(bytes)
         .filter(|&pos| pos <= end && bytes > 0)
         .ok_or_else(|| invalid("truncated checkpoint".into()))?;
-    let envelope: WorldEnvelope = decode(&mut reader, bytes, crc, path)?;
+    let envelope: WorldEnvelope = if size & CHECKPOINT_PACKED == 0 {
+        decode(&mut reader, bytes, crc, path)?
+    } else {
+        let checked = Checked::new((&mut reader).take(bytes));
+        let blocks = checkpoint_blocks::Decoder::new(checked);
+        let mut input = BufReader::with_capacity(BUFFER, blocks);
+        let envelope = serde_json::from_reader(&mut input).map_err(|e| invalid(e.to_string()))?;
+        let checked = input.into_inner().inner;
+        validate_checksum(checked, crc, path)?;
+        envelope
+    };
     if envelope.version != SAVE_VERSION {
         return Err(SaveError::Version {
             path: path.to_path_buf(),
@@ -240,11 +253,19 @@ fn decode<T: serde::de::DeserializeOwned>(
     let mut bytes = BufReader::with_capacity(BUFFER, Checked::new(reader.take(size)));
     let item =
         serde_json::from_reader(&mut bytes).map_err(|e| format_error(path, e.to_string()))?;
-    let checked = bytes.into_inner();
+    validate_checksum(bytes.into_inner(), crc, path)?;
+    Ok(item)
+}
+
+fn validate_checksum(
+    checked: Checked<io::Take<impl Read>>,
+    crc: u32,
+    path: &Path,
+) -> Result<(), SaveError> {
     if checked.inner.limit() != 0 || checked.crc.finalize() != crc {
         return Err(format_error(path, "save record checksum mismatch".into()));
     }
-    Ok(item)
+    Ok(())
 }
 
 pub(super) fn checkpoint(
@@ -274,7 +295,9 @@ fn write_checkpoint(world: &World, path: &Path, tmp: &Path) -> Result<Cursor, Sa
     let mut file = File::create(tmp).map_err(write_error)?;
     file.write_all(MAGIC).map_err(write_error)?;
     file.write_all(&[0; 12]).map_err(write_error)?;
-    let mut output = BufWriter::with_capacity(BUFFER, Checked::new(file));
+    let checked = Checked::new(BufWriter::with_capacity(BUFFER, file));
+    let blocks = checkpoint_blocks::Encoder::new(checked);
+    let mut output = BufWriter::with_capacity(BUFFER, blocks);
     serde_json::to_writer(
         &mut output,
         &EnvelopeRef {
@@ -285,12 +308,17 @@ fn write_checkpoint(world: &World, path: &Path, tmp: &Path) -> Result<Cursor, Sa
     .map_err(|e| super::encode_error(path, e))?;
     let output = output
         .into_inner()
-        .map_err(|e| write_error(e.into_error()))?;
+        .map_err(|e| write_error(e.into_error()))?
+        .inner;
     let crc = output.crc.finalize();
-    let mut file = output.inner;
+    let mut file = output
+        .inner
+        .into_inner()
+        .map_err(|e| write_error(e.into_error()))?;
     let end = file.stream_position().map_err(write_error)?;
     let mut checkpoint_id = [0; 12];
-    checkpoint_id[..8].copy_from_slice(&(end - CHECKPOINT_HEADER).to_le_bytes());
+    let size = (end - CHECKPOINT_HEADER) | CHECKPOINT_PACKED;
+    checkpoint_id[..8].copy_from_slice(&size.to_le_bytes());
     checkpoint_id[8..].copy_from_slice(&crc.to_le_bytes());
     file.seek(SeekFrom::Start(8)).map_err(write_error)?;
     file.write_all(&checkpoint_id).map_err(write_error)?;

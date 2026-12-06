@@ -6,7 +6,7 @@ use std::ops::{Index, IndexMut, Range};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-const BLOCK: usize = 1024;
+pub(crate) const BLOCK: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct History<T> {

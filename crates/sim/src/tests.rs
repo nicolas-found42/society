@@ -1045,7 +1045,7 @@ fn pair_world(seed: u64) -> World {
         places,
         buildings: crate::Settlement::default(),
         town: crate::Town::default(),
-        events: crate::History::default(),
+        events: crate::EventHistory::default(),
         weather: 1.0,
         weather_kind: crate::world::WeatherKind::Clear,
         temperature_c: 14,
@@ -1269,7 +1269,7 @@ fn the_child_is_an_ordinary_villager_next_turn() {
     assert!(w
         .events
         .iter()
-        .any(|e| e.kind == EventKind::Death && e.actor == name));
+        .any(|e| e.kind == EventKind::Death && e.actor.as_str() == name));
 }
 
 #[test]

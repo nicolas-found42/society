@@ -60,6 +60,10 @@ impl HistoryText {
         self.0.as_str()
     }
 
+    pub(crate) fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     fn recent(value: impl AsRef<str> + Into<String>) -> Self {
         let text = value.as_ref();
         if text.len() > MAX_RECENT_BYTES {
@@ -122,6 +126,12 @@ impl From<String> for HistoryText {
 impl PartialEq<&str> for HistoryText {
     fn eq(&self, other: &&str) -> bool {
         self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for HistoryText {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
     }
 }
 

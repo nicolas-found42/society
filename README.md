@@ -66,15 +66,16 @@ file, never a silent reset.
 ### Large saves
 
 Small villages use the portable JSON format. Once a world has at least 32,768
-events or 512 wards, its next live save switches to a single checkpoint file
-with checksummed turn updates appended. Updates are compressed when doing so
+events or 512 wards, its next live save switches to a single file with a
+compressed checkpoint and checksummed turn updates appended. Compression uses
+bounded blocks for checkpoints, and updates are compressed when doing so
 reduces the stored size. Each update is synced before the turn
 is reported saved, and a restart restores the exact saved state. The first
 conversion and observer interventions write a fresh checkpoint. An incomplete
 update at the end of the file is discarded on recovery.
 
 Existing JSON and compact saves open automatically. The portable export can
-also be opened by builds that predate compressed updates. To read a large
+also be opened by builds that predate compression. To read a large
 save with a JSON tool, export a copy while the village is paused:
 
 ```bash

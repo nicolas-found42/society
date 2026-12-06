@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use crate::town::delta::{CensusAnchor, CensusUpdate};
-use crate::{Agent, Building, Event, Fact, Place, PlaceState, Rng, WeatherKind, World};
+use crate::{
+    Agent, Building, Event, EventHistory, Fact, Place, PlaceState, Rng, WeatherKind, World,
+};
 
 #[derive(Debug)]
 struct FactAnchor {
@@ -125,10 +127,7 @@ impl<'a> TurnDelta<'a> {
         if anchor.turn.checked_add(1) != Some(*turn) || agents.len() < anchor.agents.len() {
             return Err("turn does not follow its save anchor");
         }
-        if anchor.events > events.len() {
-            return Err("event history shrank");
-        }
-        let new_events = events.range(anchor.events..events.len()).cloned().collect();
+        let new_events = capture_events(events, anchor.events)?;
         let agents = agents
             .iter()
             .enumerate()
@@ -302,4 +301,14 @@ impl<'a> TurnDelta<'a> {
         world.halted = self.halted;
         Ok(())
     }
+}
+
+fn capture_events(events: &EventHistory, from: usize) -> Result<Vec<Event>, &'static str> {
+    if from > events.len() {
+        return Err("event history shrank");
+    }
+    Ok(events
+        .range(from..events.len())
+        .map(Event::into_owned)
+        .collect())
 }

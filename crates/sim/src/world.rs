@@ -1385,13 +1385,13 @@ pub enum EventKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Event {
+pub struct Event<Text = crate::HistoryText> {
     pub turn: u64,
-    pub actor: crate::HistoryText,
+    pub actor: Text,
     pub place: Place,
     pub kind: EventKind,
-    pub action: crate::HistoryText,
-    pub text: crate::HistoryText,
+    pub action: Text,
+    pub text: Text,
     /// Actual spoken words (`true`) vs narrator/system prose (`false`).
     /// Only spoken lines enter conversation history
     /// (`recent_place_dialogue`): deaths, births, foundings, halts,
@@ -1401,7 +1401,7 @@ pub struct Event {
     #[serde(default)]
     pub spoken: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub social: Option<crate::HistoryText>,
+    pub social: Option<Text>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intensity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1409,10 +1409,29 @@ pub struct Event {
     pub divine: bool,
 }
 
-impl Event {
+impl<Text: std::fmt::Display> Event<Text> {
     #[must_use]
     pub fn line(&self) -> String {
         format!("{} at the {}: {}", self.actor, self.place.id(), self.text)
+    }
+}
+
+impl Event<&crate::HistoryText> {
+    #[must_use]
+    pub fn into_owned(self) -> Event {
+        Event {
+            turn: self.turn,
+            actor: self.actor.clone(),
+            place: self.place,
+            kind: self.kind,
+            action: self.action.clone(),
+            text: self.text.clone(),
+            spoken: self.spoken,
+            social: self.social.cloned(),
+            intensity: self.intensity,
+            grounded: self.grounded,
+            divine: self.divine,
+        }
     }
 }
 
@@ -1427,7 +1446,7 @@ pub struct World {
     pub buildings: crate::Settlement,
     #[serde(default)]
     pub town: crate::Town,
-    pub events: crate::History<Event>,
+    pub events: crate::EventHistory,
     /// Weather multiplier for harvest this day.
     pub weather: f32,
     #[serde(default = "default_weather_kind")]
@@ -1610,7 +1629,7 @@ impl World {
             places,
             buildings: crate::Settlement::default(),
             town: crate::Town::default(),
-            events: crate::History::default(),
+            events: crate::EventHistory::default(),
             weather: 1.0,
             weather_kind: WeatherKind::Clear,
             temperature_c: 14,
@@ -1880,7 +1899,7 @@ impl World {
                         let reachable = self.events.range(window.clone()).any(|e| {
                             e.turn >= pr.made_turn
                                 && e.turn <= turn
-                                && e.actor == pr.to
+                                && e.actor.as_str() == pr.to
                                 && self.events.range(window.clone()).any(|k| {
                                     k.turn == e.turn && k.actor == keeper && k.place == e.place
                                 })
