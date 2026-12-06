@@ -397,13 +397,16 @@ impl<'a> CensusUpdate<'a> {
             .wards
             .get(anchor.wards.len()..)
             .ok_or("ward history shrank")?;
+        let mut rows = Vec::with_capacity(anchor.wards.len());
         let mut sizes = Vec::new();
-        let rows = anchor
-            .wards
-            .iter()
-            .zip(&town.wards)
-            .map(|(prior, ward)| WardUpdate::capture(prior, &anchor.cohorts, ward, &mut sizes))
-            .collect::<Result<_, _>>()?;
+        for (prior, ward) in anchor.wards.iter().zip(&town.wards) {
+            rows.push(WardUpdate::capture(
+                prior,
+                &anchor.cohorts,
+                ward,
+                &mut sizes,
+            )?);
+        }
         Ok(Self {
             next_resident: town.next_resident,
             year: town.year,

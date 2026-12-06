@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::agent_lists::{AgentLists, ListPatch};
 use crate::town::delta::{CensusAnchor, CensusUpdate};
 use crate::{
-    Agent, Building, Event, EventHistory, Fact, Place, PlaceState, Rng, WeatherKind, World,
+    Agent, Building, Event, EventHistory, Fact, FactHistory, Place, PlaceState, Rng, WeatherKind,
+    World,
 };
 
 #[derive(Debug)]
@@ -113,23 +114,44 @@ impl TurnSaveBaseline {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AgentPatch<'a> {
-    #[serde(serialize_with = "serialize_agent_patch_state")]
-    state: Cow<'a, Agent>,
+    state: AgentPatchState<'a>,
     lists: ListPatch<'a>,
 }
 
-#[expect(
-    clippy::ptr_arg,
-    reason = "Serde passes the field by reference and its ownership indicates how it was created"
-)]
+#[derive(Debug)]
+enum AgentPatchState<'a> {
+    Borrowed(&'a Agent),
+    Decoded(Box<Agent>),
+}
+
+impl AgentPatchState<'_> {
+    fn agent(&self) -> &Agent {
+        match self {
+            Self::Borrowed(agent) => agent,
+            Self::Decoded(agent) => agent,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentPatchState<'_> {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Box::deserialize(input).map(Self::Decoded)
+    }
+}
+
+impl Serialize for AgentPatchState<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Borrowed(agent) => serialize_agent_patch_state(agent, serializer),
+            Self::Decoded(agent) => agent.serialize(serializer),
+        }
+    }
+}
+
 fn serialize_agent_patch_state<S: Serializer>(
-    state: &Cow<'_, Agent>,
+    agent: &Agent,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let Cow::Borrowed(agent) = state else {
-        return state.serialize(serializer);
-    };
-
     // Agent's derived deserializer accepts fields in declaration order.
     // Lists and historical facts travel separately in AgentUpdate.
     let empty: [(); 0] = [];
@@ -182,8 +204,8 @@ impl AgentPatch<'_> {
     fn matches(&self, old: &Agent) -> bool {
         self.lists.matches(old)
             && match &self.state {
-                Cow::Borrowed(_) => true,
-                Cow::Owned(state) => {
+                AgentPatchState::Borrowed(_) => true,
+                AgentPatchState::Decoded(state) => {
                     state.facts.is_empty()
                         && state.memories.is_empty()
                         && state.relations.is_empty()
@@ -196,10 +218,59 @@ impl AgentPatch<'_> {
 
     fn finite(&self) -> bool {
         let state_is_finite = match &self.state {
-            Cow::Borrowed(agent) => agent.scalar_floats_are_finite(),
-            Cow::Owned(agent) => agent.current_floats_are_finite(),
+            AgentPatchState::Borrowed(agent) => agent.scalar_floats_are_finite(),
+            AgentPatchState::Decoded(agent) => agent.current_floats_are_finite(),
         };
         state_is_finite && self.lists.finite()
+    }
+}
+
+#[derive(Debug)]
+enum FactDelta<'a> {
+    Borrowed {
+        history: &'a FactHistory,
+        from: usize,
+    },
+    Decoded(Vec<Fact>),
+}
+
+impl FactDelta<'_> {
+    fn finite(&self) -> bool {
+        match self {
+            Self::Borrowed { history, from } => history
+                .range(*from..history.len())
+                .all(|fact| fact.confidence.is_finite()),
+            Self::Decoded(facts) => facts.iter().all(|fact| fact.confidence.is_finite()),
+        }
+    }
+
+    fn apply(self, history: &mut FactHistory) {
+        match self {
+            Self::Borrowed {
+                history: original,
+                from,
+            } => {
+                history.extend(original.range(from..original.len()).map(Fact::into_owned));
+            },
+            Self::Decoded(facts) => history.extend(facts),
+        }
+    }
+}
+
+impl Serialize for FactDelta<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Borrowed { history, from } => {
+                serializer.collect_seq(history.range(*from..history.len()))
+            },
+            Self::Decoded(facts) => facts.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FactDelta<'_> {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Vec::deserialize(input).map(Self::Decoded)
     }
 }
 
@@ -210,10 +281,10 @@ struct AgentUpdate<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<Box<Agent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    patch: Option<Box<AgentPatch<'a>>>,
+    patch: Option<AgentPatch<'a>>,
     invalidations: Vec<(usize, Option<u64>)>,
     prior_facts: usize,
-    new_facts: Vec<Fact>,
+    new_facts: FactDelta<'a>,
 }
 
 impl<'a> AgentUpdate<'a> {
@@ -240,10 +311,10 @@ impl<'a> AgentUpdate<'a> {
             |baseline| {
                 (
                     None,
-                    Some(Box::new(AgentPatch {
-                        state: Cow::Borrowed(agent),
+                    Some(AgentPatch {
+                        state: AgentPatchState::Borrowed(agent),
                         lists: ListPatch::between(baseline, agent),
-                    })),
+                    }),
                 )
             },
         );
@@ -252,11 +323,10 @@ impl<'a> AgentUpdate<'a> {
             patch,
             invalidations,
             prior_facts: len,
-            new_facts: agent
-                .facts
-                .range(len..agent.facts.len())
-                .map(Fact::into_owned)
-                .collect(),
+            new_facts: FactDelta::Borrowed {
+                history: &agent.facts,
+                from: len,
+            },
         })
     }
 
@@ -264,7 +334,7 @@ impl<'a> AgentUpdate<'a> {
         let name = match (&self.state, &self.patch) {
             (Some(state), None) if state.facts.is_empty() => &state.name,
             (None, Some(patch)) if old.is_some_and(|agent| patch.matches(agent)) => {
-                &patch.state.name
+                &patch.state.agent().name
             },
             _ => return false,
         };
@@ -280,17 +350,17 @@ impl<'a> AgentUpdate<'a> {
         self.state
             .as_ref()
             .is_none_or(|state| state.current_floats_are_finite())
-            && self.patch.as_ref().is_none_or(|patch| patch.finite())
-            && self.new_facts.iter().all(|f| f.confidence.is_finite())
+            && self.patch.as_ref().is_none_or(AgentPatch::finite)
+            && self.new_facts.finite()
     }
 
     fn apply(self, index: usize, agents: &mut Vec<Agent>) {
         let mut old = agents.get_mut(index);
         let mut agent = if let Some(patch) = self.patch {
-            let AgentPatch { state, lists } = *patch;
+            let AgentPatch { state, lists } = patch;
             let mut state = match state {
-                Cow::Borrowed(agent) => agent.save_copy(),
-                Cow::Owned(agent) => agent,
+                AgentPatchState::Borrowed(agent) => agent.save_copy(),
+                AgentPatchState::Decoded(agent) => *agent,
             };
             lists.apply(
                 old.as_mut().expect("verified agent patch predecessor"),
@@ -305,10 +375,10 @@ impl<'a> AgentUpdate<'a> {
             for (offset, invalid_at) in self.invalidations {
                 agent.facts.set_invalid_at(offset, invalid_at);
             }
-            agent.facts.extend(self.new_facts);
+            self.new_facts.apply(&mut agent.facts);
             *old = agent;
         } else {
-            agent.facts.extend(self.new_facts);
+            self.new_facts.apply(&mut agent.facts);
             agents.push(agent);
         }
     }
@@ -436,19 +506,16 @@ impl<'a> TurnDelta<'a> {
         if anchor.events > events.len() {
             return Err("event history shrank");
         }
-        let agents = agents
-            .iter()
-            .enumerate()
-            .map(|(index, agent)| {
-                AgentUpdate::capture(
-                    agent,
-                    anchor.agents.get(index),
-                    baseline
-                        .and_then(|baseline| baseline.agents.get(index))
-                        .and_then(Option::as_ref),
-                )
-            })
-            .collect::<Result<_, &'static str>>()?;
+        let mut updates = Vec::with_capacity(agents.len());
+        for (index, agent) in agents.iter().enumerate() {
+            updates.push(AgentUpdate::capture(
+                agent,
+                anchor.agents.get(index),
+                baseline
+                    .and_then(|baseline| baseline.agents.get(index))
+                    .and_then(Option::as_ref),
+            )?);
+        }
 
         let buildings = Place::ALL
             .into_iter()
@@ -479,7 +546,7 @@ impl<'a> TurnDelta<'a> {
             turn: *turn,
             day: *day,
             prior_events: anchor.events,
-            agents,
+            agents: updates,
             places: places.clone(),
             buildings,
             town: TownUpdate {
@@ -580,6 +647,60 @@ mod tests {
     use crate::{Belief, Memory, MemoryKind};
 
     #[test]
+    fn borrowed_fact_tails_keep_invalidations_and_exact_serialized_rows() {
+        let mut before = World::founding(7);
+        before.agents[0].record_fact("store", "open", 0, 0.9);
+        let anchor = SaveAnchor::capture(&before);
+        let baseline = TurnSaveBaseline::capture(&before);
+        let mut after = before.clone();
+        after.turn += 1;
+        after.agents[0].record_fact("store", "closed", after.turn, -0.0);
+        let fact = Fact {
+            id: u64::MAX,
+            subject: "é".into(),
+            text: "observed\nfrom the path".into(),
+            valid_at: u64::MAX - 2,
+            invalid_at: Some(u64::MAX - 1),
+            expired_at: Some(u64::MAX),
+            confidence: f32::from_bits(1),
+        };
+        after.agents[0].facts.push(fact.clone());
+
+        let captured = TurnDelta::with_baseline(&anchor, &after, Some(&baseline)).unwrap();
+        let agent = &captured.agents[0];
+        assert_eq!(
+            agent.invalidations,
+            vec![(before.agents[0].facts.len() - 1, Some(1))]
+        );
+        assert!(matches!(
+            agent.new_facts,
+            FactDelta::Borrowed { from, .. } if from == before.agents[0].facts.len()
+        ));
+        let bytes = serde_json::to_vec(&captured).unwrap();
+        let decoded: TurnDelta<'static> = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            matches!(&decoded.agents[0].new_facts, FactDelta::Decoded(rows) if rows.len() == 2)
+        );
+        for delta in [captured, decoded] {
+            assert!(delta.finite());
+            let mut loaded = before.clone();
+            delta.apply(&mut loaded).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&loaded).unwrap(),
+                serde_json::to_vec(&after).unwrap()
+            );
+        }
+
+        after.agents[0].facts.push(Fact {
+            confidence: f32::NAN,
+            ..fact
+        });
+        assert!(!TurnDelta::with_baseline(&anchor, &after, Some(&baseline))
+            .unwrap()
+            .finite());
+    }
+
+    #[test]
     fn borrowed_event_tails_match_owned_frames_and_both_replay_paths() {
         let event: Event = Event {
             turn: 0,
@@ -659,7 +780,7 @@ mod tests {
 
         let delta = TurnDelta::with_baseline(&anchor, &after, Some(&baseline)).unwrap();
         let patch = delta.agents[0].patch.as_ref().unwrap();
-        assert!(matches!(patch.state, Cow::Borrowed(_)));
+        assert!(matches!(patch.state, AgentPatchState::Borrowed(_)));
         let encoded = serde_json::to_vec(&delta).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(json["agents"][0].get("state").is_none());
