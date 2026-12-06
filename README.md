@@ -188,17 +188,20 @@ survival need beat it regardless of score.
 
 ## Watch the settlement grow
 
-Villagers build when they have timber, energy and enough to eat. Local projects
-produce space for stores, jobs and services. Once the village has a cottage and
-a food surplus, an arriving group can settle the first ward. Once a ward
-opens, residents stop adding projects to a landmark when another would
-provide no extra capacity. From then on,
-ward births reflect the number and ages of adults, available beds, and how
-much food and water will remain after rationing. A ward needs at least two
-adults of reproductive age for births. Shortages raise mortality across all
-ages, with the greatest risk for young children and older residents. The
-risk to infants and young children also rises as tenements fill, especially
-where the water supply has little capacity to spare. A cistern completed at
+Villagers build when they have timber, energy and enough to eat. From founding,
+they start projects that add usable capacity for stores, jobs and services.
+Several villagers can share the work, and final construction takes a later
+turn. Once the village has a cottage and a food surplus, an arriving group
+can settle the first ward.
+
+Ward births reflect the number and ages of adults, available beds, and how
+much food and water will remain after rationing. The age-based rate peaks in
+the early thirties. A ward needs at least two residents of reproductive age.
+In small wards, births can cluster or skip a year, and caring for an infant
+reduces the number of pairs that can have another birth that year. Shortages
+raise mortality across all ages, with the greatest risk for young children and
+older residents. The risk to infants and young children also rises as tenements
+fill, especially where the water supply has little capacity to spare. A cistern completed at
 census starts protecting children in the next growing year. Small age groups can
 lose several people in a bad year or lose nobody. When a crowded
 ward can spare supplies and workers, settlers take children and adults from

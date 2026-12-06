@@ -191,13 +191,12 @@ pub(crate) fn plan(w: &World, a: &Agent) -> Option<Timber> {
 }
 
 fn needs_work(w: &World, district: Place) -> bool {
-    let kind = BuildingKind::for_district(district);
     let plots = w.buildings.at(district);
-    // During founding, villagers explore projects around the original map.
-    // After the first ward opens, additional capacity belongs in the wards.
-    w.town.wards().is_empty()
-        || plots.last().is_some_and(|plot| !plot.is_complete())
-        || plots.len() < kind.useful_per_landmark() as usize
+    if let Some(site) = plots.last().filter(|site| !site.is_complete()) {
+        // Builders can work together, but the final work needs a later turn.
+        return w.turn > site.started_turn || site.work_done < site.kind.work_required() - 1;
+    }
+    plots.len() < BuildingKind::for_district(district).useful_per_landmark() as usize
 }
 
 pub(crate) fn work(w: &mut World, actor: &str, district: Place, timber: Timber) -> (bool, String) {
@@ -254,6 +253,58 @@ pub(crate) fn work(w: &mut World, actor: &str, district: Place, timber: Timber) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_cannot_finish_on_the_start_turn_or_repeat_finished_capacity() {
+        let mut world = World::founding(7);
+        world.turn = FOUNDING_GRACE_TURNS;
+        let district = Place::Market;
+        let kind = BuildingKind::for_district(district);
+        for name in ["Ada", "Bo"] {
+            let builder = world.agent_mut(name).unwrap();
+            builder.place = district;
+            builder.wood = 3;
+            builder.energy = 10;
+            builder.hunger = 0;
+            builder.thirst = 0;
+        }
+        let intent = crate::Intent::parse("build", district).unwrap();
+        let build = |world: &mut World, name| {
+            crate::apply(world, name, &intent, "", crate::SocialAct::None).accepted
+        };
+
+        assert!(build(&mut world, "Ada"));
+        assert!(build(&mut world, "Bo"));
+        let builder = world.agent("Bo").unwrap();
+        let supplies = (builder.energy, builder.wood);
+        assert!(!build(&mut world, "Bo"));
+        let builder = world.agent("Bo").unwrap();
+        assert_eq!((builder.energy, builder.wood), supplies);
+        assert_eq!(world.buildings.completed_at(district), 0);
+        assert_eq!(
+            world.buildings.at(district)[0].work_done,
+            kind.work_required() - 1
+        );
+
+        world.turn += 1;
+        assert!(build(&mut world, "Bo"));
+        assert_eq!(world.buildings.completed_at(district), 1);
+        assert!(!build(&mut world, "Ada"));
+        assert_eq!(world.town.wards(), []);
+
+        // A save from before the limit may already have paid for another site.
+        world.buildings.at_mut(district).push(Building {
+            district,
+            plot: 2,
+            kind,
+            started_turn: FOUNDING_GRACE_TURNS,
+            work_done: kind.work_required() - 1,
+            completed_turn: None,
+        });
+        assert!(build(&mut world, "Ada"));
+        assert_eq!(world.buildings.completed_at(district), 2);
+        assert!(!build(&mut world, "Ada"));
+    }
 
     #[test]
     fn building_spends_timber_only_when_work_is_accepted() {
@@ -369,7 +420,6 @@ mod tests {
         assert_eq!(world.living().count(), 9);
         assert_eq!(world.core_completed_buildings(), 0);
         let mut paid = 0;
-        let mut at_opening = None;
         while world.turn < 3_000 {
             let record = crate::step(&mut world).expect("the founding village keeps living");
             paid += record
@@ -377,15 +427,12 @@ mod tests {
                 .iter()
                 .filter(|a| a.accepted && a.action == "build")
                 .count();
-            if at_opening.is_none() && !world.town.wards().is_empty() {
-                at_opening = Some(Place::ALL.map(|district| world.buildings.at(district).len()));
-            }
         }
-        let at_opening = at_opening.expect("a ward opened");
+        assert_ne!(world.town.wards(), []);
         assert!(world.core_completed_buildings() >= Place::ALL.len());
-        for (district, opening_plots) in Place::ALL.into_iter().zip(at_opening) {
+        for district in Place::ALL {
             let limit = BuildingKind::for_district(district).useful_per_landmark() as usize;
-            assert!(world.buildings.at(district).len() <= limit.max(opening_plots));
+            assert!(world.buildings.at(district).len() <= limit);
         }
         assert!(world.living().count() > 0);
         assert_eq!(

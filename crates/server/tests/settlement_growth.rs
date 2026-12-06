@@ -6,6 +6,60 @@ mod tests {
     use society_sim::{step, Place, World};
 
     #[test]
+    #[ignore = "headless founding-to-growth trajectory"]
+    fn founding_village_reaches_a_growth_milestone_after_reloading() {
+        let mut world = World::founding(7);
+        let path =
+            std::env::temp_dir().join(format!("society-village-growth-{}.soc", std::process::id()));
+        let mut previous = (world.population(), world.completed_buildings());
+        assert_eq!(previous, (9, 0));
+        let mut reloaded = false;
+
+        while world.population() < 1_000 && world.completed_buildings() < 100 {
+            assert!(world.turn < 160_000, "growth stalled at {previous:?}");
+            previous = (world.population(), world.completed_buildings());
+            if !reloaded && previous.0 >= 100 && world.turn % 144 == 143 {
+                persistence::save(&world, &path).unwrap();
+                let mut resumed = persistence::load(&path).unwrap().unwrap();
+                std::fs::remove_file(&path).unwrap();
+                for _ in 0..3 {
+                    let uninterrupted = step(&mut world).unwrap();
+                    let loaded = step(&mut resumed).unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&uninterrupted).unwrap(),
+                        serde_json::to_vec(&loaded).unwrap()
+                    );
+                }
+                assert_eq!(world.town, resumed.town);
+                assert_eq!(world.buildings, resumed.buildings);
+                world = resumed;
+                reloaded = true;
+            } else {
+                step(&mut world).unwrap();
+            }
+        }
+
+        assert!(reloaded);
+        assert!(previous.0 < 1_000 && previous.1 < 100);
+        assert!(world.town.wards().len() > 1);
+        assert!(world.core_completed_buildings() <= 18);
+        assert!(world.buildings.iter().all(|building| {
+            building
+                .completed_turn
+                .is_none_or(|finished| building.started_turn < finished)
+        }));
+        println!(
+            "seed {} turn {} population {} buildings {} core {} wards {} previous {previous:?}",
+            world.seed,
+            world.turn,
+            world.population(),
+            world.completed_buildings(),
+            world.core_completed_buildings(),
+            world.town.wards().len(),
+        );
+    }
+
+    #[test]
     #[ignore = "full founding-to-city run with a real save and reload"]
     fn the_same_village_exceeds_both_growth_thresholds() {
         let mut world = World::founding(7);

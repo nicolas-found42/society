@@ -5,18 +5,19 @@ use crate::rng::Rng;
 
 pub(super) const RATE_SCALE: u32 = 10_000;
 pub(super) const INFANT_MORTALITY: u32 = 1_800;
+pub(super) const SMALL_GROUP: u32 = 8;
 
 pub(super) const fn fertility(age: u64) -> u32 {
     // Cohorts represent both sexes, so the rates already account for the
     // fraction able to bear children. Partnership and spacing are averaged.
     match age {
-        16..=19 => 80,
-        20..=24 => 670,
-        25..=29 => 1_250,
-        30..=34 => 1_180,
-        35..=39 => 825,
-        40..=44 => 420,
-        45..=49 => 65,
+        16..=19 => 50,
+        20..=24 => 250,
+        25..=29 => 950,
+        30..=34 => 1_460,
+        35..=39 => 1_125,
+        40..=44 => 585,
+        45..=49 => 90,
         _ => 0,
     }
 }
@@ -48,7 +49,7 @@ pub(super) fn losses(people: u32, rate: u32, rng: &mut Rng) -> u32 {
     match rate {
         0 => 0,
         RATE_SCALE => people,
-        _ if people <= 8 => (0..people)
+        _ if people <= SMALL_GROUP => (0..people)
             .filter(|_| rng.below(RATE_SCALE as usize) < rate as usize)
             .count() as u32,
         _ => (people * rate + rng.below(RATE_SCALE as usize) as u32) / RATE_SCALE,
@@ -86,7 +87,14 @@ mod tests {
             survival *= f64::from(RATE_SCALE - mortality(age)) / f64::from(RATE_SCALE);
         }
         assert!((30.0..41.0).contains(&expected_years));
+    }
+
+    #[test]
+    fn fertility_peaks_in_the_early_thirties_at_about_four_and_a_half_births() {
+        let peak = (0..100).map(fertility).max().unwrap();
+        assert!((30..=34).all(|age| fertility(age) == peak));
+        assert!(fertility(22) < fertility(27) && fertility(37) < peak);
         let lifetime_births = 2 * (0..100).map(fertility).sum::<u32>();
-        assert!((43_000..50_000).contains(&lifetime_births));
+        assert!((44_000..46_000).contains(&lifetime_births));
     }
 }

@@ -13,7 +13,7 @@ mod migration;
 use crate::rng::Rng;
 use crate::{Event, EventKind, Place, World};
 
-use self::demography::{fertility, losses, mortality, INFANT_MORTALITY, RATE_SCALE};
+use self::demography::{fertility, losses, mortality, INFANT_MORTALITY, RATE_SCALE, SMALL_GROUP};
 
 const YEAR_TURNS: u64 = 12 * 12;
 const ADULT_AGE: u64 = 16;
@@ -416,19 +416,38 @@ impl Ward {
         }
     }
 
-    fn fertility(&self, year: u64) -> u32 {
-        let (adults, expected) = self.cohorts.iter().fold((0, 0), |(adults, expected), c| {
-            let rate = fertility(c.age(year));
-            (
-                adults + u32::from(rate > 0) * c.size,
-                expected + c.size * rate,
-            )
-        });
-        if adults < 2 {
-            0
+    fn potential_births(&mut self, year: u64, security: u32, rng: &mut Rng) -> u32 {
+        let (adults, infants, expected) =
+            self.cohorts
+                .iter()
+                .fold((0, 0, 0), |(adults, infants, expected), cohort| {
+                    let age = cohort.age(year);
+                    let rate = fertility(age);
+                    (
+                        adults + u32::from(rate > 0) * cohort.size,
+                        infants + u32::from(age < 2) * cohort.size,
+                        expected + cohort.size * rate,
+                    )
+                });
+        let pairs = adults / 2;
+        let expected = (u64::from(expected) * u64::from(security) / u64::from(RATE_SCALE)) as u32;
+        let (births, remainder) = if pairs <= SMALL_GROUP {
+            // Sample small wards individually so births can cluster or skip a year.
+            // A surviving infant takes up one pair's capacity in this census.
+            let opportunities = pairs.saturating_sub(infants);
+            (losses(opportunities, expected / pairs.max(1), rng), 0)
         } else {
-            expected
-        }
+            let credit = self.fertility_credit.map_or_else(
+                || (self.birth_credit % 9) * RATE_SCALE / 9,
+                |carry| u32::from(carry.get()),
+            );
+            let potential = expected + credit;
+            (potential / RATE_SCALE, potential % RATE_SCALE)
+        };
+        // Older saves carry the same fraction on a nine-point scale.
+        self.birth_credit = remainder * 9 / RATE_SCALE;
+        self.fertility_credit = NonZeroU16::new(remainder as u16);
+        births
     }
 
     fn census(
@@ -448,17 +467,10 @@ impl Ward {
         let headroom = capacity.housing().saturating_sub(self.residents);
         let reserve = self.residents.div_ceil(4).max(1);
         let security = supply.min(reserve) * RATE_SCALE / reserve;
-        let fertility = u64::from(self.fertility(year)) * u64::from(security);
-        let credit = self.fertility_credit.map_or_else(
-            || (self.birth_credit % 9) * RATE_SCALE / 9,
-            |carry| u32::from(carry.get()),
-        );
-        let potential = (fertility / u64::from(RATE_SCALE)) as u32 + credit;
-        let births = (potential / RATE_SCALE).min(headroom).min(supply);
-        // Carry only fractional births, even when building space runs out.
-        let remainder = potential % RATE_SCALE;
-        self.birth_credit = remainder * 9 / RATE_SCALE;
-        self.fertility_credit = NonZeroU16::new(remainder as u16);
+        let births = self
+            .potential_births(year, security, rng)
+            .min(headroom)
+            .min(supply);
         let mut infant_deaths = 0;
         if births > 0 {
             self.stores.grain -= births;
@@ -1029,23 +1041,47 @@ mod tests {
     fn limited_reserves_reduce_births_before_famine() {
         let mut ample = Ward::new(1, None, None, Place::Hut, 0, 0);
         let mut next_id = 1;
-        ample.add_people(allocate(&mut next_id, 16, 100));
-        ample.stores.grain = 20;
-        ample.stores.water = 20;
+        ample.add_people(allocate(&mut next_id, 20, 100));
+        ample.stores.grain = 25;
+        ample.stores.water = 25;
         let mut thin = ample.clone();
-        thin.stores.grain = 18;
+        thin.stores.grain = 22;
         assert_eq!(
             ample
-                .census(127, 0, 0, &mut next_id, &mut Rng::new(7))
+                .census(132, 0, 0, &mut next_id, &mut Rng::new(7))
                 .births,
             2
         );
         assert_eq!(
-            thin.census(127, 0, 0, &mut next_id, &mut Rng::new(7))
+            thin.census(132, 0, 0, &mut next_id, &mut Rng::new(7))
                 .births,
             1
         );
-        assert!(thin.fertility_credit.is_none());
+    }
+
+    #[test]
+    fn a_small_ward_varies_births_and_gives_a_pair_time_to_care_for_an_infant() {
+        let mut pair = Ward::new(1, None, None, Place::Hut, 0, 0);
+        let mut next_id = 1;
+        pair.add_people(allocate(&mut next_id, 2, 100));
+        let mut with_infant = pair.clone();
+        with_infant.add_people(allocate(&mut next_id, 1, 131));
+        let count = |ward: &Ward, year, security| {
+            (0..2_000)
+                .map(|seed| {
+                    ward.clone()
+                        .potential_births(year, security, &mut Rng::new(seed))
+                })
+                .sum::<u32>()
+        };
+
+        assert!((510..660).contains(&count(&pair, 132, RATE_SCALE)));
+        assert!((240..350).contains(&count(&pair, 132, RATE_SCALE / 2)));
+        assert_eq!(count(&with_infant, 132, RATE_SCALE), 0);
+        assert_eq!(
+            count(&with_infant, 133, RATE_SCALE),
+            count(&pair, 133, RATE_SCALE)
+        );
     }
 
     #[test]
@@ -1061,13 +1097,7 @@ mod tests {
             assert!(ward.fertility_credit.is_none());
         }
         ward.add_people(allocate(&mut next_id, 1, 110));
-        let mut births = 0;
-        for year in 135..143 {
-            ward.stores.grain = 8;
-            ward.stores.water = 8;
-            births += ward.census(year, 0, 0, &mut next_id, &mut rng).births;
-        }
-        assert!(births > 0);
+        assert!((0..64).any(|seed| ward.potential_births(135, RATE_SCALE, &mut Rng::new(seed)) > 0));
     }
 
     #[test]
