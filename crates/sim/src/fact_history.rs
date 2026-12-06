@@ -281,39 +281,49 @@ enum DenseRows {
 }
 
 impl DenseRows {
+    const SHORT_BYTES: usize = BLOCK * size_of::<ShortFact>() + size_of::<SubjectCodes>();
+    const FULL_BYTES: usize = BLOCK * size_of::<DenseFact>() + size_of::<SubjectCodes>();
+    const GROUPED_BYTES: usize = BLOCK * size_of::<ShortFact>() + size_of::<GroupedDates>();
+
     fn seal(full: Vec<DenseFact>, subjects: &SubjectCodes) -> Self {
-        let mut short = Vec::with_capacity(full.len());
+        debug_assert_eq!(full.len(), BLOCK);
+        let grouped = match Self::grouped(&full, subjects) {
+            Some((rows, bytes)) if bytes < Self::SHORT_BYTES => return rows,
+            candidate => candidate,
+        };
+        // A tied short layout wins over grouped, while a tie with full
+        // favors full. Stop when another exception would exceed that limit.
+        let short_limit = grouped
+            .as_ref()
+            .map_or(Self::FULL_BYTES - 1, |(_, bytes)| *bytes);
+        let mut short = Vec::with_capacity(BLOCK);
         let mut exceptions = Vec::new();
-        let room = full.len() * (size_of::<DenseFact>() - size_of::<ShortFact>());
         for (index, &row) in full.iter().enumerate() {
             short.push(if let Some(row) = ShortFact::pack(row) {
                 row
             } else {
-                exceptions.push(DateException::new(index, row));
-                if exceptions.len() * size_of::<DateException>() >= room {
-                    let full_size = full.len() * size_of::<DenseFact>();
-                    return Self::grouped(&full, subjects, full_size)
-                        .unwrap_or_else(|| Self::Full(full.into_boxed_slice()));
+                if Self::SHORT_BYTES + (exceptions.len() + 1) * size_of::<DateException>()
+                    > short_limit
+                {
+                    return grouped
+                        .map_or_else(|| Self::Full(full.into_boxed_slice()), |(rows, _)| rows);
                 }
+                exceptions.push(DateException::new(index, row));
                 ShortFact::with_dates(row, 0, SHORT_END_EXTERNAL)
             });
         }
-        let short_size =
-            short.len() * size_of::<ShortFact>() + exceptions.len() * size_of::<DateException>();
-        Self::grouped(&full, subjects, short_size).unwrap_or_else(|| Self::Short {
+        Self::Short {
             rows: short
                 .into_boxed_slice()
                 .try_into()
                 .expect("a sealed block contains the full row count"),
             exceptions: exceptions.into_boxed_slice(),
-        })
+        }
     }
 
     /// Dates start from a base every 16 rows. The saved offset bits hold the
     /// subject code, so blocks using this layout do not need a subject column.
-    fn grouped(full: &[DenseFact], subjects: &SubjectCodes, previous_size: usize) -> Option<Self> {
-        let room = previous_size + size_of::<SubjectCodes>()
-            - (BLOCK * size_of::<ShortFact>() + size_of::<GroupedDates>());
+    fn grouped(full: &[DenseFact], subjects: &SubjectCodes) -> Option<(Self, usize)> {
         let mut bases = [0; BLOCK / GROUP_ROWS];
         let mut rows = Vec::with_capacity(BLOCK);
         let mut exceptions = Vec::new();
@@ -327,25 +337,31 @@ impl DenseRows {
                     if let Some(short) = ShortFact::pack_grouped(row, base, subject) {
                         short
                     } else {
-                        exceptions.push(DateException::new(index, row));
-                        if exceptions.len() * size_of::<DateException>() >= room {
+                        if Self::GROUPED_BYTES + (exceptions.len() + 1) * size_of::<DateException>()
+                            >= Self::FULL_BYTES
+                        {
                             return None;
                         }
+                        exceptions.push(DateException::new(index, row));
                         ShortFact::with_dates(row, subject << GROUP_VALID_BITS, SHORT_END_EXTERNAL)
                     },
                 );
             }
         }
-        Some(Self::Grouped {
-            rows: rows
-                .into_boxed_slice()
-                .try_into()
-                .expect("a sealed block contains the full row count"),
-            dates: Box::new(GroupedDates {
-                bases,
-                exceptions: exceptions.into_boxed_slice(),
-            }),
-        })
+        let bytes = Self::GROUPED_BYTES + exceptions.len() * size_of::<DateException>();
+        Some((
+            Self::Grouped {
+                rows: rows
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("a sealed block contains the full row count"),
+                dates: Box::new(GroupedDates {
+                    bases,
+                    exceptions: exceptions.into_boxed_slice(),
+                }),
+            },
+            bytes,
+        ))
     }
 
     fn get(&self, index: usize) -> DenseFact {
@@ -1207,6 +1223,44 @@ mod tests {
             DenseRows::seal(full, &[0; BLOCK / 2]),
             DenseRows::Full(_)
         ));
+    }
+
+    #[test]
+    fn fact_layout_selection_preserves_byte_ties_and_decoded_rows() {
+        let subjects = [0; BLOCK / 2];
+        let exception_bytes = size_of::<DateException>();
+        let short_tie = (DenseRows::SHORT_BYTES - DenseRows::GROUPED_BYTES) / exception_bytes;
+        let full_tie = (DenseRows::FULL_BYTES - DenseRows::GROUPED_BYTES) / exception_bytes;
+        let offset = u32::from(GROUP_VALID_MASK) + 1;
+        let outside_group =
+            DenseFact((offset << DENSE_TEXT_BITS) | (offset << DENSE_INVALID_SHIFT));
+        let long_delay = DenseFact(u32::from(SHORT_END_OPEN) << DENSE_INVALID_SHIFT);
+        let high_valid = u32::from(SHORT_VALID_MASK) + 1;
+        let outside_short =
+            DenseFact((high_valid << DENSE_TEXT_BITS) | (high_valid << DENSE_INVALID_SHIFT));
+        let mut original = vec![DenseFact(0); BLOCK];
+
+        let compare = |original: &[DenseFact]| {
+            let sealed = DenseRows::seal(original.to_vec(), &subjects);
+            for (index, row) in original.iter().enumerate() {
+                assert_eq!(sealed.get(index).0, row.0);
+            }
+            sealed
+        };
+        for row in original.iter_mut().step_by(2).take(short_tie - 1) {
+            *row = outside_group;
+        }
+        assert!(matches!(compare(&original), DenseRows::Grouped { .. }));
+        original[2 * (short_tie - 1)] = outside_group;
+        assert!(matches!(compare(&original), DenseRows::Short { .. }));
+        original[BLOCK - GROUP_ROWS..].fill(outside_short);
+        assert!(matches!(compare(&original), DenseRows::Grouped { .. }));
+
+        original.fill(DenseFact(0));
+        original[..full_tie - 1].fill(long_delay);
+        assert!(matches!(compare(&original), DenseRows::Grouped { .. }));
+        original[full_tie - 1] = long_delay;
+        assert!(matches!(compare(&original), DenseRows::Full(_)));
     }
 
     #[test]
