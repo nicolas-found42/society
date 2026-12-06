@@ -11,7 +11,7 @@
 //!   error naming the path, never a fresh founding.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -27,12 +27,6 @@ pub const SAVE_PATH_ENV: &str = "SOCIETY_SAVE_PATH";
 
 /// Default under the project's ignored data directory.
 pub const DEFAULT_SAVE_PATH: &str = "data/society.json";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Envelope {
-    version: u32,
-    world: World,
-}
 
 /// Borrowed form for writing, so a save does not clone the world it is saving.
 #[derive(Serialize)]
@@ -153,7 +147,7 @@ pub enum SaveError {
     Io {
         path: PathBuf,
         action: &'static str,
-        source: std::io::Error,
+        source: io::Error,
     },
     /// The bytes on disk are not a save this build understands.
     Corrupt { path: PathBuf, reason: String },
@@ -211,7 +205,7 @@ pub fn save_path() -> PathBuf {
 pub fn load(path: &Path) -> Result<Option<World>, SaveError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(SaveError::Io {
                 path: path.to_path_buf(),
@@ -274,88 +268,83 @@ pub fn inspect(path: &Path) -> Result<Option<SaveSummary>, SaveError> {
     }))
 }
 
-/// Check that every floating-point invariant in `World` is finite before disk
-/// serialization.
+/// Check the required floating-point fields before writing JSON: `serde_json`
+/// emits non-finite values as null, which cannot be read back into an f32.
 ///
 /// # Errors
 ///
-/// Returns a `SaveError` if any floating-point field is not finite.
+/// Returns a `SaveError` if a required floating-point field is not finite.
 pub fn validate_world(world: &World, path: &Path) -> Result<(), SaveError> {
-    if !world.weather.is_finite() || !world.village_morale.is_finite() {
-        return Err(SaveError::Unwritable {
-            path: path.to_path_buf(),
-            reason: "non-finite world weather or village_morale".into(),
-        });
+    let unwritable = |reason| SaveError::Unwritable {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if ![world.weather, world.village_morale, world.morale_bias]
+        .into_iter()
+        .all(f32::is_finite)
+    {
+        return Err(unwritable("non-finite world weather or morale".into()));
+    }
+    for (place, state) in &world.places {
+        if !state.fertility.is_finite() {
+            return Err(unwritable(format!(
+                "non-finite fertility at {}",
+                place.id()
+            )));
+        }
     }
     for a in &world.agents {
-        if !a.standing.is_finite() || a.trust.iter().any(|(_, v)| !v.is_finite()) {
-            return Err(SaveError::Unwritable {
-                path: path.to_path_buf(),
-                reason: format!("non-finite standing or trust on agent {}", a.name),
-            });
+        if ![
+            a.standing,
+            a.stress,
+            a.hope,
+            a.devotion,
+            a.opinion,
+            a.reflection_poignancy,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+            || a.trust.iter().any(|(_, v)| !v.is_finite())
+            || a.relations.iter().any(|r| {
+                ![r.affinity, r.respect, r.grudge, r.credibility]
+                    .into_iter()
+                    .all(f32::is_finite)
+            })
+            || a.memories
+                .iter()
+                .any(|m| !m.salience.is_finite() || !m.valence.is_finite())
+            || a.facts.iter().any(|f| !f.confidence.is_finite())
+        {
+            return Err(unwritable(format!("non-finite state for agent {}", a.name)));
         }
     }
     Ok(())
 }
 
-/// Save a village atomically. The bytes are serialised and verified to load
-/// back before the target is touched, so a save that could not be read is
-/// never written.
+/// Save a village atomically. Stream the same versioned JSON into a sibling
+/// file, flush and sync it, then replace the old save.
 ///
 /// # Errors
 ///
-/// Returns a `SaveError` if validation, serialisation, verification or the write fails.
+/// Returns a `SaveError` if validation, serialisation or the write fails.
 pub fn save(world: &World, path: &Path) -> Result<(), SaveError> {
     validate_world(world, path)?;
     let envelope = EnvelopeRef {
         version: SAVE_VERSION,
         world,
     };
-    // Size the buffer from the save being replaced: a village grows by a few
-    // hundred bytes a turn, so the last file's length is within a doubling
-    // step of the next one and the serialiser does not copy the whole village
-    // through the growth ladder on every turn. The bytes written are the same
-    // either way; only the number of reallocations changes.
-    let hint = fs::metadata(path).map_or(0, |m| m.len());
-    let mut bytes = Vec::with_capacity(usize::try_from(hint).unwrap_or(0).saturating_add(4096));
-    serde_json::to_writer(&mut bytes, &envelope).map_err(|e| SaveError::Unwritable {
-        path: path.to_path_buf(),
-        reason: e.to_string(),
-    })?;
-    // serde_json writes non-finite floats as null, which would fail to load
-    // back as an f32. Verify before the old save is replaced. This parse is the
-    // price of "a save you cannot load is never written"; it allocates one
-    // world per save and nothing more.
-    if let Err(e) = serde_json::from_slice::<Envelope>(&bytes) {
-        return Err(SaveError::Unwritable {
-            path: path.to_path_buf(),
-            reason: format!("would not load back: {e}"),
-        });
-    }
-
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(|source| SaveError::Io {
-            path: dir.to_path_buf(),
+            path: path.to_path_buf(),
             action: "create",
             source,
         })?;
     }
 
     let tmp = temp_path(path);
-    let write = || -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
-    };
-    if let Err(source) = write() {
+    if let Err(error) = write_save(&envelope, path, &tmp) {
         let _ = fs::remove_file(&tmp);
-        return Err(SaveError::Io {
-            path: path.to_path_buf(),
-            action: "write",
-            source,
-        });
+        return Err(error);
     }
     fs::rename(&tmp, path).map_err(|source| {
         let _ = fs::remove_file(&tmp);
@@ -367,6 +356,28 @@ pub fn save(world: &World, path: &Path) -> Result<(), SaveError> {
     })
 }
 
+fn write_save(envelope: &EnvelopeRef<'_>, path: &Path, tmp: &Path) -> Result<(), SaveError> {
+    let write_error = |source| SaveError::Io {
+        path: path.to_path_buf(),
+        action: "write",
+        source,
+    };
+    let file = fs::File::create(tmp).map_err(write_error)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    serde_json::to_writer(&mut writer, envelope).map_err(|e| {
+        if e.is_io() {
+            write_error(io::Error::from(e))
+        } else {
+            SaveError::Unwritable {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            }
+        }
+    })?;
+    writer.flush().map_err(write_error)?;
+    writer.get_ref().sync_all().map_err(write_error)
+}
+
 /// Remove the save. Returns whether a file was actually cleared, so `/reset`
 /// and `--reset` can report what they did.
 ///
@@ -376,7 +387,7 @@ pub fn save(world: &World, path: &Path) -> Result<(), SaveError> {
 pub fn clear(path: &Path) -> Result<bool, SaveError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(SaveError::Io {
             path: path.to_path_buf(),
             action: "remove",
@@ -644,8 +655,24 @@ mod tests {
         );
     }
 
-    /// The save buffer is sized from the file it replaces, so a village that
-    /// shrank must not leak the previous save's length into the new bytes.
+    #[test]
+    fn a_nonfinite_historical_fact_does_not_replace_a_valid_snapshot() {
+        let dir = TempDir::new();
+        let path = dir.join("village.json");
+        let mut world = lived_in_world(11);
+        save(&world, &path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let tick = world.turn;
+        world.agents[0].record_fact("test", "invalid confidence", tick, f32::INFINITY);
+        assert!(matches!(
+            save(&world, &path),
+            Err(SaveError::Unwritable { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!temp_path(&path).exists());
+    }
+
+    /// An atomic replacement of a larger save carries only the new world.
     #[test]
     fn a_shrinking_village_saves_exactly_its_own_bytes() {
         let dir = TempDir::new();
