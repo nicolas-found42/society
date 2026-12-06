@@ -465,6 +465,24 @@ async fn observe_request(
         .await
 }
 
+// A queued observer request should neither occupy a runtime worker during a
+// scan nor allocate another blocking thread while the preceding scan runs.
+static DIAGNOSTIC_SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn scan_diagnostics<T: Send + 'static>(scan: impl FnOnce() -> T + Send + 'static) -> T {
+    let permit = DIAGNOSTIC_SCAN
+        .acquire()
+        .await
+        .expect("scan gate stays open");
+    tokio::task::spawn_blocking(move || {
+        // A disconnected client must not admit another scan early.
+        let _permit = permit;
+        scan()
+    })
+    .await
+    .expect("diagnostic scan task completes")
+}
+
 /// Nothing here is a simulation fact; it reports that the server answers. The
 /// cap and the save path are static configuration, so this is where an
 /// observer tells "growth is slow" from "growth is blocked". The engine is
@@ -477,11 +495,16 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
     let population = world.population();
     let completed_buildings = world.completed_buildings();
     drop(world);
-    let depth =
-        crate::diagnostics::journal_growth(&s.save_path, crate::diagnostics::MAX_QUERY_ENTRIES);
+    let save_path = s.save_path.clone();
+    let (depth, journal_bytes) = scan_diagnostics(move || {
+        crate::diagnostics::journal_growth_with_bytes(
+            &save_path,
+            crate::diagnostics::MAX_QUERY_ENTRIES,
+        )
+    })
+    .await;
     let journal_oldest = depth.oldest_turn;
     let journal_turns = depth.turns;
-    let journal_bytes = crate::diagnostics::journal_bytes(&s.save_path);
     Json(json!({
         "ok": halted.is_none(),
         "engine": "code",
@@ -724,7 +747,12 @@ struct LogQuery {
 async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Json<Value> {
     let since = q.since_turn.unwrap_or(0);
     let limit = q.limit.unwrap_or(20);
-    let evidence = crate::diagnostics::query_journal(&s.save_path, since, limit, &q.filter);
+    let merge_live = q.filter.is_empty();
+    let save_path = s.save_path.clone();
+    let evidence = scan_diagnostics(move || {
+        crate::diagnostics::query_journal(&save_path, since, limit, &q.filter)
+    })
+    .await;
     let world = s.telemetry.context().world_id;
     // Only the current world's rows can have a live counterpart in `run`.
     // Membership, not the newest turn, decides what to merge: a sink that fails
@@ -754,7 +782,7 @@ async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Json<
     }
     // Time and identity filters cannot be applied to a memory-only row, so they
     // exclude the merge rather than silently ignoring it.
-    if q.filter.is_empty() {
+    if merge_live {
         let run = s.run.lock().await;
         for record in run.iter() {
             if record.turn < since || durable.contains(&record.turn) {
@@ -824,7 +852,11 @@ async fn diagnostics_tail(
     State(s): State<AppState>,
     Query(q): Query<DiagnosticsQuery>,
 ) -> Json<Value> {
-    let evidence = crate::diagnostics::query_audit(&s.save_path, q.limit.unwrap_or(100), &q.filter);
+    let save_path = s.save_path.clone();
+    let evidence = scan_diagnostics(move || {
+        crate::diagnostics::query_audit(&save_path, q.limit.unwrap_or(100), &q.filter)
+    })
+    .await;
     Json(
         json!({"entries": evidence.entries, "corrupt_lines": evidence.corrupt_lines,
         "read_errors": evidence.read_errors, "head_missing": evidence.head_missing, "truncated": evidence.truncated,
@@ -843,22 +875,23 @@ struct VerifyQuery {
 /// Compare a bounded journal slice against the current pure founding engine.
 /// Evidence quality and comparison scope accompany every result.
 async fn verify_replay(State(s): State<AppState>, Query(q): Query<VerifyQuery>) -> Json<Value> {
-    let evidence = crate::diagnostics::query_journal(
-        &s.save_path,
-        q.since_turn.unwrap_or(0),
-        q.limit.unwrap_or(200),
-        &q.filter,
-    );
+    let since = q.since_turn.unwrap_or(0);
+    let unfiltered = q.filter.is_empty();
+    let save_path = s.save_path.clone();
+    let (evidence, incomplete, divergence) = scan_diagnostics(move || {
+        let evidence =
+            crate::diagnostics::query_journal(&save_path, since, q.limit.unwrap_or(200), &q.filter);
+        let incomplete = evidence.corrupt_lines > 0
+            || evidence.read_errors > 0
+            || evidence.head_missing
+            || evidence.truncated;
+        let divergence = (!incomplete)
+            .then(|| crate::diagnostics::verify_journal(&evidence.entries))
+            .flatten();
+        (evidence, incomplete, divergence)
+    })
+    .await;
     let checked = evidence.entries.len();
-    let incomplete = evidence.corrupt_lines > 0
-        || evidence.read_errors > 0
-        || evidence.head_missing
-        || evidence.truncated;
-    let divergence = if incomplete {
-        None
-    } else {
-        crate::diagnostics::verify_journal(&evidence.entries)
-    };
     // A journal that stops before the live world has committed a turn the
     // engine never retained; the compared prefix still matches, so say so.
     // Only this incarnation's rows count, and only for an unfiltered read.
@@ -866,8 +899,8 @@ async fn verify_replay(State(s): State<AppState>, Query(q): Query<VerifyQuery>) 
     let world_id = s.telemetry.context().world_id;
     // A clipped window or a read that starts after turn 0 cannot witness a hole
     // outside it, so it declines the claim instead of answering `true`.
-    let complete_window = q.since_turn.unwrap_or(0) == 0 && !evidence.truncated;
-    let journal_current = (q.filter.is_empty() && complete_window).then(|| {
+    let complete_window = since == 0 && !evidence.truncated;
+    let journal_current = (unfiltered && complete_window).then(|| {
         let mut turns: Vec<u64> = evidence
             .entries
             .iter()

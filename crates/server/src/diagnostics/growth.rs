@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::Deserialize;
 
 use super::{
-    journal_path, read_lines, read_segments, Line, ReadStats, Tail, FILE_LOCK, MAX_QUERY_ENTRIES,
+    journal_path, read_lines, read_segments, Line, ReadStats, Tail, MAX_QUERY_ENTRIES,
     RETAINED_SEGMENTS,
 };
 
@@ -86,12 +86,15 @@ fn merge(target: &mut Tail<u64>, segment: &Tail<u64>, limit: usize) {
 
 fn read_growth(
     file: &File,
+    length: Option<u64>,
     line: &mut Vec<u8>,
     cache: &mut VecDeque<Segment>,
     target: &mut Tail<u64>,
     limit: usize,
 ) -> ReadStats {
-    let version = Version::of(file);
+    // An append between capture and parsing must not tag the old prefix with
+    // the version of a newer head.
+    let version = Version::of(file).filter(|v| length.is_none_or(|length| v.len == length));
     let cached = cache.iter().position(|item| Some(item.version) == version);
     if let Some(segment) = cached.and_then(|index| cache.remove(index)) {
         merge(target, &segment.tail, limit);
@@ -101,7 +104,7 @@ fn read_growth(
     }
 
     let mut tail = Tail::new();
-    let stats = read_lines(file, line, |bytes| {
+    let stats = read_lines(file, length, line, |bytes| {
         let Ok(row) = serde_json::from_slice::<Row>(bytes) else {
             return Line::Corrupt;
         };
@@ -129,20 +132,90 @@ fn read_growth(
 /// Summarise the retained journal window. See [`JournalGrowth`].
 #[must_use]
 pub fn journal_growth(save: &Path, limit: usize) -> JournalGrowth {
-    let _guard = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    journal_growth_with_bytes(save, limit).0
+}
+
+pub(crate) fn journal_growth_with_bytes(save: &Path, limit: usize) -> (JournalGrowth, u64) {
     let mut cache = SEGMENTS.lock().unwrap_or_else(PoisonError::into_inner);
     let limit = limit.min(MAX_QUERY_ENTRIES);
     let mut tail = Tail::new();
-    let reads = read_segments(&journal_path(save), |file, line| {
-        read_growth(file, line, &mut cache, &mut tail, limit)
+    let reads = read_segments(&journal_path(save), |file, length, line| {
+        read_growth(file, length, line, &mut cache, &mut tail, limit)
     });
-    JournalGrowth {
-        turns: tail.entries.len(),
-        oldest_turn: tail.entries.into_iter().map(|(turn, _)| turn).min(),
-        truncated: tail.truncated,
-        corrupt_lines: reads.corrupt_lines,
-        read_errors: reads.read_errors,
-        head_missing: reads.head_missing,
-        files_read: reads.files_read,
+    (
+        JournalGrowth {
+            turns: tail.entries.len(),
+            oldest_turn: tail.entries.into_iter().map(|(turn, _)| turn).min(),
+            truncated: tail.truncated,
+            corrupt_lines: reads.corrupt_lines,
+            read_errors: reads.read_errors,
+            head_missing: reads.head_missing,
+            files_read: reads.files_read,
+        },
+        reads.bytes,
+    )
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    #[test]
+    fn an_append_after_capture_cannot_cache_an_older_prefix_as_the_new_head() {
+        let path =
+            std::env::temp_dir().join(format!("society-growth-prefix-{}", std::process::id()));
+        std::fs::write(&path, b"{\"turn\":7}\n").unwrap();
+        let snapshot = File::open(&path).unwrap();
+        let captured = snapshot.metadata().unwrap().len();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"turn\":8}\n")
+            .unwrap();
+        let mut cache = VecDeque::new();
+        let mut line = Vec::new();
+        let mut prefix = Tail::new();
+        read_growth(
+            &snapshot,
+            Some(captured),
+            &mut line,
+            &mut cache,
+            &mut prefix,
+            100,
+        );
+        assert_eq!(
+            prefix
+                .entries
+                .iter()
+                .map(|&(turn, _)| turn)
+                .collect::<Vec<_>>(),
+            [7]
+        );
+        assert!(cache.is_empty());
+
+        let current = File::open(&path).unwrap();
+        let mut full = Tail::new();
+        let length = current.metadata().unwrap().len();
+        read_growth(
+            &current,
+            Some(length),
+            &mut line,
+            &mut cache,
+            &mut full,
+            100,
+        );
+        assert_eq!(
+            full.entries
+                .iter()
+                .map(|&(turn, _)| turn)
+                .collect::<Vec<_>>(),
+            [7, 8]
+        );
+        assert_eq!(cache.len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 }

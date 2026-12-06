@@ -25,10 +25,13 @@ use crate::telemetry::Context;
 
 mod growth;
 
+pub(crate) use growth::journal_growth_with_bytes;
 pub use growth::{journal_growth, JournalGrowth};
 
-// Share the append buffer under the same lock that orders reads and writes.
+// Share serialization storage with the writer lock. Readers hold this lock
+// while capturing the retained file handles and the committed byte lengths.
 static FILE_LOCK: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+static READ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const RETAINED_APPEND_CAPACITY: usize = 64 * 1024;
 /// Head plus four rotated segments; no age guarantee.
 ///
@@ -546,13 +549,10 @@ fn scan_retained<T: serde::de::DeserializeOwned>(
     limit: usize,
     include: impl Fn(&T) -> bool,
 ) -> Retained<T> {
-    let _guard = FILE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let limit = limit.min(MAX_QUERY_ENTRIES);
     let mut tail = Tail::new();
-    let reads = read_segments(head, |file, line| {
-        read_lines(file, line, |bytes| {
+    let reads = read_segments(head, |file, length, line| {
+        read_lines(file, length, line, |bytes| {
             match serde_json::from_slice::<T>(bytes) {
                 Ok(entry) if include(&entry) => tail.push(entry, bytes.len(), limit),
                 Ok(_) => {},
@@ -572,6 +572,31 @@ struct ReadStats {
     read_errors: usize,
     head_missing: bool,
     files_read: usize,
+    bytes: u64,
+}
+
+impl ReadStats {
+    fn open(&mut self, path: &Path, head: &Path) -> Option<fs::File> {
+        match fs::File::open(path) {
+            Ok(file) => {
+                self.files_read += 1;
+                Some(file)
+            },
+            Err(error) => {
+                if path == head && error.kind() == std::io::ErrorKind::NotFound {
+                    self.head_missing = true;
+                } else {
+                    self.read_errors += 1;
+                }
+                None
+            },
+        }
+    }
+
+    const fn merge(&mut self, file: Self) {
+        self.read_errors += file.read_errors;
+        self.corrupt_lines += file.corrupt_lines;
+    }
 }
 
 /// What a caller wants done with one line.
@@ -585,8 +610,15 @@ enum Line {
 /// Open the head and its rotated segments in retained order, oldest first.
 fn read_segments(
     head: &Path,
-    mut read: impl FnMut(&fs::File, &mut Vec<u8>) -> ReadStats,
+    mut read: impl FnMut(&fs::File, Option<u64>, &mut Vec<u8>) -> ReadStats,
 ) -> ReadStats {
+    // Keep the previous single-scan bound on allocations and open handles.
+    let _reader = READ_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let writer = FILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stats = ReadStats::default();
     let parent = head
         .parent()
@@ -600,35 +632,70 @@ fn read_segments(
     let mut paths = rotated_segments(head);
     paths.push(head.to_path_buf());
     let mut line = Vec::new();
-    for path in paths {
-        let file = match fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                if path == head && e.kind() == std::io::ErrorKind::NotFound {
-                    stats.head_missing = true;
-                } else {
-                    stats.read_errors += 1;
-                }
-                continue;
-            },
-        };
-        stats.files_read += 1;
-        let file_stats = read(&file, &mut line);
-        stats.read_errors += file_stats.read_errors;
-        stats.corrupt_lines += file_stats.corrupt_lines;
+    #[cfg(unix)]
+    if let Some((segments, mut snapshot)) = pin_segments(&paths, head, stats) {
+        // Append cannot alter the captured prefix and renames/unlinks leave
+        // Unix file handles valid. No writer needs to wait for JSON parsing.
+        drop(writer);
+        for (file, length) in segments {
+            snapshot.merge(read(&file, Some(length), &mut line));
+        }
+        return snapshot;
     }
+
+    // Preserve streaming for nonregular files, legacy windows with many
+    // segments, and systems where open files may prevent retention rotation.
+    for path in paths {
+        stats.bytes += fs::metadata(&path).map_or(0, |meta| meta.len());
+        if let Some(file) = stats.open(&path, head) {
+            stats.merge(read(&file, None, &mut line));
+        }
+    }
+    drop(writer);
     stats
+}
+
+#[cfg(unix)]
+fn pin_segments(
+    paths: &[PathBuf],
+    head: &Path,
+    mut stats: ReadStats,
+) -> Option<(Vec<(fs::File, u64)>, ReadStats)> {
+    if paths.len() > RETAINED_SEGMENTS as usize + 1 {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let length = match fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            // Some zero-length virtual files can still return data.
+            _ => return None,
+        };
+        if let Some(file) = stats.open(path, head) {
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() == 0 {
+                return None;
+            }
+            segments.push((file, meta.len()));
+            stats.bytes += meta.len();
+        } else {
+            stats.bytes += length;
+        }
+    }
+    Some((segments, stats))
 }
 
 /// One line buffer serves every segment. Oversized lines count as corrupt
 /// without retaining the rest of the line.
 fn read_lines(
     file: &fs::File,
+    length: Option<u64>,
     line: &mut Vec<u8>,
     mut on_line: impl FnMut(&[u8]) -> Line,
 ) -> ReadStats {
     let mut stats = ReadStats::default();
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file.take(length.unwrap_or(u64::MAX)));
     loop {
         line.clear();
         match reader
@@ -1587,6 +1654,87 @@ mod tests {
             assert_eq!(growth.files_read, typed.files_read, "limit {limit}");
             assert_eq!(growth.corrupt_lines, typed.corrupt_lines, "limit {limit}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_scan_pins_the_prefix_while_a_writer_appends_and_rotates() {
+        let dir = tmp("retained-snapshot");
+        let save = dir.join("v.json");
+        let head = journal_path(&save);
+        for slot in 1..=RETAINED_SEGMENTS {
+            fs::write(
+                segment_path(&head, "journal", slot),
+                format!("{{\"turn\":{}}}\n", RETAINED_SEGMENTS + 1 - slot),
+            )
+            .unwrap();
+        }
+        fs::write(&head, b"{\"turn\":5}\n{\"turn\":").unwrap();
+        let original_bytes = journal_bytes(&save);
+        let mut turns = Vec::new();
+        let stats = std::thread::scope(|scope| {
+            let (start, wait) = std::sync::mpsc::channel();
+            let (done, written) = std::sync::mpsc::channel();
+            let write_head = &head;
+            scope.spawn(move || {
+                wait.recv().unwrap();
+                append_jsonl(write_head, &json!({"turn": 6}), u64::MAX, "journal").unwrap();
+                append_jsonl(write_head, &json!({"turn": 7}), 1, "journal").unwrap();
+                done.send(()).unwrap();
+            });
+            let mut start = Some(start);
+            read_segments(&head, |file, length, line| {
+                if let Some(start) = start.take() {
+                    start.send(()).unwrap();
+                    written
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                assert!(length.is_some());
+                read_lines(file, length, line, |bytes| {
+                    let Ok(row) = serde_json::from_slice::<Value>(bytes) else {
+                        return Line::Corrupt;
+                    };
+                    turns.push(row["turn"].as_u64().unwrap());
+                    Line::Parsed
+                })
+            })
+        });
+        assert_eq!(turns, [1, 2, 3, 4, 5]);
+        assert_eq!(stats.bytes, original_bytes);
+        assert_eq!(stats.corrupt_lines, 1);
+        assert_eq!(stats.read_errors, 0);
+        let (next, bytes) = journal_growth_with_bytes(&save, 100);
+        assert_eq!((next.turns, next.oldest_turn), (6, Some(2)));
+        assert_eq!(next.corrupt_lines, 1);
+        assert_eq!(bytes, journal_bytes(&save));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_window_with_extra_segments_keeps_its_complete_retained_order() {
+        let dir = tmp("retained-legacy-window");
+        let save = dir.join("v.json");
+        let head = journal_path(&save);
+        for slot in 1..=RETAINED_SEGMENTS + 2 {
+            fs::write(segment_path(&head, "journal", slot), format!("{slot}\n")).unwrap();
+        }
+        fs::write(&head, b"0\n").unwrap();
+        let mut segments = Vec::new();
+        let stats = read_segments(&head, |file, length, line| {
+            assert!(length.is_none());
+            read_lines(file, length, line, |bytes| {
+                segments.push(serde_json::from_slice::<u32>(bytes).unwrap());
+                Line::Parsed
+            })
+        });
+        assert_eq!(
+            segments,
+            (0..=RETAINED_SEGMENTS + 2).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(stats.files_read, segments.len());
+        assert_eq!(stats.bytes, journal_bytes(&save));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
