@@ -206,7 +206,11 @@ pub fn load(path: &Path) -> Result<Option<World>, SaveError> {
     Ok(open(path)?.map(|loaded| loaded.0))
 }
 
-pub(crate) fn open(path: &Path) -> Result<Option<(World, SaveWriter)>, SaveError> {
+/// Load a saved world and the writer that tracks its committed checkpoint.
+/// Keep that writer when committing changes back to the same path.
+/// # Errors
+/// Returns a `SaveError` under the same conditions as [`load`].
+pub fn open(path: &Path) -> Result<Option<(World, SaveWriter)>, SaveError> {
     society_sim::intern_history_during(|| read_save(path))
 }
 
@@ -313,7 +317,11 @@ impl SaveWriter {
         *self = Self::default();
     }
 
-    pub(crate) fn checkpoint(&mut self, world: &World, path: &Path) -> Result<(), SaveError> {
+    /// Atomically save the complete world in the game's current storage format.
+    /// # Errors
+    /// Returns a `SaveError` if the checkpoint cannot be written, or if a
+    /// previously opened compact save has changed on disk.
+    pub fn checkpoint(&mut self, world: &World, path: &Path) -> Result<(), SaveError> {
         // Keep small villages directly readable as JSON. Once either of the
         // main histories becomes large, migrate on the next successful save.
         self.incremental |= world.events.len() >= 32_768 || world.town.wards().len() >= 512;

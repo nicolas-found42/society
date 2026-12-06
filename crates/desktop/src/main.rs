@@ -103,7 +103,14 @@ fn grow_until(
     use society_server::persistence;
 
     let path = persistence::save_path();
-    let (mut world, _) = persistence::load_or_found(&path, args.seed)?;
+    let opened = persistence::open(&path)?;
+    let existing = opened.is_some();
+    let (mut world, mut writer) = opened.unwrap_or_else(|| {
+        (
+            society_sim::World::founding(args.seed),
+            persistence::SaveWriter::default(),
+        )
+    });
     let start_turn = world.turn;
     let deadline = start_turn.saturating_add(args.turn_limit);
     let started = std::time::Instant::now();
@@ -121,7 +128,9 @@ fn grow_until(
         society_sim::step(&mut world)?;
         current = (world.population(), world.completed_buildings());
     }
-    persistence::save(&world, &path)?;
+    if !existing || world.turn != start_turn {
+        writer.checkpoint(&world, &path)?;
+    }
     println!(
         "{}",
         serde_json::json!({

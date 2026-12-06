@@ -66,7 +66,7 @@ file, never a silent reset.
 ### Large saves
 
 Small villages use the portable JSON format. Once a world has at least 32,768
-events or 512 wards, its next live save switches to a single file with a
+events or 512 wards, the game switches to a single file with a
 compressed checkpoint and checksummed turn updates appended. Compression uses
 bounded blocks for checkpoints. A new compact checkpoint can store repeated
 event and fact text in a shared table. Turn updates are compressed when doing
@@ -256,9 +256,11 @@ SOCIETY_SAVE_PATH=data/growth.json cargo run -p society --release -- \
   --headless --seed 7 --grow-until 1000001 10001 --turn-limit 320000
 ```
 
-The batch uses the same engine as `POST /turn`, with one durable save at success.
-The save includes the world's event history. Batch mode omits the per-turn server
-journal and leaves the existing save intact if the turn limit is reached.
+The batch uses the same engine as `POST /turn`. It writes one durable save on
+success using the game's usual format and includes the world's event history.
+An existing save that already meets the targets is reused as-is. Batch mode
+omits the per-turn server journal and leaves the existing save intact if the
+turn limit is reached.
 Reopen that path in the window or with `--headless --paused` to examine the result.
 The `population` and `completed_buildings` fields in `/state` include the whole
 settlement. Its `agents` list is the individually simulated core roster.
