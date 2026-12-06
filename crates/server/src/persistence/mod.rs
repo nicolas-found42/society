@@ -231,7 +231,7 @@ fn read_save(path: &Path) -> Result<Option<(World, SaveWriter)>, SaveError> {
             SaveWriter {
                 cursor: Some(cursor),
                 incremental: true,
-                frame_buffer: Vec::new(),
+                frame_buffers: compact::FrameBuffers::default(),
             },
         )));
     }
@@ -295,7 +295,7 @@ fn loaded_json(
 pub struct SaveWriter {
     cursor: Option<compact::Cursor>,
     incremental: bool,
-    frame_buffer: Vec<u8>,
+    frame_buffers: compact::FrameBuffers,
 }
 
 impl SaveWriter {
@@ -337,10 +337,8 @@ impl SaveWriter {
                     path: path.to_path_buf(),
                     reason: reason.into(),
                 })?;
-            let append = compact::append(path, cursor, world.turn, &delta, &mut self.frame_buffer);
-            if self.frame_buffer.capacity() > 256 * 1024 {
-                self.frame_buffer = Vec::new();
-            }
+            let append = compact::append(path, cursor, world.turn, &delta, &mut self.frame_buffers);
+            self.frame_buffers.release_large();
             if let Some(next) = append? {
                 self.cursor = Some(next);
                 return Ok(());
@@ -424,7 +422,7 @@ pub fn validate_world(world: &World, path: &Path) -> Result<(), SaveError> {
         }
     }
     for a in &world.agents {
-        if !a.current_floats_are_finite() || a.facts.iter().any(|f| !f.confidence.is_finite()) {
+        if !a.current_floats_are_finite() || !a.facts.confidences_are_finite() {
             return Err(unwritable(format!("non-finite state for agent {}", a.name)));
         }
     }
@@ -579,6 +577,15 @@ mod tests {
         }
     }
 
+    fn append_fixture(path: &Path, size: u32, bytes: &[u8]) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&size.to_le_bytes()).unwrap();
+        file.write_all(&(!size).to_le_bytes()).unwrap();
+        file.write_all(&crc32fast::hash(bytes).to_le_bytes())
+            .unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
     #[test]
     fn incremental_turns_reopen_with_exact_history_and_census() {
         let dir = TempDir::new();
@@ -634,7 +641,7 @@ mod tests {
         let end = fs::metadata(&path).unwrap().len();
         {
             let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            let length = 1024_u32;
+            let length = 1024_u32 | compact::PACKED_FLAG;
             file.write_all(&length.to_le_bytes()).unwrap();
             file.write_all(&(!length).to_le_bytes()).unwrap();
             file.write_all(&[0; 5]).unwrap();
@@ -664,22 +671,40 @@ mod tests {
         writer.checkpoint(&world, &path).unwrap();
         let anchor = writer.capture(&world).unwrap();
         society_sim::step(&mut world).unwrap();
-        writer.turn(&world, &path, Some(&anchor)).unwrap();
-        let file_bytes = fs::read(&path).unwrap();
-        let end_of_checkpoint = 20
-            + usize::try_from(u64::from_le_bytes(file_bytes[8..16].try_into().unwrap())).unwrap();
-        let payload = &file_bytes[end_of_checkpoint + 12..];
+        let end_of_checkpoint = fs::metadata(&path).unwrap().len();
+        let delta = TurnDelta::between(&anchor, &world).unwrap();
+        let payload = serde_json::to_vec(&delta).unwrap();
+        append_fixture(&path, u32::try_from(payload.len()).unwrap(), &payload);
+        assert_eq!(load(&path).unwrap().unwrap().turn, 1);
         let digit = payload
             .windows(br#""day":0"#.len())
             .position(|w| w == br#""day":0"#)
             .unwrap()
             + br#""day":"#.len();
-        let offset = u64::try_from(end_of_checkpoint + 12 + digit).unwrap();
+        let offset = end_of_checkpoint + 12 + digit as u64;
         let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(io::SeekFrom::Start(offset)).unwrap();
         file.write_all(b"1").unwrap();
         let err = load(&path).unwrap_err();
         assert!(matches!(err, SaveError::Corrupt { reason, .. } if reason.contains("checksum")));
+    }
+
+    #[test]
+    fn an_oversized_decoded_record_is_rejected_even_with_a_valid_checksum() {
+        let dir = TempDir::new();
+        let path = dir.join("invalid-decoded-size.save");
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&World::founding(7), &path).unwrap();
+        let mut payload = Vec::from((compact::MAX_PACKED_PLAIN + 1).to_le_bytes());
+        payload.push(0);
+        append_fixture(&path, 5 | compact::PACKED_FLAG, &payload);
+        let err = load(&path).unwrap_err();
+        assert!(
+            matches!(err, SaveError::Corrupt { reason, .. } if reason.contains("decoded save record length"))
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::num::NonZeroU16;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,24 +12,37 @@ use super::{Census, Cohort, Stores, Town, Ward, WardBuilding, YEAR_TURNS};
 #[derive(Debug)]
 struct WardAnchor {
     completed_plots: usize,
-    people: Vec<(u64, u32)>,
+    cohorts: Range<usize>,
 }
 
 #[derive(Debug)]
-pub(crate) struct CensusAnchor(Vec<WardAnchor>);
+pub(crate) struct CensusAnchor {
+    wards: Vec<WardAnchor>,
+    cohort_ids: Vec<u64>,
+    cohort_sizes: Vec<u32>,
+}
 
 impl CensusAnchor {
     pub(crate) fn capture(town: &Town, turn: u64) -> Option<Self> {
         (turn > 0 && turn.is_multiple_of(YEAR_TURNS)).then(|| {
-            Self(
-                town.wards
-                    .iter()
-                    .map(|ward| WardAnchor {
-                        completed_plots: ward.complete_buildings(),
-                        people: ward.cohorts.iter().map(|c| (c.first_id, c.size)).collect(),
-                    })
-                    .collect(),
-            )
+            let cohorts = town.wards.iter().map(|ward| ward.cohorts.len()).sum();
+            let mut anchor = Self {
+                wards: Vec::with_capacity(town.wards.len()),
+                cohort_ids: Vec::with_capacity(cohorts),
+                cohort_sizes: Vec::with_capacity(cohorts),
+            };
+            for ward in &town.wards {
+                let start = anchor.cohort_ids.len();
+                for cohort in &ward.cohorts {
+                    anchor.cohort_ids.push(cohort.first_id);
+                    anchor.cohort_sizes.push(cohort.size);
+                }
+                anchor.wards.push(WardAnchor {
+                    completed_plots: ward.complete_buildings(),
+                    cohorts: start..anchor.cohort_ids.len(),
+                });
+            }
+            anchor
         })
     }
 }
@@ -49,11 +63,16 @@ struct WardUpdate<'a> {
 }
 
 impl<'a> WardUpdate<'a> {
-    fn capture(anchor: &WardAnchor, ward: &'a Ward) -> Result<Self, &'static str> {
+    fn capture(
+        anchor: &WardAnchor,
+        ids: &[u64],
+        sizes_before: &[u32],
+        ward: &'a Ward,
+    ) -> Result<Self, &'static str> {
         let mut sizes = Vec::new();
         let mut current = ward.cohorts.iter().peekable();
         let mut kept = 0;
-        for (i, &(id, old_size)) in anchor.people.iter().enumerate() {
+        for (i, (&id, &old_size)) in ids.iter().zip(sizes_before).enumerate() {
             if current.peek().is_some_and(|c| c.first_id < id) {
                 return Err("census inserted a cohort inside an existing ward's history");
             }
@@ -66,7 +85,7 @@ impl<'a> WardUpdate<'a> {
             }
         }
         Ok(Self {
-            prior_cohorts: anchor.people.len(),
+            prior_cohorts: anchor.cohorts.len(),
             cohort_sizes: sizes,
             new_cohorts: Cow::Borrowed(&ward.cohorts[kept..]),
             plot_from: anchor.completed_plots,
@@ -131,13 +150,20 @@ impl<'a> CensusUpdate<'a> {
     pub(crate) fn capture(anchor: &CensusAnchor, town: &'a Town) -> Result<Self, &'static str> {
         let new_wards = town
             .wards
-            .get(anchor.0.len()..)
+            .get(anchor.wards.len()..)
             .ok_or("ward history shrank")?;
         let wards = anchor
-            .0
+            .wards
             .iter()
             .zip(&town.wards)
-            .map(|(anchor, ward)| WardUpdate::capture(anchor, ward))
+            .map(|(prior, ward)| {
+                WardUpdate::capture(
+                    prior,
+                    &anchor.cohort_ids[prior.cohorts.clone()],
+                    &anchor.cohort_sizes[prior.cohorts.clone()],
+                    ward,
+                )
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             next_resident: town.next_resident,

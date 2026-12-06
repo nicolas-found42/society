@@ -15,6 +15,12 @@ society-sim = { path = "crates/sim" }
 opt-level = "s"
 lto = true
 
+[profile.release.package.society-sim]
+opt-level = 3
+
+[profile.release.package.lz4_flex]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused = { level = "warn", priority = -1 }

@@ -39,7 +39,7 @@ impl SaveAnchor {
                     live: a
                         .live_fact_offsets(world.turn)
                         .into_iter()
-                        .map(|index| (index, a.facts[index].invalid_at))
+                        .map(|index| (index, a.facts.invalid_at(index)))
                         .collect(),
                 })
                 .collect(),
@@ -138,11 +138,15 @@ impl<'a> TurnDelta<'a> {
                 if len > agent.facts.len() {
                     return Err("fact history shrank");
                 }
-                let facts = agent.facts.range(len..agent.facts.len()).cloned().collect();
+                let facts = agent
+                    .facts
+                    .range(len..agent.facts.len())
+                    .map(Fact::into_owned)
+                    .collect();
                 let mut invalidations = Vec::new();
                 if let Some(from) = from {
                     for &(offset, invalid_at) in &from.live {
-                        let after = agent.facts[offset].invalid_at;
+                        let after = agent.facts.invalid_at(offset);
                         if invalid_at != after {
                             invalidations.push((offset, after));
                         }
@@ -266,7 +270,7 @@ impl<'a> TurnDelta<'a> {
             if let Some(old) = world.agents.get_mut(index) {
                 agent.facts = std::mem::take(&mut old.facts);
                 for (offset, invalid_at) in update.invalidations {
-                    agent.facts[offset].invalid_at = invalid_at;
+                    agent.facts.set_invalid_at(offset, invalid_at);
                 }
                 agent.facts.extend(update.new_facts);
                 *old = agent;

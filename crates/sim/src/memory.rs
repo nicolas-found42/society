@@ -152,20 +152,34 @@ impl Belief {
 /// One remembered fact about a person or place, with bi-temporal stamps
 /// (Graphiti `edges.py:263`). `invalid_at` is a write, never a delete.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Fact {
+pub struct Fact<Text = crate::HistoryText> {
     pub id: u64,
-    pub subject: crate::HistoryText,
-    pub text: crate::HistoryText,
+    pub subject: Text,
+    pub text: Text,
     pub valid_at: u64,
     pub invalid_at: Option<u64>,
     pub expired_at: Option<u64>,
     pub confidence: f32,
 }
 
-impl Fact {
+impl<Text> Fact<Text> {
     #[must_use]
     pub fn live(&self, now: u64) -> bool {
         self.invalid_at.is_none_or(|t| t > now) && self.expired_at.is_none()
+    }
+}
+
+impl Fact<&crate::HistoryText> {
+    pub(crate) fn into_owned(self) -> Fact {
+        Fact {
+            id: self.id,
+            subject: self.subject.clone(),
+            text: self.text.clone(),
+            valid_at: self.valid_at,
+            invalid_at: self.invalid_at,
+            expired_at: self.expired_at,
+            confidence: self.confidence,
+        }
     }
 }
 
@@ -206,7 +220,7 @@ mod tests {
 
     #[test]
     fn fact_invalidation_closes_the_interval() {
-        let mut f = Fact {
+        let mut f: Fact = Fact {
             id: 1,
             subject: "Bo".into(),
             text: "Bo has grain".into(),

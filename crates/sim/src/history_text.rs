@@ -5,13 +5,18 @@ use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+const RECENT_SLOTS: usize = 2048;
+const MAX_RECENT_BYTES: usize = 256;
+
 thread_local! {
     static STRINGS: RefCell<Option<HashSet<HistoryText>>> = const { RefCell::new(None) };
+    static RECENT: RefCell<Vec<Option<HistoryText>>> = RefCell::new(vec![None; RECENT_SLOTS]);
 }
 
 /// Decode one saved world's history with a temporary string table.
@@ -54,6 +59,32 @@ impl HistoryText {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    fn recent(value: impl AsRef<str> + Into<String>) -> Self {
+        let text = value.as_ref();
+        if text.len() > MAX_RECENT_BYTES {
+            return Self(Arc::new(value.into()));
+        }
+        let mut hash = DefaultHasher::new();
+        text.hash(&mut hash);
+        let index = (hash.finish() % RECENT_SLOTS as u64) as usize;
+        RECENT.with_borrow_mut(|recent| {
+            if let Some(shared) = &recent[index] {
+                if shared.as_str() == value.as_ref() {
+                    return shared.clone();
+                }
+            }
+            // Only the cache's reference is replaced. All history records
+            // retain their previous text when a slot is reused.
+            let mut owned = value.into();
+            if owned.capacity() > MAX_RECENT_BYTES {
+                owned = owned.into_boxed_str().into_string();
+            }
+            let shared = Self(Arc::new(owned));
+            recent[index] = Some(shared.clone());
+            shared
+        })
+    }
 }
 
 impl Borrow<str> for HistoryText {
@@ -78,13 +109,13 @@ impl fmt::Display for HistoryText {
 
 impl From<&str> for HistoryText {
     fn from(value: &str) -> Self {
-        Self(Arc::new(value.to_owned()))
+        Self::recent(value)
     }
 }
 
 impl From<String> for HistoryText {
     fn from(value: String) -> Self {
-        Self(Arc::new(value))
+        Self::recent(value)
     }
 }
 
@@ -118,12 +149,12 @@ impl serde::de::Visitor<'_> for TextVisitor {
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<HistoryText, E> {
         Ok(STRINGS.with_borrow_mut(|strings| {
             let Some(table) = strings else {
-                return HistoryText::from(value);
+                return HistoryText::recent(value);
             };
             if let Some(shared) = table.get(value) {
                 return shared.clone();
             }
-            let new = HistoryText::from(value);
+            let new = HistoryText(Arc::new(value.to_owned()));
             table.insert(new.clone());
             new
         }))
@@ -148,5 +179,30 @@ mod tests {
         assert!(Arc::ptr_eq(&history[0].0, &history[2].0));
         assert!(!Arc::ptr_eq(&history[0].0, &history[1].0));
         assert_eq!(serde_json::to_vec(&history).unwrap(), json);
+    }
+
+    #[test]
+    fn live_strings_reuse_storage_without_retaining_unbounded_input() {
+        let first = HistoryText::from(String::from("Ada"));
+        let repeated = HistoryText::from("Ada");
+        assert!(Arc::ptr_eq(&first.0, &repeated.0));
+        let long = "a".repeat(MAX_RECENT_BYTES + 1);
+        let a = HistoryText::from(long.as_str());
+        let b = HistoryText::from(long);
+        assert_eq!(a, b);
+        assert!(!Arc::ptr_eq(&a.0, &b.0));
+        let mut reserved = String::with_capacity(MAX_RECENT_BYTES * 8);
+        reserved.push_str("preallocated input");
+        let cached = HistoryText::from(reserved);
+        assert!(cached.0.capacity() <= MAX_RECENT_BYTES);
+        assert!(Arc::ptr_eq(
+            &cached.0,
+            &HistoryText::from("preallocated input").0
+        ));
+        for index in 0..RECENT_SLOTS * 2 {
+            let _ = HistoryText::from(index.to_string());
+        }
+        assert_eq!(first.as_str(), "Ada");
+        RECENT.with_borrow(|cache| assert_eq!(cache.len(), RECENT_SLOTS));
     }
 }

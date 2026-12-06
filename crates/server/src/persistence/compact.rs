@@ -17,7 +17,88 @@ pub(super) const MAGIC: &[u8; 8] = b"SOCSAVE3";
 const CHECKPOINT_HEADER: u64 = 20;
 const FRAME_HEADER: u64 = 12;
 const MAX_FRAME: u32 = 192 * 1024 * 1024;
+pub(super) const PACKED_FLAG: u32 = 1 << 31;
+pub(super) const MAX_PACKED_PLAIN: u32 = 4 * 1024 * 1024;
 const BUFFER: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct FrameBuffers {
+    plain: Vec<u8>,
+    packed: Vec<u8>,
+}
+
+impl FrameBuffers {
+    pub(super) fn release_large(&mut self) {
+        for bytes in [&mut self.plain, &mut self.packed] {
+            if bytes.capacity() > 256 * 1024 {
+                *bytes = Vec::new();
+            }
+        }
+    }
+
+    fn encode(&mut self, delta: &TurnDelta<'_>, path: &Path) -> Result<Option<u32>, SaveError> {
+        self.plain.clear();
+        serde_json::to_writer(&mut self.plain, delta).map_err(|e| super::encode_error(path, e))?;
+        let Ok(length) = u32::try_from(self.plain.len()) else {
+            return Ok(None);
+        };
+        if length > MAX_FRAME {
+            return Ok(None);
+        }
+        if length > 0 && length <= MAX_PACKED_PLAIN {
+            self.packed.resize(
+                4 + lz4_flex::block::get_maximum_output_size(self.plain.len()),
+                0,
+            );
+            self.packed[..4].copy_from_slice(&length.to_le_bytes());
+            let packed_len = lz4_flex::block::compress_into(&self.plain, &mut self.packed[4..])
+                .expect("the buffer is sized to LZ4's documented upper bound")
+                + 4;
+            if packed_len < self.plain.len() {
+                return Ok(Some(
+                    u32::try_from(packed_len).expect("packed size is at most 4 MiB") | PACKED_FLAG,
+                ));
+            }
+        }
+        Ok(Some(length))
+    }
+
+    fn decode(
+        &mut self,
+        reader: &mut BufReader<File>,
+        length: u32,
+        crc: u32,
+        path: &Path,
+    ) -> Result<TurnDelta<'static>, SaveError> {
+        let invalid = |reason: &str| format_error(path, reason.into());
+        let length = length as usize;
+        if !(5..=MAX_PACKED_PLAIN as usize).contains(&length) {
+            return Err(invalid("invalid packed save record length"));
+        }
+        self.packed.resize(length, 0);
+        reader
+            .read_exact(&mut self.packed)
+            .map_err(|source| io_error(path, "read", source))?;
+        if crc32fast::hash(&self.packed) != crc {
+            return Err(invalid("save record checksum mismatch"));
+        }
+        let plain_len = u32::from_le_bytes(
+            self.packed[..4]
+                .try_into()
+                .expect("packed record contains its decoded length"),
+        );
+        if plain_len > MAX_PACKED_PLAIN || plain_len as usize <= length {
+            return Err(invalid("invalid decoded save record length"));
+        }
+        self.plain.resize(plain_len as usize, 0);
+        let decoded = lz4_flex::block::decompress_into(&self.packed[4..], &mut self.plain)
+            .map_err(|error| format_error(path, format!("invalid packed save record: {error}")))?;
+        if decoded != self.plain.len() {
+            return Err(invalid("decoded save record length differs"));
+        }
+        serde_json::from_slice(&self.plain).map_err(|e| format_error(path, e.to_string()))
+    }
+}
 
 struct Checked<T> {
     inner: T,
@@ -86,6 +167,7 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
         .world
         .ok_or_else(|| invalid("no world in checkpoint".into()))?;
 
+    let mut buffers = FrameBuffers::default();
     while end - pos >= FRAME_HEADER {
         let mut header = [0; 12];
         reader.read_exact(&mut header).map_err(read_error)?;
@@ -100,19 +182,23 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
                 .expect("length guard has four bytes"),
         );
         let crc = u32::from_le_bytes(header[8..12].try_into().expect("checksum has four bytes"));
-        if size != !complement || size == 0 || size > MAX_FRAME {
+        let stored_length = size & !PACKED_FLAG;
+        if size != !complement || stored_length == 0 || stored_length > MAX_FRAME {
             return Err(invalid(format!("invalid turn header at byte {pos}")));
         }
-        let size = u64::from(size);
-        if end - pos - FRAME_HEADER < size {
+        if end - pos - FRAME_HEADER < u64::from(stored_length) {
             // Interrupted append. Only a complete frame can be acknowledged.
             break;
         }
-        let update: TurnDelta<'static> = decode(&mut reader, size, crc, path)?;
+        let update: TurnDelta<'static> = if size & PACKED_FLAG == 0 {
+            decode(&mut reader, u64::from(stored_length), crc, path)?
+        } else {
+            buffers.decode(&mut reader, stored_length, crc, path)?
+        };
         update
             .apply(&mut world)
             .map_err(|reason| invalid(reason.into()))?;
-        pos += FRAME_HEADER + size;
+        pos += FRAME_HEADER + u64::from(stored_length);
     }
     world.warm_caches();
     let turn = world.turn;
@@ -222,7 +308,7 @@ pub(super) fn append(
     cursor: Cursor,
     turn: u64,
     delta: &TurnDelta<'_>,
-    bytes: &mut Vec<u8>,
+    buffers: &mut FrameBuffers,
 ) -> Result<Option<Cursor>, SaveError> {
     let write_error = |source| io_error(path, "append", source);
     if !delta.finite() {
@@ -231,14 +317,15 @@ pub(super) fn append(
             reason: "non-finite turn state".into(),
         });
     }
-    bytes.clear();
-    serde_json::to_writer(&mut *bytes, delta).map_err(|e| super::encode_error(path, e))?;
-    let Ok(length) = u32::try_from(bytes.len()) else {
+    let Some(size) = buffers.encode(delta, path)? else {
         return Ok(None);
     };
-    if length > MAX_FRAME {
-        return Ok(None);
-    }
+    let length = size & !PACKED_FLAG;
+    let bytes = if size & PACKED_FLAG == 0 {
+        &buffers.plain
+    } else {
+        &buffers.packed[..length as usize]
+    };
 
     let mut file = lock_current(path, cursor)?;
     if cursor.physical_end != cursor.committed_end {
@@ -248,8 +335,8 @@ pub(super) fn append(
         .map_err(write_error)?;
 
     let mut header = [0; 12];
-    header[0..4].copy_from_slice(&length.to_le_bytes());
-    header[4..8].copy_from_slice(&(!length).to_le_bytes());
+    header[0..4].copy_from_slice(&size.to_le_bytes());
+    header[4..8].copy_from_slice(&(!size).to_le_bytes());
     header[8..12].copy_from_slice(&crc32fast::hash(bytes).to_le_bytes());
     let write = file
         .write_all(&header)

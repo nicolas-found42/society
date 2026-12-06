@@ -706,7 +706,7 @@ pub struct Agent {
     #[serde(default)]
     pub beliefs: Vec<Belief>,
     #[serde(default)]
-    pub facts: crate::History<Fact>,
+    pub facts: crate::FactHistory,
     #[serde(default)]
     pub reflection_poignancy: f32,
     /// Memories the cap has evicted, counted so belief loss is measurable.
@@ -819,7 +819,7 @@ impl Agent {
             partner: self.partner.clone(),
             relations: self.relations.clone(),
             beliefs: self.beliefs.clone(),
-            facts: crate::History::default(),
+            facts: crate::FactHistory::default(),
             reflection_poignancy: self.reflection_poignancy,
             evicted_memories: self.evicted_memories,
             line_ledger: self.line_ledger.clone(),
@@ -925,7 +925,7 @@ impl Agent {
             partner: None,
             relations,
             beliefs: Vec::new(),
-            facts: crate::History::default(),
+            facts: crate::FactHistory::default(),
             reflection_poignancy: 0.0,
             evicted_memories: 0,
             line_ledger: Vec::new(),
@@ -1044,21 +1044,13 @@ impl Agent {
         if self.cached_facts_len == Some(self.facts.len()) && self.cached_facts_tick <= turn {
             self.live_fact_indices.clone()
         } else {
-            self.facts
-                .iter()
-                .enumerate()
-                .filter_map(|(index, fact)| fact.live(turn).then_some(index))
-                .collect()
+            self.facts.live_offsets(turn).collect()
         }
     }
 
     pub(crate) fn warm_fact_cache(&mut self, tick: u64) {
         self.live_fact_indices.clear();
-        for (idx, f) in self.facts.iter().enumerate() {
-            if f.live(tick) {
-                self.live_fact_indices.push(idx);
-            }
-        }
+        self.live_fact_indices.extend(self.facts.live_offsets(tick));
         self.cached_facts_len = Some(self.facts.len());
         self.cached_facts_tick = tick;
     }
@@ -1076,12 +1068,14 @@ impl Agent {
             self.warm_fact_cache(tick);
         }
         self.live_fact_indices.retain(|&idx| {
-            let f = &mut self.facts[idx];
+            let Some(f) = self.facts.get(idx) else {
+                return false;
+            };
             if !f.live(tick) {
                 return false;
             }
-            if f.subject == subject && f.text != text {
-                f.invalid_at = Some(tick);
+            if f.subject.as_str() == subject && f.text.as_str() != text {
+                self.facts.set_invalid_at(idx, Some(tick));
                 return false;
             }
             true
@@ -2477,23 +2471,23 @@ mod tests {
         a.record_fact("Cor", "Cor said: alpha", 2, 0.9);
         a.record_fact("Bo", "Bo said: two", 3, 0.9);
         assert_eq!(a.facts.len(), 3);
-        assert_eq!(a.facts[0].invalid_at, Some(3));
-        assert_eq!(a.facts[1].invalid_at, None);
-        assert_eq!(a.facts[2].invalid_at, None);
+        assert_eq!(a.facts.invalid_at(0), Some(3));
+        assert_eq!(a.facts.invalid_at(1), None);
+        assert_eq!(a.facts.invalid_at(2), None);
 
         // Reload clears #[serde(skip)] cache; next write must still invalidate live match.
         let json = serde_json::to_string(&a).unwrap();
         let mut reloaded: Agent = serde_json::from_str(&json).unwrap();
         reloaded.record_fact("Bo", "Bo said: three", 4, 0.9);
-        assert_eq!(reloaded.facts[2].invalid_at, Some(4));
-        assert_eq!(reloaded.facts[1].invalid_at, None);
+        assert_eq!(reloaded.facts.invalid_at(2), Some(4));
+        assert_eq!(reloaded.facts.invalid_at(1), None);
 
         // Identical text does not invalidate the prior live fact.
         reloaded.record_fact("Bo", "Bo said: three", 5, 0.9);
-        assert_eq!(reloaded.facts[3].invalid_at, None);
+        assert_eq!(reloaded.facts.invalid_at(3), None);
 
         // Backwards tick rebuilds cache so facts live at the earlier tick still invalidate.
         reloaded.record_fact("Bo", "Bo said: zero", 2, 0.9);
-        assert_eq!(reloaded.facts[0].invalid_at, Some(2));
+        assert_eq!(reloaded.facts.invalid_at(0), Some(2));
     }
 }
