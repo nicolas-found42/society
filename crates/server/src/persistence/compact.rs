@@ -15,9 +15,11 @@ use super::{
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"SOCSAVE3";
-const CHECKPOINT_HEADER: u64 = 20;
+const CHECKPOINT_HEADER_BYTES: usize = 20;
+const CHECKPOINT_HEADER: u64 = CHECKPOINT_HEADER_BYTES as u64;
 const CHECKPOINT_PACKED: u64 = 1 << 63;
-const FRAME_HEADER: u64 = 12;
+const FRAME_HEADER_BYTES: usize = 12;
+const FRAME_HEADER: u64 = FRAME_HEADER_BYTES as u64;
 const MAX_FRAME: u32 = 192 * 1024 * 1024;
 pub(super) const PACKED_FLAG: u32 = 1 << 31;
 pub(super) const MAX_PACKED_PLAIN: u32 = 4 * 1024 * 1024;
@@ -38,31 +40,39 @@ impl FrameBuffers {
         }
     }
 
-    fn encode(&mut self, delta: &TurnDelta<'_>, path: &Path) -> Result<Option<u32>, SaveError> {
+    fn encode(&mut self, delta: &TurnDelta<'_>, path: &Path) -> Result<Option<&[u8]>, SaveError> {
         self.plain.clear();
+        self.plain.resize(FRAME_HEADER_BYTES, 0);
         serde_json::to_writer(&mut self.plain, delta).map_err(|e| super::encode_error(path, e))?;
-        let Ok(length) = u32::try_from(self.plain.len()) else {
+        let payload = &self.plain[FRAME_HEADER_BYTES..];
+        let Ok(length) = u32::try_from(payload.len()) else {
             return Ok(None);
         };
         if length > MAX_FRAME {
             return Ok(None);
         }
         if length > 0 && length <= MAX_PACKED_PLAIN {
+            let compressed_start = FRAME_HEADER_BYTES + 4;
             self.packed.resize(
-                4 + lz4_flex::block::get_maximum_output_size(self.plain.len()),
+                compressed_start + lz4_flex::block::get_maximum_output_size(payload.len()),
                 0,
             );
-            self.packed[..4].copy_from_slice(&length.to_le_bytes());
-            let packed_len = lz4_flex::block::compress_into(&self.plain, &mut self.packed[4..])
-                .expect("the buffer is sized to LZ4's documented upper bound")
-                + 4;
-            if packed_len < self.plain.len() {
-                return Ok(Some(
-                    u32::try_from(packed_len).expect("packed size is at most 4 MiB") | PACKED_FLAG,
-                ));
+            self.packed[FRAME_HEADER_BYTES..compressed_start]
+                .copy_from_slice(&length.to_le_bytes());
+            let packed_len =
+                lz4_flex::block::compress_into(payload, &mut self.packed[compressed_start..])
+                    .expect("the buffer is sized to LZ4's documented upper bound")
+                    + 4;
+            if packed_len < payload.len() {
+                let size =
+                    u32::try_from(packed_len).expect("packed size is at most 4 MiB") | PACKED_FLAG;
+                return Ok(Some(finish_frame(
+                    &mut self.packed[..FRAME_HEADER_BYTES + packed_len],
+                    size,
+                )));
             }
         }
-        Ok(Some(length))
+        Ok(Some(finish_frame(&mut self.plain, length)))
     }
 
     fn decode(
@@ -100,6 +110,14 @@ impl FrameBuffers {
         }
         serde_json::from_slice(&self.plain).map_err(|e| format_error(path, e.to_string()))
     }
+}
+
+fn finish_frame(frame: &mut [u8], size: u32) -> &[u8] {
+    let (header, payload) = frame.split_at_mut(FRAME_HEADER_BYTES);
+    header[0..4].copy_from_slice(&size.to_le_bytes());
+    header[4..8].copy_from_slice(&(!size).to_le_bytes());
+    header[8..12].copy_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    frame
 }
 
 struct Checked<T> {
@@ -181,7 +199,7 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
 
     let mut buffers = FrameBuffers::default();
     while end - pos >= FRAME_HEADER {
-        let mut header = [0; 12];
+        let mut header = [0; FRAME_HEADER_BYTES];
         reader.read_exact(&mut header).map_err(read_error)?;
         let size = u32::from_le_bytes(
             header[0..4]
@@ -346,31 +364,15 @@ pub(super) fn append(
             reason: "non-finite turn state".into(),
         });
     }
-    let Some(size) = buffers.encode(delta, path)? else {
+    let Some(frame) = buffers.encode(delta, path)? else {
         return Ok(None);
     };
-    let length = size & !PACKED_FLAG;
-    let bytes = if size & PACKED_FLAG == 0 {
-        &buffers.plain
-    } else {
-        &buffers.packed[..length as usize]
-    };
 
-    let mut file = lock_current(path, cursor)?;
+    let file = lock_current(path, cursor)?;
     if cursor.physical_end != cursor.committed_end {
         file.set_len(cursor.committed_end).map_err(write_error)?;
     }
-    file.seek(SeekFrom::Start(cursor.committed_end))
-        .map_err(write_error)?;
-
-    let mut header = [0; 12];
-    header[0..4].copy_from_slice(&size.to_le_bytes());
-    header[4..8].copy_from_slice(&(!size).to_le_bytes());
-    header[8..12].copy_from_slice(&crc32fast::hash(bytes).to_le_bytes());
-    let write = file
-        .write_all(&header)
-        .and_then(|()| file.write_all(bytes))
-        .and_then(|()| file.sync_all());
+    let write = write_frame_at(&file, cursor.committed_end, frame).and_then(|()| file.sync_all());
     if let Err(error) = write {
         // Best effort rollback when the filesystem will accept it. No caller
         // acknowledges this turn or uses the old cursor for a later turn.
@@ -380,13 +382,29 @@ pub(super) fn append(
         return Err(write_error(error));
     }
 
-    let end = cursor.committed_end + FRAME_HEADER + u64::from(length);
+    let end = cursor.committed_end + frame.len() as u64;
     Ok(Some(Cursor {
         physical_end: end,
         committed_end: end,
         turn,
         ..cursor
     }))
+}
+
+fn write_frame_at(file: &File, offset: u64, frame: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        // A positioned write joins the header and payload without seeking
+        // or disturbing the cursor used to verify the checkpoint identity.
+        file.write_all_at(frame, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(frame)
+    }
 }
 
 fn lock_current(path: &Path, cursor: Cursor) -> Result<File, SaveError> {
@@ -397,13 +415,10 @@ fn lock_current(path: &Path, cursor: Cursor) -> Result<File, SaveError> {
         .open(path)
         .map_err(write_error)?;
     file.try_lock().map_err(|error| write_error(error.into()))?;
-    let mut magic = [0; 8];
-    let mut id = [0; 12];
-    file.read_exact(&mut magic)
-        .and_then(|()| file.read_exact(&mut id))
-        .map_err(write_error)?;
-    if &magic != MAGIC
-        || id != cursor.checkpoint_id
+    let mut header = [0; CHECKPOINT_HEADER_BYTES];
+    file.read_exact(&mut header).map_err(write_error)?;
+    if !header.starts_with(MAGIC)
+        || header[MAGIC.len()..] != cursor.checkpoint_id
         || file.metadata().map_err(write_error)?.len() != cursor.physical_end
     {
         return Err(SaveError::Unwritable {
@@ -412,4 +427,53 @@ fn lock_current(path: &Path, cursor: Cursor) -> Result<File, SaveError> {
         });
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use society_sim::{save_delta::SaveAnchor, Event, EventKind, Place};
+
+    #[test]
+    fn contiguous_frames_preserve_packed_and_plain_wire_bytes() {
+        let path = Path::new("village.save");
+        let mut world = World::founding(7);
+        let anchor = SaveAnchor::capture(&world);
+        society_sim::step(&mut world).unwrap();
+        let mut buffers = FrameBuffers::default();
+        let mut check_wire = |world: &World, packed| {
+            let delta = TurnDelta::between(&anchor, world).unwrap();
+            let plain = serde_json::to_vec(&delta).unwrap();
+            let payload = if packed {
+                let compressed = lz4_flex::block::compress_prepend_size(&plain);
+                assert!(compressed.len() < plain.len());
+                compressed
+            } else {
+                assert!(plain.len() > MAX_PACKED_PLAIN as usize);
+                plain
+            };
+            let size = u32::try_from(payload.len()).unwrap() | if packed { PACKED_FLAG } else { 0 };
+            let frame = buffers.encode(&delta, path).unwrap().unwrap();
+            assert_eq!(frame[..4], size.to_le_bytes());
+            assert_eq!(frame[4..8], (!size).to_le_bytes());
+            assert_eq!(frame[8..12], crc32fast::hash(&payload).to_le_bytes());
+            assert_eq!(frame[12..], payload);
+        };
+
+        check_wire(&world, true);
+        world.events.push(Event {
+            turn: world.turn - 1,
+            actor: "test".into(),
+            place: Place::Hut,
+            kind: EventKind::System,
+            action: "test".into(),
+            text: "x".repeat(MAX_PACKED_PLAIN as usize).into(),
+            spoken: false,
+            social: None,
+            intensity: None,
+            grounded: None,
+            divine: false,
+        });
+        check_wire(&world, false);
+    }
 }
