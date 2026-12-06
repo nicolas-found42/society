@@ -1419,6 +1419,32 @@ pub enum EventKind {
     System,
 }
 
+impl EventKind {
+    /// Declaration order for the in-memory event history.
+    pub(crate) const ALL: [Self; 20] = [
+        Self::Speech,
+        Self::Move,
+        Self::Transfer,
+        Self::Harvest,
+        Self::Rest,
+        Self::Betrayal,
+        Self::Accusation,
+        Self::Promise,
+        Self::Death,
+        Self::Birth,
+        Self::Divine,
+        Self::Craft,
+        Self::Heal,
+        Self::Prayer,
+        Self::Repair,
+        Self::Construction,
+        Self::Trade,
+        Self::Bond,
+        Self::Confusion,
+        Self::System,
+    ];
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event<Text = crate::HistoryText> {
     pub turn: u64,
