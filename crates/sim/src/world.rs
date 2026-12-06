@@ -1778,6 +1778,20 @@ impl World {
                 }
                 a.promise = None;
             }
+            // The wronged party learns of a broken word that was reachable:
+            // the scar, the trust and the esteem are theirs too. Without
+            // this a broken promise cost the keeper alone, so the village
+            // could not hold the one grievance that starts a feud on its own.
+            if reachable {
+                if let Some(t) = self.agent_mut(&to) {
+                    t.remember(Memory::scar(
+                        turn,
+                        format!("{who} broke their word to you."),
+                    ));
+                    t.adjust_trust(&who, -0.8);
+                    t.adjust_respect(&who, -0.6);
+                }
+            }
         }
         // A birth is the counterpart of a death: settled in the same pass, on
         // the same side of the commit boundary, after eating so a village that

@@ -802,6 +802,20 @@ fn broken_promise_becomes_a_scar() {
     assert!(a.promise.is_none());
     assert!(a.memories.iter().any(|m| m.permanent));
     assert!(a.trust_of(&to) < before);
+    // The wronged party carries it too: a scar, lost trust, lost esteem, and
+    // a grudge big enough to act on.
+    let t = w.agent(&to).unwrap();
+    assert!(t
+        .memories
+        .iter()
+        .any(|m| m.permanent && m.text.contains(&who)));
+    assert!(t.trust_of(&who) < NEUTRAL_TRUST);
+    assert!(t
+        .relation_with(&who)
+        .is_some_and(|r| r.respect < NEUTRAL_TRUST));
+    assert!(t
+        .relation_with(&who)
+        .is_some_and(|r| r.grudge >= policy::GRUDGE_PULL));
 }
 
 #[test]
