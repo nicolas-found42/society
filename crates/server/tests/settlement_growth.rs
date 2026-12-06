@@ -50,6 +50,16 @@ mod tests {
             .windows(2)
             .all(|pair| pair[0].first_id + u64::from(pair[0].len) <= pair[1].first_id));
         let town_living: u64 = ranges.iter().map(|range| u64::from(range.len)).sum();
+        let census = world.town.totals();
+        assert!(
+            census.arrivals > 24,
+            "the town continued to receive settlers"
+        );
+        assert!(census.departures > 0, "some residents left the town");
+        assert_eq!(
+            town_living,
+            census.arrivals + census.births - census.deaths - census.departures
+        );
         assert_eq!(
             world.population(),
             town_living + u64::try_from(world.living().count()).unwrap()

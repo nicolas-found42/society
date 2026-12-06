@@ -42,16 +42,34 @@ pub(super) const fn mortality(age: u64) -> u32 {
     }
 }
 
-/// Round an expected count with a reproducible draw for its fractional part.
-/// A small cohort can lose nobody or one person without favoring either older
-/// or earlier-numbered cohorts. The named villagers' RNG is independent.
-pub(super) const fn losses(people: u32, rate: u32, rng: &mut Rng) -> u32 {
-    (people * rate + rng.below(RATE_SCALE as usize) as u32) / RATE_SCALE
+/// Sample each member of a small group. Round the expected losses for larger
+/// groups with one draw so census work stays bounded by the number of cohorts.
+pub(super) fn losses(people: u32, rate: u32, rng: &mut Rng) -> u32 {
+    match rate {
+        0 => 0,
+        RATE_SCALE => people,
+        _ if people <= 8 => (0..people)
+            .filter(|_| rng.below(RATE_SCALE as usize) < rate as usize)
+            .count() as u32,
+        _ => (people * rate + rng.below(RATE_SCALE as usize) as u32) / RATE_SCALE,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newborn_losses_allow_the_binomial_tail() {
+        let samples = 20_000;
+        let counts = (0..samples).map(|seed| losses(4, INFANT_MORTALITY, &mut Rng::new(seed)));
+        let (total, multiple) = counts.fold((0, 0), |(total, multiple), count| {
+            (total + count, multiple + u32::from(count >= 2))
+        });
+        // The expectation is 0.72 deaths and a 15.09% chance of two or more.
+        assert!((14_000..14_800).contains(&total));
+        assert!((2_800..3_250).contains(&multiple));
+    }
 
     #[test]
     fn age_schedule_survives_childhood_and_maintains_a_long_adult_tail() {

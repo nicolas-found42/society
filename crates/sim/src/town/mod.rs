@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod delta;
 mod demography;
+mod migration;
 
 use crate::rng::Rng;
 use crate::{Event, EventKind, Place, World};
@@ -98,6 +99,16 @@ pub struct Census {
     pub transferred: u64,
     pub grain_delivered: u64,
     pub water_delivered: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub departures: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes field predicates a shared reference"
+)]
+const fn zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -313,7 +324,7 @@ impl Ward {
         workers - food_hands - water_hands - forestry
     }
 
-    fn ration(&mut self, year: u64, rng: &mut Rng) -> u64 {
+    fn ration(&mut self, year: u64, rng: &mut Rng) -> (u64, u32) {
         let supplied = self.stores.grain.min(self.stores.water).min(self.residents);
         let short = self.residents - supplied;
         self.stores.grain = self.stores.grain.saturating_sub(self.residents);
@@ -321,7 +332,7 @@ impl Ward {
         let mut deaths = losses(short, 830, rng);
         let lost = deaths;
         if deaths == 0 {
-            return 0;
+            return (0, short);
         }
         // Children and elders are most vulnerable to a failed harvest.
         for cohort in self.cohorts.iter_mut().rev() {
@@ -345,7 +356,7 @@ impl Ward {
         }
         self.cohorts.retain(|c| c.size > 0);
         self.residents -= lost;
-        u64::from(lost)
+        (u64::from(lost), short)
     }
 
     const fn next_project(&self, capacity: Capacity) -> Option<WardBuildingKind> {
@@ -413,7 +424,8 @@ impl Ward {
         next_resident: &mut u64,
         rng: &mut Rng,
     ) -> Census {
-        let hunger_deaths = self.ration(year, rng);
+        let (hunger_deaths, shortfall) = self.ration(year, rng);
+        let departures = self.depart(year, shortfall, rng);
         self.build(builders * 2, year);
 
         let capacity = self.capacity();
@@ -449,6 +461,7 @@ impl Ward {
         Census {
             births: u64::from(births),
             deaths: hunger_deaths + u64::from(infant_deaths),
+            departures,
             ..Census::default()
         }
     }
@@ -555,7 +568,7 @@ impl Town {
 
     #[must_use]
     pub const fn living(&self) -> u64 {
-        self.totals.arrivals + self.totals.births - self.totals.deaths
+        self.totals.arrivals + self.totals.births - self.totals.deaths - self.totals.departures
     }
 
     #[must_use]
@@ -679,6 +692,7 @@ impl Town {
             let report = ward.census(self.year, labor, &mut self.next_resident, &mut rng);
             census.births += report.births;
             census.deaths += report.deaths;
+            census.departures += report.departures;
             let Some(party) = ward.settlement_party(self.year) else {
                 continue;
             };
@@ -705,8 +719,11 @@ impl Town {
             new_wards.push(next);
         }
         self.wards.extend(new_wards);
+        census.arrivals = self.welcome_households(&mut rng);
+        self.totals.arrivals += census.arrivals;
         self.totals.births += census.births;
         self.totals.deaths += census.deaths;
+        self.totals.departures += census.departures;
         self.totals.transferred += census.transferred;
         self.totals.grain_delivered += census.grain_delivered;
         self.totals.water_delivered += census.water_delivered;
@@ -754,7 +771,7 @@ impl World {
             let census = self.town.census(rain, turn, self.seed);
             let people = self.town.living();
             let settled = census.transferred / u64::from(MIGRANTS);
-            format!("The ward census found {people} residents, {} births, {} deaths and {settled} new wards.", census.births, census.deaths)
+            format!("The ward census found {people} residents, {} births, {} deaths, {} arrivals, {} departures and {settled} new wards.", census.births, census.deaths, census.arrivals, census.departures)
         };
         self.push_event(Event {
             turn,
@@ -831,7 +848,7 @@ mod tests {
         }
         let totals = town.totals();
         assert_eq!(
-            totals.arrivals + totals.births - totals.deaths,
+            totals.arrivals + totals.births - totals.deaths - totals.departures,
             town.living()
         );
     }
@@ -908,7 +925,7 @@ mod tests {
         let census = town.census(0, 2 * YEAR_TURNS, 7);
         assert_eq!(census.births, 0);
         assert!(census.deaths > 0);
-        assert_eq!(town.living(), prior - census.deaths);
+        assert_eq!(town.living(), prior - census.deaths - census.departures);
         assert_eq!(
             town.living(),
             town.resident_ranges()

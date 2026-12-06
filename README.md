@@ -74,9 +74,9 @@ is reported saved, and a restart restores the exact saved state. The first
 conversion and observer interventions write a fresh checkpoint. An incomplete
 update at the end of the file is discarded on recovery.
 
-Existing JSON and compact saves open automatically. The portable export can
-also be opened by builds that predate compression. To read a large
-save with a JSON tool, export a copy while the village is paused:
+Existing JSON and compact saves open automatically. Use a build that understands
+the migration census when continuing a village with recorded departures. To
+read a large save with a JSON tool, export a copy while the village is paused:
 
 ```bash
 SOCIETY_SAVE_PATH=data/society.json cargo run -p society --release --   --headless --export-save data/society-export.json
@@ -189,7 +189,8 @@ opens, residents stop adding projects to a landmark when another would
 provide no extra capacity. From then on,
 ward births reflect the number and ages of adults, available beds, and how
 much food and water will remain after rationing. Deaths vary with age, failed
-harvests, and crowding in dense housing. When a crowded ward can spare
+harvests, and crowding in dense housing. Small age groups can lose several
+people in a bad year or lose nobody. When a crowded ward can spare
 supplies and workers, settlers take children and adults from several age
 groups to an empty plot connected to the street network. They keep their
 resident IDs.
@@ -197,15 +198,20 @@ resident IDs.
 Wards settle their economy and census once per game year. Harvest depends on
 the growing season's weather, available farmland and working-age residents.
 Wells and cisterns supply water. Road neighbors can share spare food and water
-in a shortage. New residents need food, water and finished housing or places in
-the initial camp. Construction is paid for with local timber and labor.
+in a shortage. Some young adults leave for work, especially after shortages.
+A limited number of households from the surrounding region can settle in wards connected to the
+village when there are beds and enough food and water to keep a reserve. The
+census counts their arrivals and departures separately from births, deaths,
+and moves between wards. Construction is paid for with local timber and labor.
 Small wards build rowhouses, and denser wards add tenements. The named
 founders and their descendants keep their per-turn actions and relationships.
 Ward residents have stable IDs and ages, and their lives are simulated in
 groups with a shared ward and birth year. The yearly rates use preindustrial
 [English population reconstructions](https://www.campop.geog.cam.ac.uk/blog/2024/07/11/size-of-the-english-population/)
 and [Swedish mortality records](https://share.scb.se/OV9993/Data/Historisk%20statistik/Historisk%20statistik%20f%C3%B6r%20Sverige%201700-1900-tal/Del1-Befolkning-1720-1967.pdf#page=111)
-as reference points. An existing save uses these rules when its next ward census runs.
+as reference points. [Historical London](https://www.campop.geog.cam.ac.uk/research/projects/earlymodernlondon/)
+illustrates how migration can contribute to urban growth. An existing save
+uses these rules when its next ward census runs.
 
 To reach both targets headlessly and save the first qualifying turn in a
 separate file, run this from a fresh save path:
