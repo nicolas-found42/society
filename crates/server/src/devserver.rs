@@ -834,7 +834,7 @@ fn encode_log(s: &AppState, q: &LogQuery) -> Vec<u8> {
     }) else {
         unreachable!("the log reply has named fields");
     };
-    serde_json::to_vec(&LogReply { fields, rows }).expect("the log reply serializes")
+    record_response_bytes(&LogReply { fields, rows })
 }
 
 enum LogRow<'a> {
@@ -877,10 +877,7 @@ impl Serialize for LogReply<'_> {
         let mut map = serializer.serialize_map(Some(self.fields.len()))?;
         for (key, value) in &self.fields {
             match key.as_str() {
-                "rows" => map.serialize_entry(
-                    key,
-                    &JsonRows(self.rows.iter().map(|row| RecordValue(row.record()))),
-                ),
+                "rows" => map.serialize_entry(key, &JsonRows(self.rows.iter().map(LogRow::record))),
                 "envelopes" => {
                     map.serialize_entry(key, &JsonRows(self.rows.iter().map(LogRow::envelope)))
                 },
@@ -1018,10 +1015,7 @@ impl Serialize for TurnReply<'_> {
         let mut map = serializer.serialize_map(Some(self.fields.len()))?;
         for (key, value) in &self.fields {
             if key == "records" {
-                map.serialize_entry(
-                    key,
-                    &JsonRows(self.records.iter().map(|record| RecordValue(record))),
-                )?;
+                map.serialize_entry(key, &JsonRows(self.records.iter().map(Arc::as_ref)))?;
             } else {
                 map.serialize_entry(key, value)?;
             }
@@ -1041,17 +1035,26 @@ where
     }
 }
 
-struct RecordValue<'a>(&'a turn::TurnRecord);
+fn record_response_bytes(reply: &impl Serialize) -> Vec<u8> {
+    struct RecordFormatter;
 
-impl Serialize for RecordValue<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error as _;
-        // The prior JSON response went through Value, including its float
-        // representation and map order. Retain only one such tree at a time.
-        serde_json::to_value(self.0)
-            .map_err(S::Error::custom)?
-            .serialize(serializer)
+    impl serde_json::ser::Formatter for RecordFormatter {
+        fn write_f32<W: std::io::Write + ?Sized>(
+            &mut self,
+            writer: &mut W,
+            value: f32,
+        ) -> std::io::Result<()> {
+            // Existing responses widened f32 through serde_json::Value.
+            self.write_f64(writer, f64::from(value))
+        }
     }
+
+    let mut bytes = Vec::with_capacity(128);
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, RecordFormatter);
+    reply
+        .serialize(&mut serializer)
+        .expect("the record reply serializes");
+    bytes
 }
 
 #[allow(
@@ -1146,8 +1149,7 @@ async fn run_turns(
             .into_response();
     }
     let reply = TurnReply::new(&records, world_turn, &telemetry);
-    let mut response =
-        json_response(serde_json::to_vec(&reply).expect("the turn reply serializes"));
+    let mut response = json_response(record_response_bytes(&reply));
     if batched {
         response.extensions_mut().insert(TurnRequestAudited);
     } else {
@@ -1710,8 +1712,17 @@ mod tests {
     fn streamed_turn_reply_keeps_the_previous_json_bytes() {
         let mut world = World::founding(7);
         let mut first = turn::step(&mut world).unwrap();
-        first.agents[0].factors = vec![("cost".into(), -0.0), ("reward".into(), 0.7)];
-        first.agents[0].confidence = Some(f32::NAN);
+        let agent = &mut first.agents[0];
+        agent.factors = vec![
+            ("cost".into(), -0.0),
+            ("reward".into(), 0.7),
+            ("subnormal".into(), f32::from_bits(1)),
+            ("maximum".into(), f32::MAX),
+        ];
+        agent.confidence = Some(f32::NAN);
+        agent.intensity = Some(f32::INFINITY);
+        agent.grounded = Some(f32::NEG_INFINITY);
+        agent.note = Some("quoted \"words\"\nwith an accent é".into());
         let second = turn::step(&mut world).unwrap();
         let records = [Arc::new(first), Arc::new(second)];
         for count in [0, 1, records.len()] {
@@ -1725,7 +1736,7 @@ mod tests {
             });
             let reply = TurnReply::new(records, 2, &json!({"status": "ready"}));
             assert_eq!(
-                serde_json::to_vec(&reply).unwrap(),
+                record_response_bytes(&reply),
                 serde_json::to_vec(&legacy).unwrap()
             );
         }
