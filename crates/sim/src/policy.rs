@@ -13,7 +13,7 @@ use crate::action::{shortlist, SocialAct, Verb, NOVELTY_WINDOW};
 use crate::catalog::{self, Category, Need, SPEECH_MENU};
 use crate::profession;
 use crate::rng::Rng;
-use crate::world::{Agent, Kinship, Mood, Place, Season, World};
+use crate::world::{Agent, Kinship, Mood, Place, Season, WeatherKind, World};
 
 /// The dilemma margin, kept from the measured spec constants.
 pub const DILEMMA_MARGIN: f32 = 0.12;
@@ -587,6 +587,18 @@ fn term_shelter_pull(w: &World, a: &Agent, c: &Candidate) -> f32 {
         }
         if a.energy <= 5 && home && stores && move_seeks_hut(a, c) {
             return 0.45;
+        }
+        // Weather moves the village (open item): frost and storm drive people
+        // to the hut hearth; drought and heat drive them to the well.
+        if home && stores {
+            let frosty = matches!(w.weather_kind, WeatherKind::Frost | WeatherKind::Storm | WeatherKind::Fog);
+            let dry = matches!(w.weather_kind, WeatherKind::Drought | WeatherKind::BountifulSun);
+            if frosty && move_seeks_hut(a, c) {
+                return 0.4;
+            }
+            if dry && move_seeks_water(w, a, c) {
+                return 0.4;
+            }
         }
     }
     0.0
