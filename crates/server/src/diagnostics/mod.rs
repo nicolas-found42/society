@@ -791,10 +791,7 @@ fn encode_jsonl_rows<T: Serialize>(
 }
 
 fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir)?;
-    }
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     let mut options = fs::OpenOptions::new();
     // One handle serves the tail check and the append: the previous byte can be
     // read from the same descriptor, so an append does not open the file twice.
@@ -805,18 +802,30 @@ fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut f = options.open(path)?;
+    let mut f = match options.open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+                return Err(error);
+            };
+            fs::create_dir_all(dir)?;
+            options.open(path)?
+        },
+        result => result?,
+    };
     // A crash can leave a partial tail. Separate it before the next entry so
-    // one damaged record cannot consume the following successful write.
-    let len = f.metadata()?.len();
-    if len > 0 {
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        f.seek(SeekFrom::End(-1))?;
-        let mut last = [0];
-        f.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            f.write_all(b"\n")?;
-        }
+    // one damaged record cannot consume the following successful write. A
+    // new or just-rotated head has no last byte, so confirm it is empty only
+    // when the seek fails.
+    match f.seek(SeekFrom::End(-1)) {
+        Ok(_) => {
+            let mut last = [0];
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                f.write_all(b"\n")?;
+            }
+        },
+        Err(_) if f.metadata()?.len() == 0 => (),
+        Err(error) => return Err(error),
     }
     f.write_all(bytes)?;
     f.flush()?;
@@ -1886,6 +1895,22 @@ mod tests {
         let evidence = scan_audit(&save, 100);
         assert_eq!(evidence.corrupt_lines, 1);
         assert_eq!(evidence.entries[0].action, "after_crash");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evidence_append_creates_missing_parents_and_reads_only_nonempty_tails() {
+        let dir = tmp("new-evidence-head");
+        let head = audit_path(&dir.join("parent/nested/village.soc"));
+        let first: &[u8] = b"{\"row\":1}\n";
+        let second: &[u8] = b"{\"row\":2}\n";
+        append_synced(&head, first).unwrap();
+        append_synced(&head, second).unwrap();
+        assert_eq!(fs::read(&head).unwrap(), [first, second].concat());
+
+        fs::write(&head, []).unwrap();
+        append_synced(&head, second).unwrap();
+        assert_eq!(fs::read(&head).unwrap(), second);
         fs::remove_dir_all(dir).unwrap();
     }
 
