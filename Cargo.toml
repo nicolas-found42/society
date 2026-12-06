@@ -18,6 +18,10 @@ lto = true
 [profile.release.package.society-sim]
 opt-level = 3
 
+# The server's streaming checkpoint decoder dominates large save reopen time.
+[profile.release.package.society-server]
+opt-level = 3
+
 [profile.release.package.lz4_flex]
 opt-level = 3
 
