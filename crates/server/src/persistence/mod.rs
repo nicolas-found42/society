@@ -320,6 +320,7 @@ impl SaveWriter {
         if self.incremental {
             self.cursor = Some(compact::checkpoint(world, path, self.cursor)?);
             self.baseline = None;
+            self.frame_buffers.clear_dictionary();
         } else {
             save(world, path)?;
         }
@@ -595,6 +596,89 @@ mod tests {
         file.write_all(bytes).unwrap();
     }
 
+    fn frame_flags(path: &Path, start: u64) -> u32 {
+        use std::io::Read as _;
+
+        let mut file = fs::File::open(path).unwrap();
+        file.seek(io::SeekFrom::Start(start)).unwrap();
+        let mut word = [0; 4];
+        file.read_exact(&mut word).unwrap();
+        u32::from_le_bytes(word) & (compact::PACKED_FLAG | compact::DICTIONARY_FLAG)
+    }
+
+    #[test]
+    fn dictionary_starts_again_after_a_raw_turn_or_a_new_checkpoint() {
+        let dir = TempDir::new();
+        let path = dir.join("dictionary-boundaries.save");
+        let mut world = World::founding(7);
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&world, &path).unwrap();
+        for (index, expected) in [
+            compact::PACKED_FLAG,
+            compact::PACKED_FLAG | compact::DICTIONARY_FLAG,
+            0,
+            compact::PACKED_FLAG,
+            compact::PACKED_FLAG | compact::DICTIONARY_FLAG,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = fs::metadata(&path).unwrap().len();
+            let anchor = writer.capture(&world).unwrap();
+            society_sim::step(&mut world).unwrap();
+            if index == 2 {
+                let mut event = world.events.last().unwrap().into_owned();
+                event.text = "x".repeat(compact::MAX_PACKED_PLAIN as usize).into();
+                world.push_event(event);
+            }
+            writer.turn(&world, &path, Some(&anchor)).unwrap();
+            assert_eq!(frame_flags(&path, start), expected);
+        }
+        assert_eq!(
+            serde_json::to_vec(&load(&path).unwrap().unwrap()).unwrap(),
+            serde_json::to_vec(&world).unwrap()
+        );
+
+        writer.checkpoint(&world, &path).unwrap();
+        let start = fs::metadata(&path).unwrap().len();
+        let anchor = writer.capture(&world).unwrap();
+        society_sim::step(&mut world).unwrap();
+        writer.turn(&world, &path, Some(&anchor)).unwrap();
+        assert_eq!(frame_flags(&path, start), compact::PACKED_FLAG);
+        assert_eq!(
+            serde_json::to_vec(&load(&path).unwrap().unwrap()).unwrap(),
+            serde_json::to_vec(&world).unwrap()
+        );
+    }
+
+    #[test]
+    fn complete_dictionary_frame_without_its_predecessor_is_rejected() {
+        let dir = TempDir::new();
+        let path = dir.join("orphan-dictionary.save");
+        let mut world = World::founding(7);
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&world, &path).unwrap();
+        let anchor = writer.capture(&world).unwrap();
+        society_sim::step(&mut world).unwrap();
+        let bytes = serde_json::to_vec(&TurnDelta::between(&anchor, &world).unwrap()).unwrap();
+        let packed = lz4_flex::block::compress_prepend_size(&bytes);
+        append_fixture(
+            &path,
+            u32::try_from(packed.len()).unwrap() | compact::PACKED_FLAG | compact::DICTIONARY_FLAG,
+            &packed,
+        );
+        assert!(matches!(
+            load(&path).unwrap_err(),
+            SaveError::Corrupt { reason, .. } if reason.contains("no packed predecessor")
+        ));
+    }
+
     #[test]
     fn incremental_turns_reopen_with_exact_history_and_census() {
         let dir = TempDir::new();
@@ -650,7 +734,7 @@ mod tests {
         let end = fs::metadata(&path).unwrap().len();
         {
             let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            let length = 1024_u32 | compact::PACKED_FLAG;
+            let length = 1024_u32 | compact::PACKED_FLAG | compact::DICTIONARY_FLAG;
             file.write_all(&length.to_le_bytes()).unwrap();
             file.write_all(&(!length).to_le_bytes()).unwrap();
             file.write_all(&[0; 5]).unwrap();
@@ -664,6 +748,7 @@ mod tests {
         let anchor = writer.capture(&loaded).unwrap();
         society_sim::step(&mut loaded).unwrap();
         writer.turn(&loaded, &path, Some(&anchor)).unwrap();
+        assert_eq!(frame_flags(&path, end), compact::PACKED_FLAG);
         assert_eq!(load(&path).unwrap().unwrap().turn, 2);
         assert!(fs::metadata(&path).unwrap().len() > end);
     }
@@ -678,6 +763,9 @@ mod tests {
             ..SaveWriter::default()
         };
         writer.checkpoint(&world, &path).unwrap();
+        let anchor = writer.capture(&world).unwrap();
+        society_sim::step(&mut world).unwrap();
+        writer.turn(&world, &path, Some(&anchor)).unwrap();
         let end = fs::metadata(&path).unwrap().len();
         let anchor = writer.capture(&world).unwrap();
         world.agents[0].trust[0].1 = -0.0;
@@ -691,6 +779,10 @@ mod tests {
         assert!(writer.turn(&world, &path, Some(&anchor)).is_err());
         outside.set_len(end).unwrap();
         writer.turn(&world, &path, Some(&anchor)).unwrap();
+        assert_eq!(
+            frame_flags(&path, end),
+            compact::PACKED_FLAG | compact::DICTIONARY_FLAG
+        );
         assert_eq!(
             serde_json::to_vec(&world).unwrap(),
             serde_json::to_vec(&load(&path).unwrap().unwrap()).unwrap()

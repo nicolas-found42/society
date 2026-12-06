@@ -22,16 +22,36 @@ const FRAME_HEADER_BYTES: usize = 12;
 const FRAME_HEADER: u64 = FRAME_HEADER_BYTES as u64;
 const MAX_FRAME: u32 = 192 * 1024 * 1024;
 pub(super) const PACKED_FLAG: u32 = 1 << 31;
+pub(super) const DICTIONARY_FLAG: u32 = 1 << 30;
 pub(super) const MAX_PACKED_PLAIN: u32 = 4 * 1024 * 1024;
+const DICTIONARY_BYTES: usize = 64 * 1024;
 const BUFFER: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct FrameBuffers {
     plain: Vec<u8>,
     packed: Vec<u8>,
+    // Tail of the preceding committed packed frame. An independent packed
+    // frame seeds it, and a raw frame or a new checkpoint clears it.
+    dictionary: Vec<u8>,
 }
 
 impl FrameBuffers {
+    pub(super) fn clear_dictionary(&mut self) {
+        self.dictionary.clear();
+    }
+
+    fn remember_plain(&mut self, start: usize) {
+        let start = start.max(self.plain.len().saturating_sub(DICTIONARY_BYTES));
+        let tail = &self.plain[start..];
+        self.dictionary.clear();
+        if self.dictionary.capacity() < tail.len() {
+            self.dictionary
+                .reserve_exact(tail.len().next_power_of_two());
+        }
+        self.dictionary.extend_from_slice(tail);
+    }
+
     pub(super) fn release_large(&mut self) {
         for bytes in [&mut self.plain, &mut self.packed] {
             if bytes.capacity() > 256 * 1024 {
@@ -59,13 +79,18 @@ impl FrameBuffers {
             );
             self.packed[FRAME_HEADER_BYTES..compressed_start]
                 .copy_from_slice(&length.to_le_bytes());
-            let packed_len =
-                lz4_flex::block::compress_into(payload, &mut self.packed[compressed_start..])
-                    .expect("the buffer is sized to LZ4's documented upper bound")
-                    + 4;
+            let output = &mut self.packed[compressed_start..];
+            let (compressed, flags) = if self.dictionary.is_empty() {
+                (lz4_flex::block::compress_into(payload, output), PACKED_FLAG)
+            } else {
+                (
+                    lz4_flex::block::compress_into_with_dict(payload, output, &self.dictionary),
+                    PACKED_FLAG | DICTIONARY_FLAG,
+                )
+            };
+            let packed_len = compressed.expect("output is sized to LZ4's upper bound") + 4;
             if packed_len < payload.len() {
-                let size =
-                    u32::try_from(packed_len).expect("packed size is at most 4 MiB") | PACKED_FLAG;
+                let size = u32::try_from(packed_len).expect("packed size is at most 4 MiB") | flags;
                 return Ok(Some(finish_frame(
                     &mut self.packed[..FRAME_HEADER_BYTES + packed_len],
                     size,
@@ -80,6 +105,7 @@ impl FrameBuffers {
         reader: &mut BufReader<File>,
         length: u32,
         crc: u32,
+        uses_dictionary: bool,
         path: &Path,
     ) -> Result<TurnDelta<'static>, SaveError> {
         let invalid = |reason: &str| format_error(path, reason.into());
@@ -103,12 +129,23 @@ impl FrameBuffers {
             return Err(invalid("invalid decoded save record length"));
         }
         self.plain.resize(plain_len as usize, 0);
-        let decoded = lz4_flex::block::decompress_into(&self.packed[4..], &mut self.plain)
-            .map_err(|error| format_error(path, format!("invalid packed save record: {error}")))?;
+        let packed = &self.packed[4..];
+        let decoded = if uses_dictionary {
+            if self.dictionary.is_empty() {
+                return Err(invalid("dictionary frame has no packed predecessor"));
+            }
+            lz4_flex::block::decompress_into_with_dict(packed, &mut self.plain, &self.dictionary)
+        } else {
+            lz4_flex::block::decompress_into(packed, &mut self.plain)
+        }
+        .map_err(|error| format_error(path, format!("invalid packed save record: {error}")))?;
         if decoded != self.plain.len() {
             return Err(invalid("decoded save record length differs"));
         }
-        serde_json::from_slice(&self.plain).map_err(|e| format_error(path, e.to_string()))
+        let update =
+            serde_json::from_slice(&self.plain).map_err(|e| format_error(path, e.to_string()))?;
+        self.remember_plain(0);
+        Ok(update)
     }
 }
 
@@ -212,18 +249,25 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
                 .expect("length guard has four bytes"),
         );
         let crc = u32::from_le_bytes(header[8..12].try_into().expect("checksum has four bytes"));
-        let stored_length = size & !PACKED_FLAG;
-        if size != !complement || stored_length == 0 || stored_length > MAX_FRAME {
+        let stored_length = size & !(PACKED_FLAG | DICTIONARY_FLAG);
+        let packed = size & PACKED_FLAG != 0;
+        let uses_dictionary = size & DICTIONARY_FLAG != 0;
+        if size != !complement
+            || stored_length == 0
+            || stored_length > MAX_FRAME
+            || (uses_dictionary && !packed)
+        {
             return Err(invalid(format!("invalid turn header at byte {pos}")));
         }
         if end - pos - FRAME_HEADER < u64::from(stored_length) {
             // Interrupted append. Only a complete frame can be acknowledged.
             break;
         }
-        let update: TurnDelta<'static> = if size & PACKED_FLAG == 0 {
-            decode(&mut reader, u64::from(stored_length), crc, path)?
+        let update: TurnDelta<'static> = if packed {
+            buffers.decode(&mut reader, stored_length, crc, uses_dictionary, path)?
         } else {
-            buffers.decode(&mut reader, stored_length, crc, path)?
+            buffers.clear_dictionary();
+            decode(&mut reader, u64::from(stored_length), crc, path)?
         };
         update
             .apply(&mut world)
@@ -383,6 +427,13 @@ pub(super) fn append(
     }
 
     let end = cursor.committed_end + frame.len() as u64;
+    let length = u32::from_le_bytes(frame[..4].try_into().expect("frame contains a length"));
+    // A failed write must leave the dictionary keyed to the previous cursor.
+    if length & PACKED_FLAG == 0 {
+        buffers.clear_dictionary();
+    } else {
+        buffers.remember_plain(FRAME_HEADER_BYTES);
+    }
     Ok(Some(Cursor {
         physical_end: end,
         committed_end: end,
