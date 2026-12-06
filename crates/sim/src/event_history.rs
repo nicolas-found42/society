@@ -341,7 +341,27 @@ impl FromIterator<Event> for EventHistory {
 
 impl Serialize for EventHistory {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter())
+        if crate::history::positional_checkpoint_history() {
+            // Keep every position in the declaration order of Event, even
+            // when its named JSON representation would omit an option.
+            serializer.collect_seq(self.iter().map(|event| {
+                (
+                    event.turn,
+                    event.actor,
+                    event.place,
+                    event.kind,
+                    event.action,
+                    event.text,
+                    event.spoken,
+                    event.social,
+                    event.intensity,
+                    event.grounded,
+                    event.divine,
+                )
+            }))
+        } else {
+            serializer.collect_seq(self.iter())
+        }
     }
 }
 

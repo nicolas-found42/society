@@ -298,13 +298,15 @@ fn write_checkpoint(world: &World, path: &Path, tmp: &Path) -> Result<Cursor, Sa
     let checked = Checked::new(BufWriter::with_capacity(BUFFER, file));
     let blocks = checkpoint_blocks::Encoder::new(checked);
     let mut output = BufWriter::with_capacity(BUFFER, blocks);
-    serde_json::to_writer(
-        &mut output,
-        &EnvelopeRef {
-            version: SAVE_VERSION,
-            world,
-        },
-    )
+    society_sim::with_positional_checkpoint_history(|| {
+        serde_json::to_writer(
+            &mut output,
+            &EnvelopeRef {
+                version: SAVE_VERSION,
+                world,
+            },
+        )
+    })
     .map_err(|e| super::encode_error(path, e))?;
     let output = output
         .into_inner()

@@ -1,6 +1,7 @@
 //! Append-heavy history with stable indices and bounded spare capacity. Disk
 //! and observer views keep the same flat sequence.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Index, IndexMut, Range};
@@ -11,6 +12,29 @@ use crate::HistoryText;
 
 pub(crate) const BLOCK: usize = 1024;
 const TEXT_GROUP_BLOCKS: usize = 16;
+
+thread_local! {
+    static POSITIONAL_CHECKPOINT_HISTORY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Write checkpoint histories as ordered fields already understood by the
+/// save reader. Ordinary JSON serialization uses named history records.
+pub fn with_positional_checkpoint_history<R>(write: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            POSITIONAL_CHECKPOINT_HISTORY.set(self.0);
+        }
+    }
+
+    let _restore = Restore(POSITIONAL_CHECKPOINT_HISTORY.replace(true));
+    write()
+}
+
+pub(crate) fn positional_checkpoint_history() -> bool {
+    POSITIONAL_CHECKPOINT_HISTORY.get()
+}
 
 #[derive(Clone, Debug)]
 enum TextGroup {
@@ -333,6 +357,76 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for History<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_checkpoint_histories_decode_back_to_the_named_json() {
+        let mut facts = crate::FactHistory::default();
+        facts.push(crate::Fact {
+            id: 59,
+            subject: "Bréag".into(),
+            text: "heard \"news\"\nafter dark".into(),
+            valid_at: u64::MAX - 5,
+            invalid_at: Some(0),
+            expired_at: Some(42),
+            confidence: -0.0,
+        });
+        let event = crate::Event {
+            turn: 1_234,
+            actor: "Bréag".into(),
+            place: crate::Place::Hut,
+            kind: crate::EventKind::System,
+            action: "said".into(),
+            text: "\"news\"\nafter dark".into(),
+            spoken: true,
+            social: None,
+            intensity: Some(-0.0),
+            grounded: None,
+            divine: true,
+        };
+        let events: crate::EventHistory = [
+            event.clone(),
+            crate::Event {
+                turn: 1_235,
+                spoken: false,
+                social: Some("comfort".into()),
+                intensity: None,
+                grounded: Some(0.58),
+                divine: false,
+                ..event
+            },
+        ]
+        .into_iter()
+        .collect();
+        let histories = (&facts, &events);
+        let named = serde_json::to_vec(&histories).unwrap();
+        let positional = with_positional_checkpoint_history(|| {
+            with_positional_checkpoint_history(|| assert!(positional_checkpoint_history()));
+            assert!(!std::thread::spawn(positional_checkpoint_history)
+                .join()
+                .unwrap());
+            serde_json::to_vec(&histories).unwrap()
+        });
+        let values: serde_json::Value = serde_json::from_slice(&positional).unwrap();
+        assert_eq!(values[0][0].as_array().unwrap().len(), 7);
+        assert_eq!(values[1][0].as_array().unwrap().len(), 11);
+        assert!(values[1][0][7].is_null());
+        assert!(values[1][0][9].is_null());
+        assert!(values[1][1][8].is_null());
+
+        let round_trip: (crate::FactHistory, crate::EventHistory) =
+            serde_json::from_slice(&positional).unwrap();
+        assert_eq!(serde_json::to_vec(&round_trip).unwrap(), named);
+        assert_eq!(serde_json::to_vec(&histories).unwrap(), named);
+    }
+
+    #[test]
+    fn positional_checkpoint_history_scope_restores_after_panic() {
+        let result = std::panic::catch_unwind(|| {
+            with_positional_checkpoint_history(|| panic!("interrupted checkpoint"));
+        });
+        assert!(result.is_err());
+        assert!(!positional_checkpoint_history());
+    }
 
     #[test]
     fn shared_direct_pending_and_active_text_keep_their_local_symbols() {

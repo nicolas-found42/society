@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::history::{BlockText, BLOCK};
+use crate::history::{positional_checkpoint_history, BlockText, BLOCK};
 use crate::{Fact, HistoryText};
 
 const EXTENDED: u16 = u16::MAX;
@@ -372,7 +372,22 @@ impl Extend<Fact> for FactHistory {
 
 impl Serialize for FactHistory {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter())
+        if positional_checkpoint_history() {
+            // The reader's positional order is the declaration order of Fact.
+            serializer.collect_seq(self.iter().map(|fact| {
+                (
+                    fact.id,
+                    fact.subject,
+                    fact.text,
+                    fact.valid_at,
+                    fact.invalid_at,
+                    fact.expired_at,
+                    fact.confidence,
+                )
+            }))
+        } else {
+            serializer.collect_seq(self.iter())
+        }
     }
 }
 
