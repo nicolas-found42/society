@@ -1,23 +1,27 @@
 //! An atomic checkpoint followed by individually synced, checksummed turns.
 //! The container owns its checkpoint, so moving it moves the whole village.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crc32fast::Hasher;
+use serde::de::{self, SeqAccess};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use society_sim::save_delta::TurnDelta;
-use society_sim::World;
+use society_sim::{CheckpointTextEncoder, CheckpointTextTable, World};
 
 use super::{
-    checkpoint_blocks, format_error, io_error, temp_path, EnvelopeRef, SaveError, WorldEnvelope,
-    SAVE_VERSION,
+    checkpoint_blocks, format_error, io_error, temp_path, SaveError, WorldEnvelope, SAVE_VERSION,
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"SOCSAVE3";
 const CHECKPOINT_HEADER_BYTES: usize = 20;
 const CHECKPOINT_HEADER: u64 = CHECKPOINT_HEADER_BYTES as u64;
 const CHECKPOINT_PACKED: u64 = 1 << 63;
+const CHECKPOINT_TEXT_TABLE: u64 = 1 << 62;
 const FRAME_HEADER_BYTES: usize = 12;
 const FRAME_HEADER: u64 = FRAME_HEADER_BYTES as u64;
 const MAX_FRAME: u32 = 192 * 1024 * 1024;
@@ -26,6 +30,52 @@ pub(super) const DICTIONARY_FLAG: u32 = 1 << 30;
 pub(super) const MAX_PACKED_PLAIN: u32 = 4 * 1024 * 1024;
 const DICTIONARY_BYTES: usize = 64 * 1024;
 const BUFFER: usize = 64 * 1024;
+
+struct TextCheckpoint<'a>(&'a World);
+
+impl Serialize for TextCheckpoint<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let texts = CheckpointTextEncoder::capture(self.0);
+        let mut tuple = serializer.serialize_tuple(3)?;
+        tuple.serialize_element(&SAVE_VERSION)?;
+        tuple.serialize_element(texts.table())?;
+        texts.encode(|| {
+            society_sim::with_positional_checkpoint_history(|| tuple.serialize_element(self.0))
+        })?;
+        tuple.end()
+    }
+}
+
+struct DecodedTextCheckpoint(WorldEnvelope);
+
+impl<'de> Deserialize<'de> for DecodedTextCheckpoint {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = DecodedTextCheckpoint;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a compact checkpoint version, text table and world")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+                let version = fields
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let texts: CheckpointTextTable = fields
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let world = texts
+                    .decode(|| fields.next_element())?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                Ok(DecodedTextCheckpoint(WorldEnvelope { version, world }))
+            }
+        }
+
+        input.deserialize_tuple(3, Visitor)
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct FrameBuffers {
@@ -208,20 +258,32 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
     reader.read_exact(&mut magic).map_err(read_error)?;
     reader.read_exact(&mut checkpoint_id).map_err(read_error)?;
     let (size, crc) = checkpoint_header(checkpoint_id);
-    let bytes = size & !CHECKPOINT_PACKED;
+    let uses_text_table = size & CHECKPOINT_TEXT_TABLE != 0;
+    let packed = size & CHECKPOINT_PACKED != 0;
+    if uses_text_table && !packed {
+        return Err(invalid(
+            "checkpoint text table requires a packed checkpoint".into(),
+        ));
+    }
+    let bytes = size & !(CHECKPOINT_PACKED | CHECKPOINT_TEXT_TABLE);
     let mut pos = CHECKPOINT_HEADER
         .checked_add(bytes)
         .filter(|&pos| pos <= end && bytes > 0)
         .ok_or_else(|| invalid("truncated checkpoint".into()))?;
-    let envelope: WorldEnvelope = if size & CHECKPOINT_PACKED == 0 {
-        decode(&mut reader, bytes, crc, path)?
-    } else {
+    let envelope: WorldEnvelope = if packed {
         let checked = Checked::new((&mut reader).take(bytes));
         // The decoder already retains a decompressed block for byte reads.
         let mut input = checkpoint_blocks::Decoder::new(checked);
-        let envelope = serde_json::from_reader(&mut input).map_err(|e| invalid(e.to_string()))?;
+        let envelope = if uses_text_table {
+            serde_json::from_reader::<_, DecodedTextCheckpoint>(&mut input).map(|decoded| decoded.0)
+        } else {
+            serde_json::from_reader(&mut input)
+        }
+        .map_err(|e| invalid(e.to_string()))?;
         validate_checksum(input.inner, crc, path)?;
         envelope
+    } else {
+        decode(&mut reader, bytes, crc, path)?
     };
     if envelope.version != SAVE_VERSION {
         return Err(SaveError::Version {
@@ -302,7 +364,7 @@ fn checkpoint_header(header: [u8; 12]) -> (u64, u32) {
     )
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
+fn decode<T: de::DeserializeOwned>(
     reader: &mut BufReader<File>,
     size: u64,
     crc: u32,
@@ -359,16 +421,8 @@ fn write_checkpoint(world: &World, path: &Path, tmp: &Path) -> Result<Cursor, Sa
     let checked = Checked::new(BufWriter::with_capacity(BUFFER, file));
     let blocks = checkpoint_blocks::Encoder::new(checked);
     let mut output = BufWriter::with_capacity(BUFFER, blocks);
-    society_sim::with_positional_checkpoint_history(|| {
-        serde_json::to_writer(
-            &mut output,
-            &EnvelopeRef {
-                version: SAVE_VERSION,
-                world,
-            },
-        )
-    })
-    .map_err(|e| super::encode_error(path, e))?;
+    serde_json::to_writer(&mut output, &TextCheckpoint(world))
+        .map_err(|e| super::encode_error(path, e))?;
     let output = output
         .into_inner()
         .map_err(|e| write_error(e.into_error()))?
@@ -380,7 +434,7 @@ fn write_checkpoint(world: &World, path: &Path, tmp: &Path) -> Result<Cursor, Sa
         .map_err(|e| write_error(e.into_error()))?;
     let end = file.stream_position().map_err(write_error)?;
     let mut checkpoint_id = [0; 12];
-    let size = (end - CHECKPOINT_HEADER) | CHECKPOINT_PACKED;
+    let size = (end - CHECKPOINT_HEADER) | CHECKPOINT_PACKED | CHECKPOINT_TEXT_TABLE;
     checkpoint_id[..8].copy_from_slice(&size.to_le_bytes());
     checkpoint_id[8..].copy_from_slice(&crc.to_le_bytes());
     file.seek(SeekFrom::Start(8)).map_err(write_error)?;
@@ -483,7 +537,41 @@ fn lock_current(path: &Path, cursor: Cursor) -> Result<File, SaveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use society_sim::{save_delta::SaveAnchor, Event, EventKind, Place};
+    use society_sim::{save_delta::SaveAnchor, Event, EventKind, HistoryText, Place};
+
+    #[test]
+    fn checkpoint_tables_preserve_history_and_are_scoped_to_the_body() {
+        let mut world = World::founding(7);
+        society_sim::step(&mut world).unwrap();
+        let original = serde_json::to_vec(&world).unwrap();
+        let packed = serde_json::to_vec(&TextCheckpoint(&world)).unwrap();
+        let unpacked: DecodedTextCheckpoint = serde_json::from_slice(&packed).unwrap();
+        assert_eq!(unpacked.0.version, SAVE_VERSION);
+        assert_eq!(
+            serde_json::to_vec(&unpacked.0.world.unwrap()).unwrap(),
+            original
+        );
+
+        let mut fixture: serde_json::Value = serde_json::from_slice(&packed).unwrap();
+        let actor = usize::try_from(fixture[2]["events"][0][1].as_u64().unwrap()).unwrap();
+        fixture[2]["events"][0][1] = fixture[1][actor].clone();
+        let unpacked: DecodedTextCheckpoint = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&unpacked.0.world.unwrap()).unwrap(),
+            original
+        );
+
+        fixture[2]["events"][0][1] = serde_json::json!(u64::MAX);
+        let invalid = serde_json::from_value::<DecodedTextCheckpoint>(fixture.clone());
+        assert!(
+            matches!(invalid, Err(e) if e.to_string().contains("invalid checkpoint text index"))
+        );
+        fixture[1][0] = serde_json::json!(0);
+        let invalid = serde_json::from_value::<DecodedTextCheckpoint>(fixture);
+        assert!(matches!(invalid, Err(e) if e.to_string().contains("expected history text")));
+        assert!(serde_json::from_str::<HistoryText>("0").is_err());
+        assert_eq!(serde_json::to_vec(&world).unwrap(), original);
+    }
 
     #[test]
     fn contiguous_frames_preserve_packed_and_plain_wire_bytes() {

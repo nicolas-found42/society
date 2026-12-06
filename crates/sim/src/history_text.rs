@@ -7,16 +7,191 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Deref;
+use std::rc::Rc;
+use std::thread::LocalKey;
 
 use arcstr::ArcStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const RECENT_SLOTS: usize = 2048;
 const MAX_RECENT_BYTES: usize = 256;
+const CHECKPOINT_TEXT_ENTRIES: usize = 1 << 18;
+const CHECKPOINT_TEXT_BYTES: usize = 32 << 20;
 
 thread_local! {
     static STRINGS: RefCell<Option<HashSet<HistoryText>>> = const { RefCell::new(None) };
     static RECENT: RefCell<Vec<Option<HistoryText>>> = RefCell::new(vec![None; RECENT_SLOTS]);
+    static CHECKPOINT_INDICES: RefCell<Option<Rc<CheckpointTextIndex>>> = const { RefCell::new(None) };
+    static CHECKPOINT_TEXTS: RefCell<Option<CheckpointTextTable>> = const { RefCell::new(None) };
+}
+
+fn checkpoint_scope<T: 'static, R>(
+    table: &'static LocalKey<RefCell<Option<T>>>,
+    value: T,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: 'static> {
+        table: &'static LocalKey<RefCell<Option<T>>>,
+        previous: Option<T>,
+    }
+
+    impl<T> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.table.replace(self.previous.take());
+        }
+    }
+
+    let _restore = Restore {
+        table,
+        previous: table.replace(Some(value)),
+    };
+    run()
+}
+
+/// Text shared by the archive rows in one compact checkpoint.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct CheckpointTextTable(Vec<HistoryText>);
+
+impl CheckpointTextTable {
+    /// Resolve archive text references only while decoding this checkpoint.
+    pub fn decode<R>(self, read: impl FnOnce() -> R) -> R {
+        checkpoint_scope(&CHECKPOINT_TEXTS, self, read)
+    }
+}
+
+impl<'de> Deserialize<'de> for CheckpointTextTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        struct TableVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TableVisitor {
+            type Value = CheckpointTextTable;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a compact checkpoint text table")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                let mut remaining = CHECKPOINT_TEXT_BYTES;
+                while let Some(text) = sequence.next_element_seed(LiteralText)? {
+                    if values.len() == CHECKPOINT_TEXT_ENTRIES || text.len() > remaining {
+                        return Err(A::Error::custom("checkpoint text table exceeds its limits"));
+                    }
+                    remaining -= text.len();
+                    values.push(text);
+                }
+                values.shrink_to_fit();
+                Ok(CheckpointTextTable(values))
+            }
+        }
+
+        deserializer.deserialize_seq(TableVisitor)
+    }
+}
+
+#[derive(Debug)]
+struct CheckpointTextIndex {
+    table: CheckpointTextTable,
+    // One word per slot. The positive ID points to the owning text handle,
+    // so slots do not also store an address for collision checks.
+    slots: Vec<u32>,
+}
+
+impl CheckpointTextIndex {
+    fn new() -> Self {
+        Self {
+            table: CheckpointTextTable(Vec::new()),
+            slots: vec![0; 1024],
+        }
+    }
+
+    fn slot(&self, address: usize) -> usize {
+        let mask = self.slots.len() - 1;
+        let hash = (address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut slot = (hash >> (64 - self.slots.len().ilog2())) as usize;
+        while let Some(index) = self.slots[slot].checked_sub(1) {
+            if self.table.0[index as usize].allocation_id() == address {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn insert(&mut self, text: &HistoryText) -> bool {
+        let address = text.allocation_id();
+        let mut slot = self.slot(address);
+        if self.slots[slot] != 0 {
+            return false;
+        }
+        if self.table.0.len() >= self.slots.len() - self.slots.len() / 4 {
+            self.slots = vec![0; self.slots.len() * 2];
+            for index in 0..self.table.0.len() {
+                let slot = self.slot(self.table.0[index].allocation_id());
+                self.slots[slot] = index as u32 + 1;
+            }
+            slot = self.slot(address);
+        }
+        self.table.0.push(text.clone());
+        self.slots[slot] = self.table.0.len() as u32;
+        true
+    }
+}
+
+/// Bounded writer lookup over the already allocated event and fact texts.
+#[derive(Debug)]
+pub struct CheckpointTextEncoder(Rc<CheckpointTextIndex>);
+
+impl CheckpointTextEncoder {
+    #[must_use]
+    pub fn capture(world: &crate::World) -> Self {
+        let mut indices = CheckpointTextIndex::new();
+        let mut remaining = CHECKPOINT_TEXT_BYTES;
+        let mut collect = |text: &HistoryText| {
+            if indices.table.0.len() < CHECKPOINT_TEXT_ENTRIES
+                && text.len() <= remaining
+                && indices.insert(text)
+            {
+                remaining -= text.len();
+            }
+        };
+        world.events.visit_text(&mut collect);
+        for agent in &world.agents {
+            agent.facts.visit_text(&mut collect);
+        }
+        Self(Rc::new(indices))
+    }
+
+    #[must_use]
+    pub fn table(&self) -> &CheckpointTextTable {
+        &self.0.table
+    }
+
+    /// Use table indices for archive text written in the checkpoint body.
+    pub fn encode<R>(&self, write: impl FnOnce() -> R) -> R {
+        checkpoint_scope(&CHECKPOINT_INDICES, Rc::clone(&self.0), write)
+    }
+}
+
+pub(crate) struct CheckpointText<'a>(pub &'a HistoryText);
+
+impl Serialize for CheckpointText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let index = CHECKPOINT_INDICES.with_borrow(|indices| {
+            let indices = indices.as_ref()?;
+            indices.slots[indices.slot(self.0.allocation_id())].checked_sub(1)
+        });
+        match index {
+            Some(index) => serializer.serialize_u32(index),
+            None => self.0.serialize(serializer),
+        }
+    }
 }
 
 /// Decode one saved world's history with a temporary string table.
@@ -142,6 +317,16 @@ impl Serialize for HistoryText {
 
 struct TextVisitor;
 
+struct LiteralText;
+
+impl<'de> serde::de::DeserializeSeed<'de> for LiteralText {
+    type Value = HistoryText;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(TextVisitor)
+    }
+}
+
 impl serde::de::Visitor<'_> for TextVisitor {
     type Value = HistoryText;
 
@@ -162,17 +347,60 @@ impl serde::de::Visitor<'_> for TextVisitor {
             new
         }))
     }
+
+    fn visit_u64<E: serde::de::Error>(self, index: u64) -> Result<HistoryText, E> {
+        CHECKPOINT_TEXTS
+            .with_borrow(|table| {
+                let index = usize::try_from(index).ok()?;
+                table.as_ref()?.0.get(index).cloned()
+            })
+            .ok_or_else(|| E::custom("invalid checkpoint text index"))
+    }
 }
 
 impl<'de> Deserialize<'de> for HistoryText {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_str(TextVisitor)
+        if CHECKPOINT_TEXTS.with_borrow(Option::is_some) {
+            deserializer.deserialize_any(TextVisitor)
+        } else {
+            deserializer.deserialize_str(TextVisitor)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_write_indices_survive_growth_and_keep_missing_text_literal() {
+        let mut index = CheckpointTextIndex::new();
+        let values: Vec<_> = (0..3_000)
+            .map(|number| HistoryText::from(format!("caption {number}")))
+            .collect();
+        for value in &values {
+            assert!(index.insert(value));
+        }
+        for (expected, value) in values.iter().enumerate() {
+            assert!(!index.insert(value));
+            assert_eq!(
+                index.slots[index.slot(value.allocation_id())],
+                expected as u32 + 1
+            );
+        }
+        let absent = HistoryText::from("unlisted text");
+        let encoded = CheckpointTextEncoder(Rc::new(index));
+        encoded.encode(|| {
+            assert_eq!(
+                serde_json::to_string(&CheckpointText(&values[2_000])).unwrap(),
+                "2000"
+            );
+            assert_eq!(
+                serde_json::to_string(&CheckpointText(&absent)).unwrap(),
+                "\"unlisted text\""
+            );
+        });
+    }
 
     #[test]
     fn repeated_history_strings_share_an_allocation_and_keep_their_json() {

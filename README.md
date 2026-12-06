@@ -68,8 +68,9 @@ file, never a silent reset.
 Small villages use the portable JSON format. Once a world has at least 32,768
 events or 512 wards, its next live save switches to a single file with a
 compressed checkpoint and checksummed turn updates appended. Compression uses
-bounded blocks for checkpoints, and updates are compressed when doing so
-reduces the stored size. Successive packed updates can use up to 64 KiB from
+bounded blocks for checkpoints. A new compact checkpoint can store repeated
+event and fact text in a shared table. Turn updates are compressed when doing
+so reduces the stored size. Successive packed updates can use up to 64 KiB from
 the preceding update as a compression dictionary. A new checkpoint or a
 reopened writer starts with a standalone update. Villager memories,
 relationships, beliefs, trust and recent lines carry over between updates. A
@@ -82,10 +83,11 @@ restores the exact saved state. The first
 conversion and observer interventions write a fresh checkpoint. An incomplete
 update at the end of the file is discarded on recovery.
 
-Existing JSON and compact saves open automatically. Use a build that supports
-dictionary-compressed updates, the migration census, and villager list edits
-when continuing a save containing those records. To read a large save with a
-JSON tool, export a copy while the village is paused:
+Existing JSON and compact saves open automatically. Continuing a compact save
+requires a build that supports the encodings it uses, including shared
+checkpoint text tables and dictionary-compressed updates. For an older build
+that supports the saved simulation state, or for a JSON tool, export a portable
+copy while the village is paused:
 
 ```bash
 SOCIETY_SAVE_PATH=data/society.json cargo run -p society --release --   --headless --export-save data/society-export.json

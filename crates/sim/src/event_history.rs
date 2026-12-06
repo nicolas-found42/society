@@ -8,6 +8,7 @@ use std::ops::Range;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::history::{BlockText, BLOCK};
+use crate::history_text::CheckpointText;
 use crate::{Event, EventKind, HistoryText, Place};
 
 const NO_TEXT: u16 = u16::MAX;
@@ -347,6 +348,10 @@ pub struct EventHistory {
 }
 
 impl EventHistory {
+    pub(crate) fn visit_text(&self, visit: impl FnMut(&HistoryText)) {
+        self.text.visit_text(visit);
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.sealed.len() * BLOCK + self.active.len()
@@ -516,13 +521,13 @@ impl Serialize for EventHistory {
             serializer.collect_seq(self.iter().map(|event| {
                 (
                     event.turn,
-                    event.actor,
+                    CheckpointText(event.actor),
                     event.place,
                     event.kind,
-                    event.action,
-                    event.text,
+                    CheckpointText(event.action),
+                    CheckpointText(event.text),
                     event.spoken,
-                    event.social,
+                    event.social.map(CheckpointText),
                     event.intensity,
                     event.grounded,
                     event.divine,

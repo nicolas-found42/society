@@ -53,7 +53,9 @@ pub use event_history::EventHistory;
 pub use fact_history::FactHistory;
 pub use grammar::{count_rules, missing_cells, FIRST_FLOOR, REGISTER_KEYS, SECOND_FLOOR};
 pub use history::{with_positional_checkpoint_history, History, HistoryIter};
-pub use history_text::{intern_history_during, HistoryText};
+pub use history_text::{
+    intern_history_during, CheckpointTextEncoder, CheckpointTextTable, HistoryText,
+};
 pub use memory::{Belief, Fact, Memory, MemoryKind, MEMORY_CAP, REFLECTION_BUDGET};
 pub use policy::{
     addressee_of, agent_rng, decide, derive_motive, is_survival, obligation_against, Candidate,

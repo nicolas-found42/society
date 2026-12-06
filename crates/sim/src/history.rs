@@ -302,6 +302,31 @@ pub(crate) struct BlockText {
 }
 
 impl BlockText {
+    pub(crate) fn visit_text(&self, mut visit: impl FnMut(&HistoryText)) {
+        let mut previous = None;
+        for group in &self.sealed {
+            match group {
+                TextGroup::Direct(blocks) => {
+                    for block in blocks {
+                        block.iter().for_each(&mut visit);
+                    }
+                },
+                TextGroup::Shared { values, .. } => {
+                    let values = values.as_ref();
+                    // Consecutive groups can point to the same catalog.
+                    if !previous.is_some_and(|prior| std::ptr::eq(prior, values)) {
+                        values.iter().for_each(&mut visit);
+                        previous = Some(values);
+                    }
+                },
+            }
+        }
+        for block in &self.pending {
+            block.iter().for_each(&mut visit);
+        }
+        self.active.iter().for_each(visit);
+    }
+
     pub(crate) fn seal(&mut self) {
         if !self.active.is_empty() {
             self.pending

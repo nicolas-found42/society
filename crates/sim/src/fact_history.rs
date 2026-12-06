@@ -9,6 +9,7 @@ use std::ops::Range;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::history::{positional_checkpoint_history, BlockText, BLOCK};
+use crate::history_text::CheckpointText;
 use crate::{Fact, HistoryText};
 
 const EXTENDED: u16 = u16::MAX;
@@ -431,6 +432,10 @@ const fn ordinal_id(index: usize) -> u64 {
 }
 
 impl FactHistory {
+    pub(crate) fn visit_text(&self, visit: impl FnMut(&HistoryText)) {
+        self.text.visit_text(visit);
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.sealed.len() * BLOCK + self.active.len()
@@ -648,8 +653,8 @@ impl Serialize for FactHistory {
             serializer.collect_seq(self.iter().map(|fact| {
                 (
                     fact.id,
-                    fact.subject,
-                    fact.text,
+                    CheckpointText(fact.subject),
+                    CheckpointText(fact.text),
                     fact.valid_at,
                     fact.invalid_at,
                     fact.expired_at,
