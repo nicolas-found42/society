@@ -269,10 +269,10 @@ pub fn append_audit_context(
     )
 }
 
-/// Retain two adjacent audit rows with a single durability barrier.
-pub(crate) fn append_audit_pair(
+/// Retain adjacent audit rows with a single durability barrier.
+pub(crate) fn append_audit_batch<const N: usize>(
     save_path: &Path,
-    rows: [(&str, u64, Value); 2],
+    rows: [(&str, u64, Value); N],
     context: &Context,
 ) -> Result<(), String> {
     let entries = rows.map(|(action, turn, detail)| AuditEntry {

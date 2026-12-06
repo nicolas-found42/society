@@ -13,7 +13,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use society_sim::{turn, Event, Place, World};
@@ -40,6 +40,58 @@ pub struct AppState {
 pub struct StartedStep {
     time: std::time::Instant,
     anchor: Option<society_sim::save_delta::SaveAnchor>,
+}
+
+type AuditRow = (&'static str, u64, Value);
+
+/// A final step can share the response's audit append. If the request is
+/// cancelled before it reaches that boundary, retain the committed step
+/// under its original operation ID without marking the request finished.
+struct PendingTurnAudit<'a> {
+    state: &'a AppState,
+    row: Option<AuditRow>,
+    context: crate::telemetry::Context,
+    started: TurnRequestStarted,
+}
+
+impl PendingTurnAudit<'_> {
+    fn finish(mut self, committed: usize, telemetry: &Value) -> bool {
+        let completed = self.row.take().expect("one completion for the final turn");
+        let summary = (
+            "turns",
+            completed.1,
+            json!({"committed": committed, "telemetry": telemetry}),
+        );
+        let finished = (
+            "request_finished",
+            0,
+            request_finished_detail("turn", StatusCode::OK, self.started.0),
+        );
+        let result = crate::diagnostics::append_audit_batch(
+            &self.state.save_path,
+            [completed, summary, finished],
+            &self.context,
+        );
+        self.state.telemetry.outcome("audit", &result);
+        result.is_ok()
+    }
+}
+
+impl Drop for PendingTurnAudit<'_> {
+    fn drop(&mut self) {
+        if let Some((action, turn, detail)) = self.row.take() {
+            self.state.telemetry.outcome(
+                "audit",
+                &crate::diagnostics::append_audit_context(
+                    &self.state.save_path,
+                    action,
+                    turn,
+                    detail,
+                    std::mem::take(&mut self.context),
+                ),
+            );
+        }
+    }
 }
 
 impl AppState {
@@ -166,10 +218,6 @@ impl AppState {
     /// mutation, so it is best-effort: failures return as strings for the
     /// response body rather than failing the call.
     pub fn audit(&self, action: &str, turn: u64, detail: Value) {
-        let mut context = self.telemetry.context();
-        context
-            .operation_id
-            .get_or_insert_with(crate::telemetry::operation_id);
         self.telemetry.outcome(
             "audit",
             &crate::diagnostics::append_audit_context(
@@ -177,19 +225,23 @@ impl AppState {
                 action,
                 turn,
                 detail,
-                context,
+                self.audit_context(),
             ),
         );
     }
 
-    fn audit_pair(&self, rows: [(&str, u64, Value); 2]) {
+    fn audit_context(&self) -> crate::telemetry::Context {
         let mut context = self.telemetry.context();
         context
             .operation_id
             .get_or_insert_with(crate::telemetry::operation_id);
+        context
+    }
+
+    fn audit_pair(&self, rows: [AuditRow; 2]) {
         self.telemetry.outcome(
             "audit",
-            &crate::diagnostics::append_audit_pair(&self.save_path, rows, &context),
+            &crate::diagnostics::append_audit_batch(&self.save_path, rows, &self.audit_context()),
         );
     }
     /// Native observers already hold the world lock; persist without awaiting
@@ -267,6 +319,19 @@ impl AppState {
         source: &str,
         started: StartedStep,
     ) -> Result<(), crate::persistence::SaveError> {
+        let (save, (action, turn, detail)) =
+            self.commit_turn_evidence(world, rec, source, started).await;
+        self.audit(action, turn, detail);
+        save
+    }
+
+    async fn commit_turn_evidence(
+        &self,
+        world: &World,
+        rec: &turn::TurnRecord,
+        source: &str,
+        started: StartedStep,
+    ) -> (Result<(), crate::persistence::SaveError>, AuditRow) {
         self.observer_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         let save_started = std::time::Instant::now();
@@ -279,10 +344,10 @@ impl AppState {
         let journal = self.journal(world.seed, std::slice::from_ref(rec));
         // The row's `turn` is the world state turn after the step; `record_turn`
         // names the committed turn, and the runbook joins on that field.
-        self.audit("turn_completed", world.turn, json!({"source": source, "record_turn": rec.turn,
+        let detail = json!({"source": source, "record_turn": rec.turn,
             "saved": save.is_ok(), "journaled": journal.is_ok(), "elapsed_us": started.time.elapsed().as_micros(),
-            "state": crate::village_digest(world), "summary": rec.summary, "event_count": world.events.len()}));
-        save
+            "state": crate::village_digest(world), "summary": rec.summary, "event_count": world.events.len()});
+        (save, ("turn_completed", world.turn, detail))
     }
 }
 
@@ -345,31 +410,59 @@ struct TurnRequestAudit {
     detail: Value,
 }
 
+#[derive(Clone, Copy)]
+struct TurnRequestStarted(std::time::Instant);
+
+#[derive(Clone)]
+struct TurnRequestAudited;
+
+fn request_finished_detail(path: &str, status: StatusCode, started: std::time::Instant) -> Value {
+    json!({"route": path, "status": status.as_u16(), "elapsed_us": started.elapsed().as_micros()})
+}
+
 /// Retain mutations and errors; reads are deliberately unsampled only on error.
 async fn observe_request(
     State(s): State<AppState>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let id = crate::telemetry::operation_id();
     let path = route_category(request.uri().path());
     let mutation = request.method() != axum::http::Method::GET;
     let started = std::time::Instant::now();
-    crate::telemetry::OPERATION.scope(id.clone(), async {
-        if mutation { s.audit("request_started", 0, json!({"route": path})); }
-        let mut response = next.run(request).await;
-        let status = response.status();
-        if mutation || status.is_client_error() || status.is_server_error() {
-            let detail = json!({"route": path, "status": status.as_u16(), "elapsed_us": started.elapsed().as_micros()});
-            if let Some(summary) = response.extensions_mut().remove::<TurnRequestAudit>() {
-                s.audit_pair([("turns", summary.turn, summary.detail), ("request_finished", 0, detail)]);
-            } else {
-                s.audit("request_finished", 0, detail);
+    if path == "turn" && request.method() == axum::http::Method::POST {
+        request.extensions_mut().insert(TurnRequestStarted(started));
+    }
+    crate::telemetry::OPERATION
+        .scope(id.clone(), async {
+            if mutation {
+                s.audit("request_started", 0, json!({"route": path}));
             }
-        }
-        if let Ok(value) = id.parse() { response.headers_mut().insert("x-society-operation-id", value); }
-        response
-    }).await
+            let mut response = next.run(request).await;
+            let status = response.status();
+            let audited = response
+                .extensions_mut()
+                .remove::<TurnRequestAudited>()
+                .is_some();
+            if !audited && (mutation || status.is_client_error() || status.is_server_error()) {
+                let detail = request_finished_detail(path, status, started);
+                if let Some(summary) = response.extensions_mut().remove::<TurnRequestAudit>() {
+                    s.audit_pair([
+                        ("turns", summary.turn, summary.detail),
+                        ("request_finished", 0, detail),
+                    ]);
+                } else {
+                    s.audit("request_finished", 0, detail);
+                }
+            }
+            if let Ok(value) = id.parse() {
+                response
+                    .headers_mut()
+                    .insert("x-society-operation-id", value);
+            }
+            response
+        })
+        .await
 }
 
 /// Nothing here is a simulation fact; it reports that the server answers. The
@@ -805,7 +898,12 @@ struct TurnRequest {
     clippy::significant_drop_tightening,
     reason = "the world lock is held for the whole request on purpose"
 )]
-async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> Response {
+async fn run_turns(
+    State(s): State<AppState>,
+    request: Option<Extension<TurnRequestStarted>>,
+    Json(req): Json<TurnRequest>,
+) -> Response {
+    let request = request.map(|Extension(started)| started);
     let n = req.turns.unwrap_or(1).min(200);
     let waiting = std::time::Instant::now();
     let mut world = s.world.lock().await;
@@ -826,7 +924,8 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> R
     // or reports its error. There is no hung daemon to fence with a budget.
     let mut records = Vec::new();
     let mut error = None;
-    for _ in 0..n {
+    let mut final_audit = None;
+    for index in 0..n {
         let started = s.start_step_after_lock(&world, "api", lock_audit.take());
         match turn::step(&mut world) {
             Ok(rec) => {
@@ -834,7 +933,19 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> R
                 // The turn function is pure, so the shell owns the save and the
                 // journal. Per turn, the way the engine always did it: an
                 // unwritten world is a reset waiting to happen.
-                if let Err(e) = s.commit_turn(&world, &rec, "api", started).await {
+                let (save, row) = s.commit_turn_evidence(&world, &rec, "api", started).await;
+                if let (true, Some(started)) = (save.is_ok() && index + 1 == n, request) {
+                    final_audit = Some(PendingTurnAudit {
+                        state: &s,
+                        row: Some(row),
+                        context: s.audit_context(),
+                        started,
+                    });
+                } else {
+                    let (action, turn, detail) = row;
+                    s.audit(action, turn, detail);
+                }
+                if let Err(e) = save {
                     error = Some(format!("turn {} committed but not saved: {e}", rec.turn));
                     break;
                 }
@@ -848,9 +959,17 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> R
     }
     let committed = records.len();
     let world_turn = world.turn;
-    let telemetry = s.telemetry.status();
+    let mut telemetry = s.telemetry.status();
     if !records.is_empty() {
         s.record(records.iter().cloned()).await;
+    }
+    let batched = final_audit.is_some();
+    if let Some(audit) = final_audit {
+        // Hold the world lock through the completion batch so the next
+        // mutation cannot record its commit ahead of this turn's evidence.
+        if !audit.finish(committed, &telemetry) {
+            telemetry = s.telemetry.status();
+        }
     }
     drop(world);
     if let Some(reason) = error {
@@ -876,12 +995,15 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> R
         })),
     )
         .into_response();
-    // The middleware retains this summary beside request_finished, after the
-    // individual saves and journal entries and before returning the response.
-    response.extensions_mut().insert(TurnRequestAudit {
-        turn: world_turn,
-        detail: json!({"committed": committed, "telemetry": telemetry}),
-    });
+    if batched {
+        response.extensions_mut().insert(TurnRequestAudited);
+    } else {
+        // A successful zero-turn request has a summary without a completion.
+        response.extensions_mut().insert(TurnRequestAudit {
+            turn: world_turn,
+            detail: json!({"committed": committed, "telemetry": telemetry}),
+        });
+    }
     response
 }
 
@@ -1714,6 +1836,46 @@ mod tests {
             .map(|entry| entry.action.as_str())
             .collect();
         assert_eq!(actions, ["request_started", "request_finished"]);
+
+        let submit = || client.post(&url).json(&json!({"turns": 1})).send();
+        let (first, second) = tokio::join!(submit(), submit());
+        let responses = [first.unwrap(), second.unwrap()];
+        let operations = responses.each_ref().map(|response| {
+            assert_eq!(response.status(), StatusCode::OK);
+            response.headers()["x-society-operation-id"]
+                .to_str()
+                .unwrap()
+        });
+        let evidence = crate::diagnostics::scan_audit(&s.save_path, 100);
+        let phases: Vec<_> = evidence
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .context
+                    .operation_id
+                    .as_deref()
+                    .is_some_and(|id| operations.contains(&id))
+                    && matches!(
+                        entry.action.as_str(),
+                        "turn_started" | "turn_completed" | "turns" | "request_finished"
+                    )
+            })
+            .map(|entry| (entry.action.as_str(), entry.turn))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("turn_started", 2),
+                ("turn_completed", 3),
+                ("turns", 3),
+                ("request_finished", 0),
+                ("turn_started", 3),
+                ("turn_completed", 4),
+                ("turns", 4),
+                ("request_finished", 0),
+            ]
+        );
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1722,9 +1884,18 @@ mod tests {
     async fn audit_failure_is_visible_without_breaking_application_mutations() {
         let (s, root) = test_state("audit-failure");
         std::fs::create_dir(crate::diagnostics::audit_path(&s.save_path)).unwrap();
-        let response = run_turns(State(s.clone()), Json(TurnRequest { turns: Some(1) })).await;
+        let response = run_turns(
+            State(s.clone()),
+            Some(Extension(TurnRequestStarted(std::time::Instant::now()))),
+            Json(TurnRequest { turns: Some(1) }),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(s.telemetry.status()["write_failures"].as_u64().unwrap() > 0);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["telemetry"]["write_failures"].as_u64().unwrap() > 0);
         assert_eq!(
             crate::persistence::load(&s.save_path)
                 .unwrap()
@@ -1736,6 +1907,59 @@ mod tests {
             crate::diagnostics::scan_journal(&s.save_path, 0, 10)
                 .entries
                 .len(),
+            1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_retains_its_completed_step_under_the_request_id() {
+        let (s, root) = test_state("cancelled-final-audit");
+        let blocked = s.run.lock().await;
+        let operation = crate::telemetry::operation_id();
+        let task = tokio::spawn(crate::telemetry::OPERATION.scope(
+            operation.clone(),
+            run_turns(
+                State(s.clone()),
+                Some(Extension(TurnRequestStarted(std::time::Instant::now()))),
+                Json(TurnRequest { turns: Some(1) }),
+            ),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while crate::diagnostics::scan_journal(&s.save_path, 0, 10)
+                .entries
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the saved turn has a durable journal row");
+        assert!(!task.is_finished());
+        task.abort();
+        assert!(task.await.err().unwrap().is_cancelled());
+        drop(blocked);
+        let audit = crate::diagnostics::scan_audit(&s.save_path, 100);
+        let rows: Vec<_> = audit
+            .entries
+            .iter()
+            .filter(|entry| entry.context.operation_id.as_deref() == Some(&operation))
+            .map(|entry| entry.action.as_str())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "world_lock_acquired",
+                "turn_started",
+                "state_saved",
+                "turn_completed"
+            ]
+        );
+        assert_eq!(
+            crate::persistence::load(&s.save_path)
+                .unwrap()
+                .unwrap()
+                .turn,
             1
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1766,6 +1990,41 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.detail["saved"], true);
         assert_eq!(outcome.detail["journaled"], false);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_audit_reports_a_failed_journal_for_a_saved_http_turn() {
+        let (s, root) = test_state("terminal-journal-failure");
+        std::fs::create_dir(crate::diagnostics::journal_path(&s.save_path)).unwrap();
+        let response = run_turns(
+            State(s.clone()),
+            Some(Extension(TurnRequestStarted(std::time::Instant::now()))),
+            Json(TurnRequest { turns: Some(1) }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.extensions().get::<TurnRequestAudited>().is_some());
+        let evidence = crate::diagnostics::scan_audit(&s.save_path, 100);
+        let completion = evidence
+            .entries
+            .iter()
+            .find(|row| row.action == "turn_completed")
+            .unwrap();
+        assert_eq!(completion.detail["saved"], true);
+        assert_eq!(completion.detail["journaled"], false);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["telemetry"]["last_error"], "journal_write_failed");
+        assert_eq!(
+            crate::persistence::load(&s.save_path)
+                .unwrap()
+                .unwrap()
+                .turn,
+            1
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1905,7 +2164,7 @@ mod tests {
     }
 
     async fn step_once(s: &AppState) {
-        let response = run_turns(State(s.clone()), Json(TurnRequest { turns: Some(1) }))
+        let response = run_turns(State(s.clone()), None, Json(TurnRequest { turns: Some(1) }))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2034,7 +2293,7 @@ mod tests {
     #[tokio::test]
     async fn zero_turns_does_not_claim_a_save() {
         let (s, root) = test_state("zero-turns");
-        let response = run_turns(State(s.clone()), Json(TurnRequest { turns: Some(0) }))
+        let response = run_turns(State(s.clone()), None, Json(TurnRequest { turns: Some(0) }))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);

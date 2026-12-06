@@ -351,6 +351,8 @@ lock: `<save>.journal.jsonl` keeps turn records across restarts,
 save and journal outcomes, timing and lifecycle errors. Correlation covers the
 village ID, process session, operation ID and source fingerprint;
 `x-society-operation-id` comes back on every response.
+Successful HTTP turn requests append the final turn completion and response
+records together after the save and journal writes.
 
 Both logs keep a head plus four rotations (32 MiB journal segments, 8 MiB audit
 segments) with no age guarantee. `/log` and `/diagnostics` accept `since_time`,
