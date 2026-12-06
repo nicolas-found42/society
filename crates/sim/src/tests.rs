@@ -548,6 +548,60 @@ fn want_tells_on_the_mind_and_eases_when_it_is_met() {
 }
 
 #[test]
+fn what_a_village_feels_cools_on_the_day_clock() {
+    // Warmth fades, a grudge is nursed, and a cold pair stays cold: the day
+    // clock pulls hope, standing and affection toward their baselines but
+    // does not apologise for a slight.
+    let mut w = World::founding(7);
+    let names: Vec<String> = w.living().map(|a| a.name.clone()).collect();
+    let (who, warm, cold) = (names[0].clone(), names[1].clone(), names[2].clone());
+    // settle alone never forages: keep the village alive for the day.
+    for a in &mut w.agents {
+        a.food = 50;
+        a.water = 20;
+    }
+    {
+        let a = w.agent_mut(&who).unwrap();
+        a.hope = 4.0;
+        a.standing = 4.0;
+        a.set_trust(&warm, 4.0);
+        a.set_trust(&cold, 1.0);
+        if let Some(r) = a.relations.iter_mut().find(|r| r.other == warm) {
+            r.grudge = 4.0;
+        }
+    }
+    for _ in 0..12 {
+        w.settle();
+    }
+    let a = w.agent(&who).unwrap();
+    assert!(
+        a.hope < 4.0 && a.hope > 2.5,
+        "hope cools toward its baseline, got {}",
+        a.hope
+    );
+    assert!(
+        a.standing < 4.0 && a.standing > 2.0,
+        "standing cools toward its baseline, got {}",
+        a.standing
+    );
+    let warm_trust = a.trust_of(&warm);
+    assert!(
+        warm_trust < 4.0 && warm_trust > 2.0,
+        "warmth cools toward neutral, got {warm_trust}"
+    );
+    let cold_trust = a.trust_of(&cold);
+    assert!(
+        (cold_trust - 1.0).abs() < 1e-6,
+        "a cold pair is not warmed by the clock, got {cold_trust}"
+    );
+    let grudge = a.relation_with(&warm).map_or(0.0, |r| r.grudge);
+    assert!(
+        grudge < 4.0 && grudge > 3.0,
+        "a grudge cools slowly, got {grudge}"
+    );
+}
+
+#[test]
 fn memory_decays_but_scars_do_not() {
     let m = Memory::new(0, "x", 1.0, MemoryKind::Own);
     assert!(m.weight(100, 12.0) < 0.05);
@@ -1596,12 +1650,26 @@ fn the_hut_and_shrine_are_lived_in_not_abandoned() {
     let at = |p: Place| w.events.iter().filter(|e| e.place == p).count();
     let hut = at(Place::Hut);
     let shrine = at(Place::Shrine);
-    let prays = w.events.iter().filter(|e| e.action == "pray").count();
     assert!(
         hut >= 30 && shrine >= 30,
-        "seed 7: hut {hut} / shrine {shrine} events (pre-fix 29/30), pray {prays}"
+        "seed 7: hut {hut} / shrine {shrine} events (pre-fix 29/30)"
     );
-    assert!(prays >= 1, "seed 7: pray fired {prays} times in 300 turns");
+    // Prayer reaches live play, but which seed it lands on is a matter of
+    // the village's routine: seed 7 itself stopped praying when trust began
+    // to cool on the day clock. Pinning one seed's count would make this a
+    // golden file for a trajectory rather than a check on the verb, so it
+    // asks that most of the suite's own seeds exercise prayer at least once.
+    let praying = [1_u64, 2, 3, 7, 2026]
+        .into_iter()
+        .filter(|seed| {
+            let (w, _) = full_turns(*seed, 300);
+            w.events.iter().any(|e| e.action == "pray")
+        })
+        .count();
+    assert!(
+        praying >= 3,
+        "prayer reached live play in {praying} of five 300-turn villages"
+    );
 }
 
 #[test]

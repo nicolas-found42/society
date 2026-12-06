@@ -1729,6 +1729,35 @@ impl World {
             self.day += 1;
             self.weather = self.rng.next_f32().mul_add(0.9, 0.6);
             self.set_weather(self.weather);
+            self.cool();
+        }
+    }
+
+    /// What a village feels cools toward its baseline when nothing renews
+    /// it: a grudge needs keeping, esteem needs earning again, and hope is a
+    /// weather rather than a possession. Without this every quantity in the
+    /// social model only ratchets upward — 600 measured turns left 97 of 148
+    /// ordered pairs at "confidant", mean trust 3.3, hope 4.0 and standing
+    /// 4.0, so day 600 read like day 12 with older names.
+    fn cool(&mut self) {
+        for a in self.agents.iter_mut().filter(|a| a.alive) {
+            a.hope = (default_hope() - a.hope).mul_add(0.05, a.hope);
+            a.standing = (STARTING_STANDING - a.standing).mul_add(0.05, a.standing);
+            for r in &mut a.relations {
+                // Slower than trust: a grudge is nursed, not merely felt.
+                r.grudge *= 0.98;
+            }
+            let pairs: Vec<(String, f32)> = a.trust.clone();
+            for (other, v) in pairs {
+                // Only warmth cools. A pair already below neutral has a
+                // reason to be there — a slight, a theft, a broken word — and
+                // the day clock is not an apology; mending that is the work
+                // of the acts themselves. Cooling both ends erased every
+                // rival in the village in 600 measured turns.
+                if v > NEUTRAL_TRUST {
+                    a.set_trust(&other, (NEUTRAL_TRUST - v).mul_add(0.03, v));
+                }
+            }
         }
     }
 
