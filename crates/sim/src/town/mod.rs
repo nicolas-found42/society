@@ -21,8 +21,8 @@ const CAMP_BEDS: u32 = 24;
 const ROWHOUSE_BEDS: u32 = 24;
 const TENEMENT_BEDS: u32 = 96;
 const MAX_HOUSES: u32 = 16;
-const MAX_INFANT_CROWDING_RISK: u32 = 400;
-const MAX_CHILD_CROWDING_RISK: u32 = 150;
+const INFANT_CROWDING_RISK: u32 = 400;
+const INFANT_WATER_STRESS_RISK: u32 = 600;
 const MIGRANTS: u32 = 24;
 const MIGRANT_CHILDREN: u32 = MIGRANTS / 3;
 const MAP_DIRECTIONS: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
@@ -170,8 +170,16 @@ impl Capacity {
         }
         let beds = self.housing();
         // Exposure rises as the ward fills the second half of its beds.
+        // Water capacity above current demand can meet the extra needs.
         let occupied = residents.min(beds);
-        (occupied * 2).saturating_sub(beds) * MAX_INFANT_CROWDING_RISK / beds
+        let crowding = (occupied * 2).saturating_sub(beds);
+        if crowding == 0 {
+            return 0;
+        }
+        let reserve = occupied.div_ceil(4);
+        let water_stress = reserve.saturating_sub(self.water().saturating_sub(occupied));
+        let risk = INFANT_CROWDING_RISK + INFANT_WATER_STRESS_RISK * water_stress / reserve;
+        crowding * risk / beds
     }
 
     const fn food(self) -> u32 {
@@ -667,9 +675,7 @@ impl Town {
             .iter_mut()
             .map(|ward| {
                 let capacity = ward.capacity();
-                let child_crowding = capacity.infant_crowding_risk(ward.residents)
-                    * MAX_CHILD_CROWDING_RISK
-                    / MAX_INFANT_CROWDING_RISK;
+                let child_crowding = capacity.infant_crowding_risk(ward.residents) * 3 / 8;
                 census.deaths += ward.remove_natural_deaths(self.year, child_crowding, &mut rng);
                 let yield_percent = local_harvest(ward.x, ward.y, rain, season_seed);
                 ward.harvest(ward.workers(self.year), capacity, yield_percent)
@@ -746,7 +752,7 @@ impl Town {
             new_wards.push(next);
         }
         self.wards.extend(new_wards);
-        self.welcome_households(&occupied, &mut census, &mut rng);
+        self.welcome_arrivals(&occupied, &mut census, &mut rng);
         self.totals.arrivals += census.arrivals;
         self.totals.births += census.births;
         self.totals.deaths += census.deaths;
@@ -959,6 +965,7 @@ mod tests {
     fn tenement_crowding_risk_rises_with_occupancy() {
         let tenement = Capacity {
             tenements: 1,
+            cisterns: 1,
             ..Capacity::default()
         };
         let housing = tenement.housing();
@@ -967,9 +974,32 @@ mod tests {
         assert_eq!(at(housing * 3 / 4), 200);
         assert!(at(housing * 3 / 4 - 1) < at(housing * 3 / 4));
         assert!(at(housing * 3 / 4 + 1) > at(housing * 3 / 4));
-        assert_eq!(at(housing), MAX_INFANT_CROWDING_RISK);
+        assert_eq!(at(housing), INFANT_CROWDING_RISK);
         assert_eq!(at(housing + 1), at(housing));
         assert_eq!(Capacity::default().infant_crowding_risk(CAMP_BEDS), 0);
+    }
+
+    #[test]
+    fn water_infrastructure_protects_children_in_busy_tenements() {
+        let crowded = Capacity {
+            tenements: 1,
+            ..Capacity::default()
+        };
+        let supplied = Capacity {
+            cisterns: 1,
+            ..crowded
+        };
+        let beds = crowded.housing();
+        assert_eq!(crowded.infant_crowding_risk(beds / 2), 0);
+        assert_eq!(crowded.infant_crowding_risk(beds), 1_000);
+        assert_eq!(supplied.infant_crowding_risk(beds), 400);
+        let limited = Capacity {
+            tenements: 4,
+            cisterns: 1,
+            ..Capacity::default()
+        };
+        assert!(limited.infant_crowding_risk(340) > supplied.infant_crowding_risk(beds));
+        assert!(limited.infant_crowding_risk(340) < crowded.infant_crowding_risk(beds));
     }
 
     #[test]

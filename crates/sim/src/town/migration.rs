@@ -1,51 +1,91 @@
-//! Households arriving from the region and young adults moving away for work.
+//! Families and workers moving between the town and the surrounding region.
 
 use super::{allocate, losses, Census, HashMap, Rng, Town, Ward, MAP_DIRECTIONS};
 
-// The surrounding countryside supplies a limited number of households each
-// year. A larger street network reaches more of that pool.
-const WARDS_PER_HOUSEHOLD: usize = 16;
-const REGIONAL_HOUSEHOLDS: usize = 24;
+// An annual quota for the region outside the map. More connected residents
+// support a larger labor and marriage market.
+const WARDS_PER_ARRIVAL: usize = 16;
+const RESIDENTS_PER_ARRIVAL: usize = 1_150;
+
+#[derive(Clone, Copy)]
+enum Arrival {
+    Worker,
+    Household(u32),
+}
+
+impl Arrival {
+    fn draw(population: u64, rng: &mut Rng) -> Self {
+        // Larger towns draw a greater share of independent young workers.
+        let worker_weight = population.saturating_sub(1_000).min(10_000) * 2;
+        if worker_weight > 0 && (rng.below(30_000) as u64) < worker_weight {
+            Self::Worker
+        } else {
+            Self::Household(rng.range_u32(0, 2))
+        }
+    }
+
+    const fn people(self) -> u32 {
+        match self {
+            Self::Worker => 1,
+            Self::Household(children) => 2 + children,
+        }
+    }
+}
 
 impl Town {
-    pub(super) fn welcome_households(
+    pub(super) fn welcome_arrivals(
         &mut self,
         occupied: &HashMap<(i32, i32), usize>,
         census: &mut Census,
         rng: &mut Rng,
     ) {
-        let active = self.wards.iter().filter(|ward| ward.residents > 0).count();
-        let opportunities = (active + rng.below(WARDS_PER_HOUSEHOLD)) / WARDS_PER_HOUSEHOLD;
-        let mut remaining = opportunities.min(REGIONAL_HOUSEHOLDS);
+        let (active, population) = self
+            .wards
+            .iter()
+            .filter(|ward| ward.residents > 0 && ward.has_migration_route())
+            .fold((0, 0), |(active, population), ward| {
+                (active + 1, population + u64::from(ward.residents))
+            });
+        let mut remaining = if population * WARDS_PER_ARRIVAL as u64
+            > active as u64 * RESIDENTS_PER_ARRIVAL as u64
+        {
+            (population + rng.below(RESIDENTS_PER_ARRIVAL) as u64) / RESIDENTS_PER_ARRIVAL as u64
+        } else {
+            ((active + rng.below(WARDS_PER_ARRIVAL)) / WARDS_PER_ARRIVAL) as u64
+        };
         if remaining == 0 {
             return;
         }
 
         let count = self.wards.len();
         let start = rng.below(count);
-        let mut children = rng.range_u32(0, 2);
         for index in (start..count).chain(0..start) {
-            if self.receive_household(index, children, occupied, census, rng) {
+            let arrival = Arrival::draw(population, rng);
+            if self.receive_arrival(index, arrival, occupied, census, rng) {
                 remaining -= 1;
                 if remaining == 0 {
                     break;
                 }
-                children = rng.range_u32(0, 2);
             }
         }
     }
 
-    fn receive_household(
+    fn receive_arrival(
         &mut self,
         index: usize,
-        children: u32,
+        arrival: Arrival,
         occupied: &HashMap<(i32, i32), usize>,
         census: &mut Census,
         rng: &mut Rng,
     ) -> bool {
         let ward = &self.wards[index];
-        let people = 2 + children;
-        let Some((grain, water)) = ward.household_supply_gap(people) else {
+        // A family can reopen a vacant ward with help from its neighbors.
+        // A lone worker goes where there is an existing community.
+        if ward.residents == 0 && matches!(arrival, Arrival::Worker) {
+            return false;
+        }
+        let people = arrival.people();
+        let Some((grain, water)) = ward.arrival_supply_gap(people) else {
             return false;
         };
         if grain > 0 || water > 0 {
@@ -75,16 +115,20 @@ impl Town {
         let ward = &mut self.wards[index];
         ward.stores.grain += grain;
         ward.stores.water += water;
-        ward.settle_household(self.year, children, &mut self.next_resident, rng);
+        ward.settle_arrival(self.year, arrival, &mut self.next_resident, rng);
         census.arrivals += u64::from(people);
         true
     }
 }
 
 impl Ward {
-    fn household_supply_gap(&self, people: u32) -> Option<(u32, u32)> {
+    const fn has_migration_route(&self) -> bool {
         // The first ward connects to the founding village. Later wards need a road.
-        if self.parent.is_some() && self.road_to.is_none() {
+        self.parent.is_none() || self.road_to.is_some()
+    }
+
+    fn arrival_supply_gap(&self, people: u32) -> Option<(u32, u32)> {
+        if !self.has_migration_route() {
             return None;
         }
         let capacity = self.capacity();
@@ -105,24 +149,33 @@ impl Ward {
             && water <= self.stores.water.saturating_sub(protected)
     }
 
-    fn settle_household(&mut self, year: u64, children: u32, next_id: &mut u64, rng: &mut Rng) {
+    fn settle_arrival(&mut self, year: u64, arrival: Arrival, next_id: &mut u64, rng: &mut Rng) {
         if self.residents == 0 {
             self.birth_credit = 0;
             self.fertility_credit = None;
         }
-        let mut ages = [0; 4];
-        let people = 2 + children;
-        let (adults, children) = ages[..people as usize].split_at_mut(2);
-        for age in children.iter_mut() {
-            *age = rng.range_u32(1, 8);
+        match arrival {
+            Arrival::Worker => {
+                let age = rng.range_u32(16, 24);
+                self.add_people(allocate(next_id, 1, year - u64::from(age)));
+            },
+            Arrival::Household(child_count) => {
+                let mut ages = [0; 4];
+                let ages = &mut ages[..(2 + child_count) as usize];
+                let (adults, children) = ages.split_at_mut(2);
+                for age in children.iter_mut() {
+                    *age = rng.range_u32(1, 8);
+                }
+                let oldest_child = children.iter().copied().max().unwrap_or(0);
+                for age in adults {
+                    *age = rng.range_u32(22.max(oldest_child + 18), 35);
+                }
+                for &age in ages.iter() {
+                    self.add_people(allocate(next_id, 1, year - u64::from(age)));
+                }
+            },
         }
-        let oldest_child = children.iter().copied().max().unwrap_or(0);
-        for age in adults {
-            *age = rng.range_u32(22.max(oldest_child + 18), 35);
-        }
-        for &age in &ages[..people as usize] {
-            self.add_people(allocate(next_id, 1, year - u64::from(age)));
-        }
+        let people = arrival.people();
         self.stores.grain -= people;
         self.stores.water -= people;
     }
@@ -133,7 +186,7 @@ impl Ward {
         if self.cohorts.is_empty() {
             return 0;
         }
-        let ordinary_departures = if self.parent.is_none() || self.road_to.is_some() {
+        let ordinary_departures = if self.has_migration_route() {
             losses(self.residents, WORK_DEPARTURE_RATE, rng)
         } else {
             0
@@ -185,13 +238,13 @@ mod tests {
             finished_year: Some(200),
             labor_left: 0,
         });
-        assert_eq!(ward.household_supply_gap(4), None);
+        assert_eq!(ward.arrival_supply_gap(4), None);
         ward.road_to = Some(1);
         ward.stores.water = 10;
-        assert_eq!(ward.household_supply_gap(4), Some((0, 1)));
+        assert_eq!(ward.arrival_supply_gap(4), Some((0, 1)));
         ward.stores.water = 11;
-        assert_eq!(ward.household_supply_gap(4), Some((0, 0)));
-        ward.settle_household(200, 2, &mut ids, &mut Rng::new(42));
+        assert_eq!(ward.arrival_supply_gap(4), Some((0, 0)));
+        ward.settle_arrival(200, Arrival::Household(2), &mut ids, &mut Rng::new(42));
         assert_eq!((ward.residents, ward.stores.water, ids), (26, 7, 27));
         let ages: Vec<_> = ward.cohorts[1..].iter().map(|c| c.age(200)).collect();
         assert!(ages[..2].iter().all(|age| (22..=35).contains(age)));
@@ -199,7 +252,7 @@ mod tests {
         ward.add_people(allocate(&mut ids, 20, 170));
         ward.stores.water = 50;
         ward.stores.grain = 50;
-        assert_eq!(ward.household_supply_gap(4), None);
+        assert_eq!(ward.arrival_supply_gap(4), None);
         assert_eq!((ward.residents, ward.stores.water, ids), (46, 50, 47));
     }
 
@@ -230,7 +283,7 @@ mod tests {
         let mut census = Census::default();
         let mut rng = Rng::new(42);
         let prior = town.clone();
-        assert!(!town.receive_household(0, 1, &occupied, &mut census, &mut rng));
+        assert!(!town.receive_arrival(0, Arrival::Household(1), &occupied, &mut census, &mut rng));
         assert_eq!(
             town, prior,
             "an adjacent ward without a road cannot sponsor"
@@ -239,12 +292,12 @@ mod tests {
         town.wards[1].road_to = Some(1);
         town.wards[1].stores.water = 15;
         let prior = town.clone();
-        assert!(!town.receive_household(0, 1, &occupied, &mut census, &mut rng));
+        assert!(!town.receive_arrival(0, Arrival::Household(1), &occupied, &mut census, &mut rng));
         assert_eq!(town, prior, "one scarce supply prevents either debit");
         assert_eq!(census, Census::default());
 
         town.wards[1].stores.water = 16;
-        assert!(town.receive_household(0, 1, &occupied, &mut census, &mut rng));
+        assert!(town.receive_arrival(0, Arrival::Household(1), &occupied, &mut census, &mut rng));
         assert_eq!(
             (
                 census.arrivals,
@@ -300,13 +353,105 @@ mod tests {
                 finished_year: Some(200),
                 labor_left: 0,
             });
-            assert_eq!(ward.household_supply_gap(4), Some((0, 0)));
-            ward.settle_household(200, 2, &mut 1, &mut Rng::new(seed));
+            assert_eq!(ward.arrival_supply_gap(4), Some((0, 0)));
+            ward.settle_arrival(200, Arrival::Household(2), &mut 1, &mut Rng::new(seed));
             for adult in &ward.cohorts[..2] {
                 for child in &ward.cohorts[2..] {
                     assert!(adult.age(200) >= child.age(200) + 18);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_worker_can_fill_one_bed_but_cannot_open_an_empty_ward() {
+        let mut town = Town {
+            year: 200,
+            next_resident: 1,
+            ..Town::default()
+        };
+        let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+        ward.buildings.push(home(1, WardBuildingKind::Rowhouses));
+        ward.stores.grain = 20;
+        ward.stores.water = 20;
+        town.wards.push(ward);
+        let occupied = HashMap::from([((0, 0), 0)]);
+        let mut census = Census::default();
+        let mut rng = Rng::new(42);
+        assert!(!town.receive_arrival(0, Arrival::Worker, &occupied, &mut census, &mut rng));
+        town.wards[0].add_people(allocate(&mut town.next_resident, 47, 170));
+        assert!(!town.receive_arrival(0, Arrival::Household(0), &occupied, &mut census, &mut rng));
+        assert!(town.receive_arrival(0, Arrival::Worker, &occupied, &mut census, &mut rng));
+        assert!(!town.receive_arrival(0, Arrival::Worker, &occupied, &mut census, &mut rng));
+        assert_eq!(
+            (town.next_resident, town.wards[0].residents, census.arrivals),
+            (49, 48, 1)
+        );
+        assert_eq!(
+            (town.wards[0].stores.grain, town.wards[0].stores.water),
+            (19, 19)
+        );
+        assert!((16..=24).contains(&town.resident(48).unwrap().age));
+    }
+
+    #[test]
+    fn connected_population_can_draw_more_than_twenty_four_arrival_groups() {
+        let simulate = |connected| {
+            let mut town = Town {
+                year: 200,
+                next_resident: 1,
+                ..Town::default()
+            };
+            let mut occupied = HashMap::new();
+            for id in 1_usize..=40 {
+                let parent = (id > 1).then_some(id - 1);
+                let road = if connected { parent } else { None };
+                let mut ward = Ward::new(id, parent, road, Place::Hut, id as i32, 0);
+                ward.buildings = (1..=10)
+                    .map(|plot| home(plot, WardBuildingKind::Tenement))
+                    .collect();
+                ward.add_people(allocate(&mut town.next_resident, 900, 170));
+                ward.stores.grain = 300;
+                ward.stores.water = 300;
+                occupied.insert((id as i32, 0), id - 1);
+                town.wards.push(ward);
+            }
+            let mut census = Census::default();
+            let first_arrival_id = town.next_resident;
+            town.welcome_arrivals(&occupied, &mut census, &mut Rng::new(7));
+            let residents: u64 = town
+                .wards
+                .iter()
+                .map(|ward| u64::from(ward.residents))
+                .sum();
+            assert_eq!(residents, 36_000 + census.arrivals);
+            assert_eq!(town.next_resident, first_arrival_id + census.arrivals);
+            (town, census)
+        };
+        let (connected, _) = simulate(true);
+        let admitted: Vec<_> = connected
+            .wards
+            .iter()
+            .filter(|ward| ward.residents > 900)
+            .map(|ward| ward.residents - 900)
+            .collect();
+        assert!((31..=32).contains(&admitted.len()));
+        assert!(admitted.contains(&1));
+        assert!(admitted.iter().any(|&people| people > 1));
+        let (disconnected, census) = simulate(false);
+        assert!(census.arrivals <= 4);
+        assert!(disconnected.wards[1..]
+            .iter()
+            .all(|ward| ward.residents == 900));
+    }
+
+    fn home(plot: usize, kind: WardBuildingKind) -> WardBuilding {
+        WardBuilding {
+            plot,
+            kind,
+            begun_year: 199,
+            finished_year: Some(200),
+            labor_left: 0,
         }
     }
 }

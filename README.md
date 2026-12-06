@@ -197,8 +197,9 @@ ward births reflect the number and ages of adults, available beds, and how
 much food and water will remain after rationing. A ward needs at least two
 adults of reproductive age for births. Shortages raise mortality across all
 ages, with the greatest risk for young children and older residents. The
-risk to infants and young children also rises as tenements fill. Small age
-groups can lose several people in a bad year or lose nobody. When a crowded
+risk to infants and young children also rises as tenements fill, especially
+where the water supply has little capacity to spare. Small age groups can
+lose several people in a bad year or lose nobody. When a crowded
 ward can spare supplies and workers, settlers take children and adults from
 several age groups to an empty plot connected to the street network. They keep their
 resident IDs.
@@ -209,9 +210,11 @@ residents. An occasional local crop failure can leave one area short while
 another has food to spare.
 Wells and cisterns supply water. Road neighbors share food and water in a
 shortage while protecting their own reserves. Some young adults leave for work,
-especially after shortages. A limited number of households from the surrounding
-region can move into a connected ward with beds and enough supplies to keep a
-reserve. A ward with surplus grain and water can also help a household move
+especially after shortages. Families can move in from the surrounding region.
+A larger road-connected town draws more newcomers, including young adults
+moving independently for work. Newcomers need finished housing, a road
+connection, and enough supplies to keep a reserve. A ward with surplus grain
+and water can also help a household move
 into a vacant ward on the same road. The census counts arrivals and departures
 separately from births, deaths,
 and moves between wards. Construction is paid for with local timber and labor.
@@ -222,8 +225,9 @@ groups with a shared ward and birth year. The yearly rates use preindustrial
 [English population reconstructions](https://www.campop.geog.cam.ac.uk/blog/2024/07/11/size-of-the-english-population/)
 and [Swedish mortality records](https://share.scb.se/OV9993/Data/Historisk%20statistik/Historisk%20statistik%20f%C3%B6r%20Sverige%201700-1900-tal/Del1-Befolkning-1720-1967.pdf#page=111)
 as reference points. [Historical London](https://www.campop.geog.cam.ac.uk/research/projects/earlymodernlondon/)
-illustrates how migration can contribute to urban growth. An existing save
-uses these rules when its next ward census runs.
+illustrates how migration can contribute to urban growth. The surrounding
+region supplies an annual quota without tracking its population individually.
+An existing save uses these rules when its next ward census runs.
 
 To reach both targets headlessly and save the first qualifying turn in a
 separate file, run this from a fresh save path:
