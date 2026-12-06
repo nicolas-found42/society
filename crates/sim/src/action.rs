@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check;
 use crate::memory::{Memory, MemoryKind};
-use crate::world::{Agent, Event, EventKind, Place, Promise, Season, World};
+use crate::world::{Agent, Event, EventKind, Place, Promise, Season, World, NEUTRAL_TRUST};
 
 /// How much of a line's trust weight survives when the listener believes
 /// none of the speaker's word. At [`crate::world::NEUTRAL_CREDIBILITY`] the
@@ -1323,10 +1323,25 @@ fn apply_resolved(
                 .collect();
             for witness in witnesses {
                 if let Some(x) = w.agent_mut(&witness) {
+                    // Valence-biased selective gossip (research): a witness
+                    // carries news that agrees with how they already feel about
+                    // the speaker, and lets the rest fade. Positive news travels
+                    // among friends, accusations among rivals.
+                    let affinity = x.relation_with(actor).map_or(NEUTRAL_TRUST, |r| r.affinity);
+                    let positive = matches!(
+                        social,
+                        SocialAct::Blessing | SocialAct::Forgiveness | SocialAct::Gratitude | SocialAct::Gift
+                    );
+                    let bias = if (positive && affinity >= 2.5) || (!positive && affinity <= 1.5) {
+                        1.2
+                    } else {
+                        0.8
+                    };
                     let salience = intensity
                         .unwrap_or(2.0)
                         .mul_add(0.14, 0.35)
-                        .clamp(0.35, 0.95);
+                        .clamp(0.35, 0.95)
+                        * bias;
                     x.remember(Memory::new(
                         turn,
                         format!(
