@@ -44,9 +44,9 @@ pub use grammar::{count_rules, missing_cells, FIRST_FLOOR, REGISTER_KEYS, SECOND
 pub use memory::{Belief, Fact, Memory, MemoryKind, MEMORY_CAP, REFLECTION_BUDGET};
 pub use policy::{
     addressee_of, agent_rng, decide, derive_motive, is_survival, obligation_against, Candidate,
-    Decision, Dilemma, Motive, DILEMMA_MARGIN, DILEMMA_RUNNERUP_MASS, OBLIGATION_GRUDGE,
-    POLICY_TEMPERATURE, PROMISE_OVERDUE_TURNS, SATIETY_MEASURES, SURVIVAL_HUNGER, SURVIVAL_THIRST,
-    SURVIVAL_WARMTH,
+    Decision, Dilemma, Motive, DILEMMA_MARGIN, DILEMMA_RUNNERUP_MASS, GRUDGE_PULL,
+    OBLIGATION_GRUDGE, POLICY_TEMPERATURE, PROMISE_OVERDUE_TURNS, SATIETY_MEASURES,
+    SURVIVAL_HUNGER, SURVIVAL_THIRST, SURVIVAL_WARMTH,
 };
 pub use profession::{
     available_orders, maker_quality, profession_for, quality, stocked_order_places,

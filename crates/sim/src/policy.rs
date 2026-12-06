@@ -28,6 +28,12 @@ pub const SURVIVAL_THIRST: u8 = 2;
 pub const SURVIVAL_WARMTH: u8 = 1;
 /// A grudge at or above this against someone present is obligation (tier 1).
 pub const OBLIGATION_GRUDGE: f32 = 1.5;
+/// The grudge that makes a villager raise their voice.
+///
+/// Low enough that one slight is worth answering, below the tier's threshold
+/// on purpose, because a grievance should be able to speak long before it
+/// takes someone over.
+pub const GRUDGE_PULL: f32 = 0.6;
 /// An unkept promise older than this many turns multiplies the lie rate.
 pub const PROMISE_OVERDUE_TURNS: u64 = 7;
 
@@ -373,16 +379,13 @@ fn gift_lands(w: &World, a: &Agent, c: &Candidate, others: &[String]) -> bool {
 /// A grudge of 1.5 or more against someone present raises the accusation, and
 /// raises the other acts aimed at that villager.
 fn term_grudge_pull(w: &World, a: &Agent, c: &Candidate) -> f32 {
-    if !a.relations.iter().any(|r| r.grudge >= OBLIGATION_GRUDGE) {
+    if !a.relations.iter().any(|r| r.grudge >= GRUDGE_PULL) {
         return 0.0;
     }
     let grudged = w
         .present(a.place, &a.name)
         .into_iter()
-        .filter(|n| {
-            a.relation_with(n)
-                .is_some_and(|r| r.grudge >= OBLIGATION_GRUDGE)
-        })
+        .filter(|n| a.relation_with(n).is_some_and(|r| r.grudge >= GRUDGE_PULL))
         .collect::<Vec<_>>();
     if grudged.is_empty() {
         return 0.0;
