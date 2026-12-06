@@ -1,6 +1,6 @@
 //! The on-disk fact sequence is also the observer's public view. In memory,
-//! most facts have sequential IDs and short timestamps. Only blocks with
-//! custom IDs and rows with unusual dates need additional storage.
+//! most facts have sequential IDs, short timestamps and a shared confidence.
+//! Blocks with unusual values retain the original values separately.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,6 +12,7 @@ use crate::history::{BlockText, BLOCK};
 use crate::{Fact, History, HistoryText};
 
 const EXTENDED: u16 = u16::MAX;
+const COMMON_CONFIDENCE: f32 = 0.9;
 // Match the time spans in ordinary saved histories without widening every row.
 const DATE_BLOCK: usize = BLOCK / 4;
 const _: () = assert!(2 * BLOCK <= u16::MAX as usize);
@@ -52,10 +53,9 @@ struct PackedFact {
     text: u16,
     valid_at: u16,
     invalid_at: u16,
-    confidence: f32,
 }
 
-const _: () = assert!(size_of::<PackedFact>() == 12);
+const _: () = assert!(size_of::<PackedFact>() == 8);
 
 /// Ordered fact history with flat, backward-compatible serialization.
 #[derive(Clone, Debug, Default)]
@@ -64,6 +64,7 @@ pub struct FactHistory {
     text: BlockText,
     date_bases: Vec<u64>,
     custom_ids: BTreeMap<usize, Vec<u64>>,
+    custom_confidences: BTreeMap<usize, Vec<f32>>,
     extended: BTreeMap<usize, Dates>,
 }
 
@@ -108,6 +109,7 @@ impl FactHistory {
             self.date_bases.push(fact.valid_at);
         }
         self.record_id(index, fact.id);
+        self.record_confidence(index, fact.confidence);
         let dates = Dates {
             valid: fact.valid_at,
             invalid: fact.invalid_at,
@@ -125,7 +127,6 @@ impl FactHistory {
             text: self.text.symbol(fact.text),
             valid_at,
             invalid_at,
-            confidence: fact.confidence,
         });
     }
 
@@ -140,6 +141,20 @@ impl FactHistory {
             ids.extend((block * BLOCK..index).map(ordinal_id));
             ids.push(id);
             self.custom_ids.insert(block, ids);
+        }
+    }
+
+    fn record_confidence(&mut self, index: usize, confidence: f32) {
+        let block = index / BLOCK;
+        if let Some(values) = self.custom_confidences.get_mut(&block) {
+            values.push(confidence);
+        } else if confidence.to_bits() != COMMON_CONFIDENCE.to_bits() {
+            // Backfill only the block that needs the exceptional value. A
+            // dense block has bounded storage even if every float differs.
+            let mut values = Vec::with_capacity(BLOCK);
+            values.resize(index % BLOCK, COMMON_CONFIDENCE);
+            values.push(confidence);
+            self.custom_confidences.insert(block, values);
         }
     }
 
@@ -187,7 +202,10 @@ impl FactHistory {
 
     #[must_use]
     pub fn confidences_are_finite(&self) -> bool {
-        self.facts.iter().all(|f| f.confidence.is_finite())
+        self.custom_confidences
+            .values()
+            .flatten()
+            .all(|value| value.is_finite())
     }
 
     fn view<'a>(&'a self, index: usize, fact: &PackedFact) -> Fact<&'a HistoryText> {
@@ -203,7 +221,10 @@ impl FactHistory {
             valid_at: dates.valid,
             invalid_at: dates.invalid,
             expired_at: dates.expired,
-            confidence: fact.confidence,
+            confidence: self
+                .custom_confidences
+                .get(&(index / BLOCK))
+                .map_or(COMMON_CONFIDENCE, |values| values[index % BLOCK]),
         }
     }
 
@@ -277,6 +298,50 @@ impl<'de> Deserialize<'de> for FactHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_blocks_with_unusual_confidence_need_float_storage() {
+        let fact = |index, confidence| Fact {
+            id: ordinal_id(index),
+            subject: "Ada".into(),
+            text: "Ada has grain".into(),
+            valid_at: 0,
+            invalid_at: None,
+            expired_at: None,
+            confidence,
+        };
+        let mut original = (0..3 * BLOCK + 2)
+            .map(|index| fact(index, COMMON_CONFIDENCE))
+            .collect::<Vec<_>>();
+        original[2 * BLOCK - 2].confidence = -0.0;
+        original[3 * BLOCK].confidence = f32::MAX;
+
+        let json = serde_json::to_vec(&original).unwrap();
+        let mut loaded: FactHistory = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            loaded
+                .custom_confidences
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(loaded.custom_confidences[&1].len(), BLOCK);
+        assert_eq!(loaded.custom_confidences[&3].len(), 2);
+        assert!(loaded.confidences_are_finite());
+        assert!(loaded.iter().zip(&original).all(|(value, expected)| {
+            value.confidence.to_bits() == expected.confidence.to_bits()
+        }));
+        assert_eq!(serde_json::to_vec(&loaded.clone()).unwrap(), json);
+
+        let nonfinite = f32::from_bits(0x7fc0_0001);
+        loaded.push(fact(loaded.len(), nonfinite));
+        assert!(!loaded.confidences_are_finite());
+        assert_eq!(
+            loaded.get(loaded.len() - 1).unwrap().confidence.to_bits(),
+            nonfinite.to_bits()
+        );
+    }
 
     #[test]
     fn custom_ids_backfill_one_block_and_do_not_spill_into_the_next() {
