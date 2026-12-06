@@ -216,8 +216,8 @@ impl FactHistory {
                 .custom_ids
                 .get(&(index / BLOCK))
                 .map_or_else(|| ordinal_id(index), |ids| ids[index % BLOCK]),
-            subject: &texts[usize::from(fact.subject)],
-            text: &texts[usize::from(fact.text)],
+            subject: texts.get(fact.subject),
+            text: texts.get(fact.text),
             valid_at: dates.valid,
             invalid_at: dates.invalid,
             expired_at: dates.expired,

@@ -10,12 +10,109 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::HistoryText;
 
 pub(crate) const BLOCK: usize = 1024;
+const TEXT_GROUP_BLOCKS: usize = 16;
 
-/// Text shared by rows in a single history block. Full blocks drop their
-/// spare capacity and only the active block needs a reverse lookup.
+#[derive(Clone, Debug)]
+enum TextGroup {
+    Direct(Box<[Box<[HistoryText]>]>),
+    Shared {
+        starts: [u16; TEXT_GROUP_BLOCKS],
+        symbols: Box<[u16]>,
+        values: Box<[HistoryText]>,
+    },
+}
+
+impl TextGroup {
+    fn share(blocks: &[Box<[HistoryText]>]) -> Option<Self> {
+        debug_assert_eq!(blocks.len(), TEXT_GROUP_BLOCKS);
+        let count: usize = blocks.iter().map(|block| block.len()).sum();
+        if count > usize::from(u16::MAX) + 1 {
+            return None;
+        }
+        let mut starts = [0; TEXT_GROUP_BLOCKS];
+        let value_bytes = size_of::<HistoryText>();
+        let available = count * (value_bytes - size_of::<u16>());
+        // Even after adding offsets, the table must use fewer payload bytes.
+        let max_values = available.checked_sub(size_of_val(&starts) + 1)? / value_bytes;
+        let mut symbols = Vec::with_capacity(count);
+        let mut values = Vec::new();
+        let mut indices = HashMap::new();
+        for (start, block) in starts.iter_mut().zip(blocks) {
+            *start = u16::try_from(symbols.len()).ok()?;
+            for text in block {
+                let index = *indices.entry(text.allocation_id()).or_insert_with(|| {
+                    let index =
+                        u16::try_from(values.len()).expect("the group fits within 65,536 slots");
+                    values.push(text.clone());
+                    index
+                });
+                if values.len() > max_values {
+                    return None;
+                }
+                symbols.push(index);
+            }
+        }
+        Some(Self::Shared {
+            starts,
+            symbols: symbols.into_boxed_slice(),
+            values: values.into_boxed_slice(),
+        })
+    }
+
+    fn block(&self, index: usize) -> BlockTextView<'_> {
+        match self {
+            Self::Direct(blocks) => BlockTextView::Direct(&blocks[index]),
+            Self::Shared {
+                starts,
+                symbols,
+                values,
+            } => {
+                let start = usize::from(starts[index]);
+                let end = starts
+                    .get(index + 1)
+                    .map_or(symbols.len(), |&end| usize::from(end));
+                BlockTextView::Shared {
+                    symbols: &symbols[start..end],
+                    values,
+                }
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BlockTextView<'a> {
+    Direct(&'a [HistoryText]),
+    Shared {
+        symbols: &'a [u16],
+        values: &'a [HistoryText],
+    },
+}
+
+impl<'a> BlockTextView<'a> {
+    pub(crate) fn get(self, id: u16) -> &'a HistoryText {
+        let id = usize::from(id);
+        match self {
+            Self::Direct(values) => &values[id],
+            Self::Shared { symbols, values } => &values[usize::from(symbols[id])],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Direct(values) => values.len(),
+            Self::Shared { symbols, .. } => symbols.len(),
+        }
+    }
+}
+
+/// Each row stores a symbol within its own block. Completed groups can
+/// share the underlying text handles without changing any row's symbol.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BlockText {
-    sealed: Vec<Box<[HistoryText]>>,
+    sealed: Vec<TextGroup>,
+    pending: Vec<Box<[HistoryText]>>,
     active: Vec<HistoryText>,
     symbols: HashMap<usize, u16>,
 }
@@ -23,9 +120,19 @@ pub(crate) struct BlockText {
 impl BlockText {
     pub(crate) fn seal(&mut self) {
         if !self.active.is_empty() {
-            self.sealed
+            self.pending
                 .push(std::mem::take(&mut self.active).into_boxed_slice());
             self.symbols.clear();
+            if self.pending.len() == TEXT_GROUP_BLOCKS {
+                let group = match TextGroup::share(&self.pending) {
+                    Some(shared) => {
+                        self.pending.clear();
+                        shared
+                    },
+                    None => TextGroup::Direct(std::mem::take(&mut self.pending).into_boxed_slice()),
+                };
+                self.sealed.push(group);
+            }
         }
     }
 
@@ -42,10 +149,19 @@ impl BlockText {
             })
     }
 
-    pub(crate) fn at(&self, index: usize) -> &[HistoryText] {
-        self.sealed
-            .get(index / BLOCK)
-            .map_or(self.active.as_slice(), AsRef::as_ref)
+    pub(crate) fn at(&self, index: usize) -> BlockTextView<'_> {
+        let block = index / BLOCK;
+        let within_group = block % TEXT_GROUP_BLOCKS;
+        self.sealed.get(block / TEXT_GROUP_BLOCKS).map_or_else(
+            || {
+                BlockTextView::Direct(
+                    self.pending
+                        .get(within_group)
+                        .map_or(self.active.as_slice(), AsRef::as_ref),
+                )
+            },
+            |group| group.block(within_group),
+        )
     }
 }
 
@@ -217,6 +333,56 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for History<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_direct_pending_and_active_text_keep_their_local_symbols() {
+        let common: HistoryText = "same".into();
+        let unicode: HistoryText = "bréag".into();
+        let mut text = BlockText::default();
+
+        text.seal();
+        assert_eq!(text.pending.len(), 0);
+        for block in 0..TEXT_GROUP_BLOCKS {
+            let handles = if block.is_multiple_of(2) {
+                [&common, &unicode]
+            } else {
+                [&unicode, &common]
+            };
+            for (id, value) in handles.into_iter().enumerate() {
+                assert_eq!(usize::from(text.symbol(value.clone())), id);
+            }
+            text.seal();
+        }
+        assert!(matches!(
+            &text.sealed[0],
+            TextGroup::Shared { values, .. } if values.len() == 2
+        ));
+        for block in 0..TEXT_GROUP_BLOCKS {
+            for (id, value) in [&common, &unicode].into_iter().enumerate() {
+                let local = u16::try_from(id ^ (block % 2)).unwrap();
+                assert_eq!(
+                    text.at(block * BLOCK).get(local).allocation_id(),
+                    value.allocation_id()
+                );
+            }
+        }
+
+        for block in 0..TEXT_GROUP_BLOCKS {
+            for id in 0..8 {
+                text.symbol(format!("unique {block}:{id}").into());
+            }
+            text.seal();
+        }
+        assert!(matches!(&text.sealed[1], TextGroup::Direct(_)));
+        assert_eq!(text.symbol("pending".into()), 0);
+        text.seal();
+        assert_eq!(text.symbol("active".into()), 0);
+
+        let cloned = text.clone();
+        assert_eq!(cloned.at((16 + 15) * BLOCK).get(7).as_str(), "unique 15:7");
+        assert_eq!(cloned.at(32 * BLOCK).get(0).as_str(), "pending");
+        assert_eq!(cloned.at(33 * BLOCK).get(0).as_str(), "active");
+    }
 
     #[test]
     fn crosses_storage_blocks_without_changing_offsets_or_json() {

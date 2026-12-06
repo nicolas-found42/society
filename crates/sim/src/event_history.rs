@@ -276,7 +276,7 @@ impl EventHistory {
 
     fn view(&self, index: usize, event: PackedEvent) -> Event<&HistoryText> {
         let values = self.text.at(index);
-        let text = |id: u16| &values[usize::from(id)];
+        let text = |id: u16| values.get(id);
         let metadata = event.metadata;
         let ratings = ((metadata >> RATING_SHIFT) & RATING_MASK) as u16;
         let [intensity, grounded] = self.ratings.get(index / BLOCK, ratings);
