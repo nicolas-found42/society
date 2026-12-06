@@ -2,6 +2,7 @@
 //! balances and totals that change on every census.
 
 use std::borrow::Cow;
+use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,8 @@ struct WardUpdate<'a> {
     stores: Stores,
     birth_credit: u32,
     infant_risk: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fertility_credit: Option<NonZeroU16>,
 }
 
 impl<'a> WardUpdate<'a> {
@@ -76,6 +79,7 @@ impl<'a> WardUpdate<'a> {
             stores: ward.stores,
             birth_credit: ward.birth_credit,
             infant_risk: ward.infant_risk,
+            fertility_credit: ward.fertility_credit,
         })
     }
 
@@ -110,6 +114,7 @@ impl<'a> WardUpdate<'a> {
         ward.stores = self.stores;
         ward.birth_credit = self.birth_credit;
         ward.infant_risk = self.infant_risk;
+        ward.fertility_credit = self.fertility_credit;
     }
 }
 

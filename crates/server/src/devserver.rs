@@ -1993,7 +1993,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resident.0["id"], 1);
         assert_eq!(resident.0["ward"], 1);
-        assert_eq!(resident.0["age"], 39);
+        assert_eq!(resident.0["age"], 42);
+        let (status, child) = resident_detail(State(s.clone()), Path(19)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(child.0["id"], 19);
+        assert_eq!(child.0["ward"], 1);
+        assert_eq!(child.0["age"], 11);
         let empty = ward_list(
             State(s.clone()),
             Query(WardPage {

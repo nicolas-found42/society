@@ -181,10 +181,15 @@ survival need beat it regardless of score.
 
 Villagers build when they have timber, energy and enough to eat. Local projects
 produce space for stores, jobs and services. Once the village has a cottage and
-a food surplus, an arriving group can settle the first ward. From then on,
-ward population changes through births, infant mortality, hardship and aging. When a crowded ward can
-spare settlers and supplies, settlers take their existing resident IDs to
-an empty plot connected to the street network.
+a food surplus, an arriving group can settle the first ward. Once a ward
+opens, residents stop adding projects to a landmark when another would
+provide no extra capacity. From then on,
+ward births reflect the number and ages of adults, available beds, and how
+much food and water will remain after rationing. Deaths vary with age, failed
+harvests, and crowding in dense housing. When a crowded ward can spare
+supplies and workers, settlers take children and adults from several age
+groups to an empty plot connected to the street network. They keep their
+resident IDs.
 
 Wards settle their economy and census once per game year. Harvest depends on
 the growing season's weather, available farmland and working-age residents.
@@ -194,14 +199,17 @@ the initial camp. Construction is paid for with local timber and labor.
 Small wards build rowhouses, and denser wards add tenements. The named
 founders and their descendants keep their per-turn actions and relationships.
 Ward residents have stable IDs and ages, and their lives are simulated in
-groups with a shared ward and birth year.
+groups with a shared ward and birth year. The yearly rates use preindustrial
+[English population reconstructions](https://www.campop.geog.cam.ac.uk/blog/2024/07/11/size-of-the-english-population/)
+and [Swedish mortality records](https://share.scb.se/OV9993/Data/Historisk%20statistik/Historisk%20statistik%20f%C3%B6r%20Sverige%201700-1900-tal/Del1-Befolkning-1720-1967.pdf#page=111)
+as reference points. An existing save uses these rules when its next ward census runs.
 
 To reach both targets headlessly and save the first qualifying turn in a
 separate file, run this from a fresh save path:
 
 ```bash
 SOCIETY_SAVE_PATH=data/growth.json cargo run -p society --release -- \
-  --headless --seed 7 --grow-until 1000001 10001 --turn-limit 150000
+  --headless --seed 7 --grow-until 1000001 10001 --turn-limit 320000
 ```
 
 The batch uses the same engine as `POST /turn`, with one durable save at success.

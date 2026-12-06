@@ -17,7 +17,7 @@ mod tests {
             std::env::temp_dir().join(format!("society-million-test-{}.json", std::process::id()));
 
         while world.population() < target.0 || world.completed_buildings() < target.1 {
-            assert!(world.turn < 150_000, "growth stalled at {previous:?}");
+            assert!(world.turn < 320_000, "growth stalled at {previous:?}");
             previous = (world.population(), world.completed_buildings());
             if !reloaded && world.population() >= 100_000 && world.turn % 144 == 143 {
                 persistence::save(&world, &path).unwrap();

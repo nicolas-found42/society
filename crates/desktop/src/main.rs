@@ -48,7 +48,7 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["POPULATION", "BUILDINGS"], requires = "headless", conflicts_with_all = ["reset", "warmup"])]
     grow_until: Vec<u64>,
     /// Maximum number of turns in a headless growth batch.
-    #[arg(long, default_value_t = 150_000, requires = "grow_until")]
+    #[arg(long, default_value_t = 320_000, requires = "grow_until")]
     turn_limit: u64,
     /// Write a portable JSON copy of the current save and exit.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["reset", "warmup", "grow_until"])]

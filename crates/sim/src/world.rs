@@ -1722,8 +1722,8 @@ impl World {
                 harvested += (weather * if p == Place::Field { 2.0 } else { 1.0 }).round() as u32;
             }
         }
-        harvested += self.district_buildings(Place::Field).min(2);
-        let granary_capacity = 18 + self.district_buildings(Place::Granary).min(6) * 2;
+        harvested += self.district_buildings(Place::Field);
+        let granary_capacity = 18 + self.district_buildings(Place::Granary) * 2;
         let st = self.place_state_mut(Place::Granary);
         st.food = (st.food + harvested).min(granary_capacity);
         // Natural regeneration of water at the Well, timber/herbs in the Woods, and hearth upkeep.
@@ -1738,8 +1738,7 @@ impl World {
             };
             let cisterns = self.district_buildings(Place::Well);
             let well = self.place_state_mut(Place::Well);
-            well.water =
-                (well.water + rain_bonus + u32::from(cisterns > 0)).min(20 + cisterns.min(5) * 2);
+            well.water = (well.water + rain_bonus + u32::from(cisterns > 0)).min(20 + cisterns * 2);
         };
         // Winter cold cracks the buildings (ticket #25): every third winter
         // turn one place wears down one step to a floor of 1, so a place never
@@ -1753,7 +1752,7 @@ impl World {
             st.condition = st.condition.saturating_sub(1).max(1);
         }
         if turn.is_multiple_of(3) {
-            let sawmills = self.district_buildings(Place::Woods).min(2);
+            let sawmills = self.district_buildings(Place::Woods);
             let woods = self.place_state_mut(Place::Woods);
             woods.wood = (woods.wood + 1 + sawmills).min(16);
             if season != Season::Winter {
