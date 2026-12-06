@@ -4,11 +4,8 @@
 
 Nine founders with memory, hunger, grudges and promises start around seven
 landmarks. They tend their stores, build, and eventually support a growing town
-whose wards house and employ their own residents. There is no language model in the loop: every decision, every spoken line and
-every check is a rule in the simulation, and the same seed replays the same
-village, every time.
-
-![The village on day 4: villagers moving between seven places, with the day, season, era, stocks and the last turn's cost in the header](docs/media/village.gif)
+whose wards house and employ their own residents. The simulation uses rules to
+choose decisions and dialogue. The same seed and inputs replay the same village.
 
 No API key, no model to download, no network at runtime. The whole thing is three
 Rust crates, and the interesting part is that the society is inspectable: every
@@ -18,7 +15,7 @@ every committed turn is on disk.
 ## Contents
 
 - [Requirements](#requirements) · [Run it](#run-it) · [What you are looking at](#what-you-are-looking-at) · [Things to try](#things-to-try-in-five-minutes)
-- [How a turn works](#how-a-turn-works) · [The world's rules](#the-worlds-rules)
+- [Watch the settlement grow](#watch-the-settlement-grow) · [How a turn works](#how-a-turn-works) · [The world's rules](#the-worlds-rules)
 - [Drive it from code](#drive-it-from-code) · [Evidence and diagnostics](#evidence-and-diagnostics)
 - [Performance](#performance) · [Architecture](#architecture) · [Tests](#tests) · [Repository map](#repository-map) · [License](#license) · [Notes and sources](#notes-and-sources)
 
@@ -28,7 +25,6 @@ every committed turn is on disk.
 |---|---|
 | Rust | stable `cargo`, edition 2021. No pinned toolchain file, no nightly features |
 | Platform | macOS, Linux or Windows for the engine and the server; the observer window uses `eframe`/`egui` |
-| Screen capture tools | macOS only: `tools/shot.sh` and `tools/gif.sh` need `swiftc` (Xcode CLT) and, for clips, `ffmpeg` |
 
 Nothing else: no database, no daemon, no credentials. `cargo test --workspace`
 runs offline.
@@ -42,13 +38,12 @@ cargo run -p society --release                # window + control API on 127.0.0.
 ```
 
 `-p society` is the package name; its directory is `crates/desktop`, and the
-workspace has two other binaries (`parity`, `society-bench`). Install it once with
+workspace also includes the `parity` binary. Install it once with
 `cargo install --path crates/desktop` and the rest of this page's commands drop
 the `cargo run -p society --release --` prefix for a plain `society`.
 
 The first run compiles with LTO in the release profile and takes a couple of
-minutes; after that it starts in a fraction of a second (the save reads in about
-3 ms). A window opens and the village begins at **1×: one turn per second**.
+minutes. Later startup time depends on the size of the save. A window opens and the village begins at **1×: one turn per second**.
 
 ```bash
 cargo run -p society --release -- --headless             # no window, same engine and API
@@ -121,21 +116,15 @@ and the census and supplies of each new ward.
 decrees in force, the market with its scarcity index and prices, households and
 hearths, factions and feuds, the rumour mill and parish oaths.
 
-![The Feed: every committed turn's lines with motive, register, whether the claim held, and the per-turn digest](docs/media/feed.gif)
-
 **Feed** — every committed turn's lines, oldest to newest, each with the motive the
 policy derived, the register the mood implied, who was addressed, and whether the
 line's claims held against the world (`grounded 1.00`). The per-turn digest counts
 the lines spoken, the silences, the discredited claims and the lies.
 
-![The inspector: a villager's persona, goal, vitals, skills, legal actions, and trust, affinity, respect and grudge against every other villager](docs/media/inspector.png)
-
 **Inspector** — one villager: persona, current goal, vitals, carried supplies,
 skills, the actions currently legal for them, the factors behind their last
 decision, and the trust/affinity/respect/grudge table toward everyone else. This
 is where the code stops looking like a black box.
-
-![Fast forward at 100x: turns commit as fast as the disk allows while the window keeps redrawing](docs/media/speed.gif)
 
 The dial goes to 100×, but the village will not go faster than its disk: each
 committed turn syncs its saved state, journal and diagnostics. That is the real ceiling, and the
@@ -153,8 +142,6 @@ curl -s -X POST localhost:8100/inject -H 'content-type: application/json' \
 
 Ada now remembers the whisper as witnessed, with high salience. Watch her trust of
 whoever she next accuses move in the inspector.
-
-![Two divine events arriving in the feed while the village is paused: a whisper to Ada and a gift of three measures beside Odo](docs/media/intervene.gif)
 
 Both land in the feed as `Divine` rows at the current turn, under `observer` as
 the actor. Only the target learns anything: the whisper becomes a witnessed
@@ -394,44 +381,19 @@ cannot replay observer inputs or the window's civic systems, and matching record
 not prove historical state identity.
 
 ```bash
-python3 tools/evidence.py --save data/society.json --since 2026-11-03T00:00:00Z --limit 100
-python3 tools/evidence.py --save data/society.json --operation OPERATION_ID --journal
-python3 tools/evidence.py --save data/society.json --crash
+curl -fsS 'http://127.0.0.1:8100/diagnostics?limit=100'
+curl -fsS 'http://127.0.0.1:8100/log?limit=20'
+curl -fsS 'http://127.0.0.1:8100/verify?limit=200'
 ```
 
-The offline reader works when the app cannot start. Full saves and turn journals
-can contain observer prose; audit summaries omit it. The
-[coverage inventory, verified failure exercises and investigation runbook](docs/observability.md)
-say what is provable, and what is merely retained.
+Full saves and turn journals can contain observer prose. Audit summaries omit it.
 
 ## Performance
 
-Historical baseline on this machine, release profile, deterministic seed-7 fixture at turn 233
-(`tools/bench.sh`, 1,000 iterations per path):
-
-| path | p50 | p99 | what it is |
-|---|---|---|---|
-| `turn_cycle` | 20.1 ms | 25.2 ms | a committed turn: engine step, audit, save, journal, audit |
-| `engine_turn` | 0.21 ms | 0.40 ms | the decision itself: policy, speaker, check, apply, settle |
-| `durable_save` | 8.8 ms | 11.6 ms | serialise, verify it loads back, write, fsync, rename |
-| `durable_load` | 3.3 ms | 4.8 ms | the village read back at startup |
-| `observer_snapshot` | 0.087 ms | 0.155 ms | `/state`'s payload |
-
-The baseline's committed turn included the save, one journal row and two audit
-rows. On macOS, `sync_all` uses `F_FULLFSYNC`, and its latency affects playback
-regardless of how fast the simulation runs. Large saves now append state
-changes after their initial checkpoint, so a routine turn writes new records
-and changed state without serializing prior history. The portable JSON export
-still includes the complete world.
-
-```bash
-cargo test --workspace                 # offline, no models
-tools/bench.sh --check                 # the gate: fail when a path leaves its budget
-tools/bench.sh --breakdown             # per-stage cost inside save, append, load and the reads
-```
-
-The baseline, the method, the rejected experiments and the remaining bottlenecks
-are in [`baseline/PERF_BASELINE.md`](baseline/PERF_BASELINE.md).
+A committed turn waits for the save, journal and audit writes. On macOS,
+`sync_all` uses `F_FULLFSYNC`, so storage latency affects playback even when
+the simulation is fast. Large saves append state changes after their initial
+checkpoint. The portable JSON export includes the complete world.
 
 ## Architecture
 
@@ -456,14 +418,9 @@ moving trust); the motive is the action's own reading; a 350M model invented num
 in 38% of its lines, so it needed a gate that a grammar cannot need; and the choice
 was among two to five options the code had already computed.
 
-That last gap is on record rather than argued away. The judge scored the old
-engine's choice against the new engine's on the same recorded states, blind and
-paired: the grammar reached parity on the first measurement, the action choice did
-not (25.0% → ~35% win rate over three revision rounds), the stop condition fired,
-and the observer accepted the lower bar. The
-[ADR](docs/adr/0001-replace-the-judgment-layer-and-the-voice-model-with-code.md)
-has the reasoning and [`baseline/PARITY_REPORT.md`](baseline/PARITY_REPORT.md) has
-the numbers; the corpus stays in the tree.
+The blind paired review found that grammar reached parity on the first
+measurement. Action selection improved from a 25% win rate to about 35% over
+three revisions before the project accepted that tradeoff.
 
 ## Tests
 
@@ -471,20 +428,12 @@ the numbers; the corpus stays in the tree.
 cargo test --workspace
 ```
 
-220 tests run by default — 221 exist, one is an opt-in release probe — with no
-network, no fixtures and no dev-dependencies. They pin the rules that are easy to
-get wrong and expensive to get wrong: affordances never offer an illegal
-move, taking never drives a store negative, a starving villager cannot give away
-their last meal, memory caps never evict a scar, starvation kills on the third turn,
-a broken promise becomes permanent, the survival tier beats a villager's motive, no
-line outside lie mode claims something the world does not support, and a save that
-would not load back never replaces a good one.
-
-Two probes are opt-in because they measure hardware rather than behavior:
+The suite exercises simulation rules, saved-turn recovery, observer evidence
+and settlement growth. The desktop frame-budget probe is opt-in because its
+result depends on the machine:
 
 ```bash
 cargo test -p society --release -- --ignored observer_frame_budget_through_100x
-tools/bench.sh --check
 ```
 
 ## Repository map
@@ -492,13 +441,7 @@ tools/bench.sh --check
 | Path | What is there |
 |---|---|
 | `crates/sim`, `crates/server`, `crates/desktop` | the three crates above |
-| `baseline/` | parity corpus and report, performance baseline and its budget |
-| `docs/adr/` | why decisions were made, including the one above |
-| `docs/observability.md` | what the evidence can and cannot prove |
-| `docs/media/` | the clips in this README, regenerated by `tools/gif.sh` |
 | `models/` | tracked research notes behind the design |
-| `tools/` | `bench.sh` (latency gate), `check-docs.py` (links, anchors, commands), `evidence.py` (offline reader), `gif.sh` and `shot.sh` (capture) |
-| `GLOSSARY.md` | the village's vocabulary, and the words retired with the old engine |
 
 ## License
 
@@ -508,11 +451,7 @@ vendor it or build on it, open an issue and a license can be chosen.
 
 ## Notes and sources
 
-- [`GLOSSARY.md`](GLOSSARY.md) — Villager, Intent, Motive, Register, Claim, Scar.
-- [`docs/adr/0001-replace-the-judgment-layer-and-the-voice-model-with-code.md`](docs/adr/0001-replace-the-judgment-layer-and-the-voice-model-with-code.md)
-- [`baseline/PERF_BASELINE.md`](baseline/PERF_BASELINE.md),
-  [`baseline/PARITY_REPORT.md`](baseline/PARITY_REPORT.md),
-  [`docs/observability.md`](docs/observability.md)
+- [Settlement-growth research](models/research-settlement-growth.md).
 - `models/research-small-voice-models.md` and `models/research-turn-latency.md` —
   the measurements behind the 38% discredited figure and the turn's cost.
 - [`models/readme-survey.md`](models/readme-survey.md) — the README structure
