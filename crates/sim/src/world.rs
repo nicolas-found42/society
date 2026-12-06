@@ -693,6 +693,12 @@ pub struct Agent {
     /// the policy each turn; `None` before the villager's first decision.
     #[serde(default)]
     pub motive: Option<String>,
+    /// A single attitude (0..1) that drifts by bounded confidence: agents
+    /// who meet and are within epsilon converge, so the village polarises
+    /// into opinion camps instead of averaging to consensus. Seeded from
+    /// the name so founding casts differ by temperament.
+    #[serde(default = "default_opinion")]
+    pub opinion: f32,
     #[serde(default)]
     pub partner: Option<String>,
     #[serde(default)]
@@ -737,6 +743,10 @@ const fn default_credibility() -> f32 {
     NEUTRAL_CREDIBILITY
 }
 
+const fn default_opinion() -> f32 {
+    0.5
+}
+
 /// Move `value` a fraction of the way toward `baseline`, quantised.
 fn relax(value: f32, baseline: f32, rate: f32) -> f32 {
     round2((baseline - value).mul_add(rate, value))
@@ -762,6 +772,12 @@ impl Agent {
         living: &[String],
     ) -> Self {
         let name = name.into();
+        let opinion = {
+            let h = name.bytes().fold(0u64, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(b))
+            });
+            (h % 1000) as f32 / 1000.0
+        };
         let trust = living
             .iter()
             .filter(|n| **n != name)
@@ -826,6 +842,7 @@ impl Agent {
             stress: 0.5,
             hope: 2.5,
             devotion: 2.0,
+            opinion,
             current_goal: "secure food and keep the settlement whole".into(),
             explicit_goal: None,
             motive: None,
@@ -1815,6 +1832,34 @@ impl World {
             self.village_morale = ((baseline + self.morale_bias) * 100.0).round() / 100.0;
             self.village_morale = self.village_morale.clamp(0.0, 4.0);
             self.morale_bias = (self.morale_bias * 0.9 * 100.0).round() / 100.0;
+        }
+
+        // Bounded confidence (Deffuant): co-located agents within epsilon
+        // converge, so villages polarise into opinion camps instead of
+        // averaging to consensus. Deterministic: agents in index order.
+        const EPS: f32 = 0.2;
+        const MU: f32 = 0.1;
+        for place in Place::ALL {
+            let here: Vec<usize> = self
+                .agents
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.alive && a.place == place)
+                .map(|(i, _)| i)
+                .collect();
+            for i in 0..here.len() {
+                for j in (i + 1)..here.len() {
+                    let (a, b) = (here[i], here[j]);
+                    // borrow checker: read both opinions first
+                    let oa = self.agents[a].opinion;
+                    let ob = self.agents[b].opinion;
+                    if (oa - ob).abs() < EPS {
+                        let avg = (oa + ob) * 0.5;
+                        self.agents[a].opinion = round2(oa + MU * (avg - oa));
+                        self.agents[b].opinion = round2(ob + MU * (avg - ob));
+                    }
+                }
+            }
         }
 
         self.turn += 1;
