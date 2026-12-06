@@ -591,8 +591,14 @@ fn term_shelter_pull(w: &World, a: &Agent, c: &Candidate) -> f32 {
         // Weather moves the village (open item): frost and storm drive people
         // to the hut hearth; drought and heat drive them to the well.
         if home && stores {
-            let frosty = matches!(w.weather_kind, WeatherKind::Frost | WeatherKind::Storm | WeatherKind::Fog);
-            let dry = matches!(w.weather_kind, WeatherKind::Drought | WeatherKind::BountifulSun);
+            let frosty = matches!(
+                w.weather_kind,
+                WeatherKind::Frost | WeatherKind::Storm | WeatherKind::Fog
+            );
+            let dry = matches!(
+                w.weather_kind,
+                WeatherKind::Drought | WeatherKind::BountifulSun
+            );
             if frosty && move_seeks_hut(a, c) {
                 return 0.4;
             }

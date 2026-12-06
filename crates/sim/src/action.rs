@@ -1330,7 +1330,10 @@ fn apply_resolved(
                     let affinity = x.relation_with(actor).map_or(NEUTRAL_TRUST, |r| r.affinity);
                     let positive = matches!(
                         social,
-                        SocialAct::Blessing | SocialAct::Forgiveness | SocialAct::Gratitude | SocialAct::Gift
+                        SocialAct::Blessing
+                            | SocialAct::Forgiveness
+                            | SocialAct::Gratitude
+                            | SocialAct::Gift
                     );
                     let bias = if (positive && affinity >= 2.5) || (!positive && affinity <= 1.5) {
                         1.2
