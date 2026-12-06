@@ -28,10 +28,18 @@ pub struct AppState {
     pub run: Arc<tokio::sync::Mutex<Vec<turn::TurnRecord>>>,
     /// Where this village lives on disk. The only path the server knows.
     pub save_path: std::path::PathBuf,
+    pub save_writer: Arc<std::sync::Mutex<crate::persistence::SaveWriter>>,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     /// The last save failure, if any. Kept in memory for `/health`: the
     /// durable half of a save error lives in the audit log.
     pub save_error: Arc<tokio::sync::Mutex<Option<String>>>,
+}
+
+/// The pre-step marker shared by synchronous engine work and its durable commit.
+#[derive(Debug)]
+pub struct StartedStep {
+    time: std::time::Instant,
+    anchor: Option<society_sim::save_delta::SaveAnchor>,
 }
 
 impl AppState {
@@ -44,7 +52,10 @@ impl AppState {
     pub fn save(&self, world: &World) -> Result<(), crate::persistence::SaveError> {
         self.observer_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        crate::persistence::save(world, &self.save_path)
+        self.save_writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .checkpoint(world, &self.save_path)
     }
 
     /// Append turn records, keeping the in-memory log bounded.
@@ -73,7 +84,16 @@ impl AppState {
     /// Returns the `SaveError` when the world cannot be written.
     pub async fn save_and_track(&self, world: &World) -> Result<(), crate::persistence::SaveError> {
         let started = std::time::Instant::now();
-        match self.save(world) {
+        self.track_save(world, started, self.save(world)).await
+    }
+
+    async fn track_save(
+        &self,
+        world: &World,
+        started: std::time::Instant,
+        result: Result<(), crate::persistence::SaveError>,
+    ) -> Result<(), crate::persistence::SaveError> {
+        match result {
             Ok(()) => {
                 let recovered = self.last_save_error().await.is_some();
                 self.note_save_error(None).await;
@@ -192,15 +212,44 @@ impl AppState {
 
     /// Mark the pre-state before synchronous engine work, including failed steps.
     #[must_use]
-    pub fn start_step(&self, world: &World, source: &str) -> std::time::Instant {
+    pub fn start_step(&self, world: &World, source: &str) -> StartedStep {
+        self.start_step_after_lock(world, source, None)
+    }
+
+    fn start_step_after_lock(
+        &self,
+        world: &World,
+        source: &str,
+        lock_wait: Option<Value>,
+    ) -> StartedStep {
         let started = std::time::Instant::now();
-        self.audit(
-            "turn_started",
-            world.turn,
-            json!({"source": source, "state": crate::village_digest(world),
-            "event_count": world.events.len()}),
-        );
-        started
+        let detail = json!({"source": source, "state": crate::village_digest(world), "event_count": world.events.len()});
+        if let Some(wait) = lock_wait {
+            let mut context = self.telemetry.context();
+            context
+                .operation_id
+                .get_or_insert_with(crate::telemetry::operation_id);
+            self.telemetry.outcome(
+                "audit",
+                &crate::diagnostics::append_audit_pair(
+                    &self.save_path,
+                    world.turn,
+                    [("world_lock_acquired", wait), ("turn_started", detail)],
+                    &context,
+                ),
+            );
+        } else {
+            self.audit("turn_started", world.turn, detail);
+        }
+        let anchor = self
+            .save_writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capture(world);
+        StartedStep {
+            time: started,
+            anchor,
+        }
     }
 
     /// Save and journal each completed step while the caller still owns the
@@ -214,14 +263,22 @@ impl AppState {
         world: &World,
         rec: &turn::TurnRecord,
         source: &str,
-        started: std::time::Instant,
+        started: StartedStep,
     ) -> Result<(), crate::persistence::SaveError> {
-        let save = self.save_and_track(world).await;
+        self.observer_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let save_started = std::time::Instant::now();
+        let result = self
+            .save_writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .turn(world, &self.save_path, started.anchor.as_ref());
+        let save = self.track_save(world, save_started, result).await;
         let journal = self.journal(world.seed, std::slice::from_ref(rec));
         // The row's `turn` is the world state turn after the step; `record_turn`
         // names the committed turn, and the runbook joins on that field.
         self.audit("turn_completed", world.turn, json!({"source": source, "record_turn": rec.turn,
-            "saved": save.is_ok(), "journaled": journal.is_ok(), "elapsed_us": started.elapsed().as_micros(),
+            "saved": save.is_ok(), "journaled": journal.is_ok(), "elapsed_us": started.time.elapsed().as_micros(),
             "state": crate::village_digest(world), "summary": rec.summary, "event_count": world.events.len()}));
         save
     }
@@ -509,7 +566,7 @@ async fn events(State(s): State<AppState>, Query(q): Query<EventQuery>) -> Json<
     let w = s.world.lock().await;
     let since = q.since.unwrap_or(0).min(w.events.len());
     let limit = q.limit.unwrap_or(200);
-    let slice: Vec<&Event> = w.events[since..].iter().take(limit).collect();
+    let slice: Vec<&Event> = w.events.range(since..w.events.len()).take(limit).collect();
     Json(json!({
         "total": w.events.len(),
         "since": since,
@@ -710,11 +767,12 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> i
     let n = req.turns.unwrap_or(1).min(200);
     let waiting = std::time::Instant::now();
     let mut world = s.world.lock().await;
-    s.audit(
-        "world_lock_acquired",
-        world.turn,
-        json!({"wait_us": waiting.elapsed().as_micros()}),
-    );
+    let mut lock_audit = Some(json!({"wait_us": waiting.elapsed().as_micros()}));
+    if n == 0 || world.halted.is_some() {
+        if let Some(detail) = lock_audit.take() {
+            s.audit("world_lock_acquired", world.turn, detail);
+        }
+    }
     if let Some(reason) = &world.halted {
         return (
             StatusCode::CONFLICT,
@@ -726,7 +784,7 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> i
     let mut records = Vec::new();
     let mut error = None;
     for _ in 0..n {
-        let started = s.start_step(&world, "api");
+        let started = s.start_step_after_lock(&world, "api", lock_audit.take());
         match turn::step(&mut world) {
             Ok(rec) => {
                 records.push(rec.clone());
@@ -739,7 +797,7 @@ async fn run_turns(State(s): State<AppState>, Json(req): Json<TurnRequest>) -> i
                 }
             },
             Err(reason) => {
-                s.audit("turn_failed", world.turn, json!({"source": "api", "halted": world.halted.is_some(), "elapsed_us": started.elapsed().as_micros()}));
+                s.audit("turn_failed", world.turn, json!({"source": "api", "halted": world.halted.is_some(), "elapsed_us": started.time.elapsed().as_micros()}));
                 error = Some(reason);
                 break;
             },
@@ -805,6 +863,10 @@ async fn reset(
             )
         },
     };
+    s.save_writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
     s.telemetry.reset(&s.save_path);
     *world = World::founding(req.seed.unwrap_or(7));
     crate::persistence::mark_reset(&mut world, "the observer reset the village");
@@ -903,7 +965,7 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
                 place,
                 kind: society_sim::EventKind::Divine,
                 action: "whisper".into(),
-                text: format!("A whisper to {target}: {text}"),
+                text: format!("A whisper to {target}: {text}").into(),
                 spoken: false,
                 social: None,
                 intensity: None,
@@ -938,7 +1000,7 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
                 place,
                 kind: society_sim::EventKind::Divine,
                 action: "gift".into(),
-                text: format!("{amount} measures appear beside {target}."),
+                text: format!("{amount} measures appear beside {target}.").into(),
                 spoken: false,
                 social: None,
                 intensity: None,
@@ -969,7 +1031,7 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
                 place: Place::Field,
                 kind: society_sim::EventKind::Divine,
                 action: "weather".into(),
-                text: weather_text,
+                text: weather_text.into(),
                 spoken: false,
                 social: None,
                 intensity: None,
@@ -1021,7 +1083,7 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
                 place,
                 kind: society_sim::EventKind::Divine,
                 action: "rumor".into(),
-                text: format!("Rumor at {}: {text}", place.id()),
+                text: format!("Rumor at {}: {text}", place.id()).into(),
                 spoken: false,
                 social: Some(society_sim::SocialAct::Gossip.id().into()),
                 intensity: Some(3.2),
@@ -1087,7 +1149,8 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
                     "A feast is laid at {} (+{amount} food); village morale rises to {:.2}.",
                     place.id(),
                     village_morale
-                ),
+                )
+                .into(),
                 // Feasts narrate; they speak nothing (ticket #4).
                 spoken: false,
                 social: None,
@@ -1146,11 +1209,11 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
             }
             w.push_event(Event {
                 turn,
-                actor: target.clone(),
+                actor: target.clone().into(),
                 place,
                 kind: society_sim::EventKind::Divine,
                 action: "oath".into(),
-                text: format!("{target} swore an oath to {to}: {text}"),
+                text: format!("{target} swore an oath to {to}: {text}").into(),
                 spoken: false,
                 social: None,
                 intensity: Some(3.0),
@@ -1197,11 +1260,11 @@ async fn inject(State(s): State<AppState>, Json(req): Json<InjectRequest>) -> im
             };
             w.push_event(Event {
                 turn,
-                actor: target.clone(),
+                actor: target.clone().into(),
                 place,
                 kind: society_sim::EventKind::Divine,
                 action: "goal".into(),
-                text: format!("{target} sets a new goal: {text}"),
+                text: format!("{target} sets a new goal: {text}").into(),
                 spoken: false,
                 social: None,
                 intensity: None,
@@ -1455,6 +1518,7 @@ mod tests {
             run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             telemetry: Arc::new(crate::telemetry::Telemetry::open(&save, true)),
             save_path: save.clone(),
+            save_writer: Arc::default(),
             save_error: Arc::new(tokio::sync::Mutex::new(None)),
         };
         (state, root)

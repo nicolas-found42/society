@@ -269,6 +269,29 @@ pub fn append_audit_context(
     )
 }
 
+/// Retain the request's lock acquisition and first turn start together.
+pub(crate) fn append_audit_pair(
+    save_path: &Path,
+    turn: u64,
+    rows: [(&str, Value); 2],
+    context: &Context,
+) -> Result<(), String> {
+    let entries = rows.map(|(action, detail)| AuditEntry {
+        context: context.clone(),
+        wall_time: wall_now(),
+        action: action.into(),
+        build: build_version(),
+        turn,
+        detail,
+    });
+    append_jsonl_rows(
+        &audit_path(save_path),
+        &entries,
+        AUDIT_ROTATE_BYTES,
+        "diagnostics",
+    )
+}
+
 /// Read journal entries back, oldest first.
 ///
 /// Applies `since_turn` and `limit` exactly like `/log` does. The head
@@ -666,16 +689,29 @@ fn append_jsonl<T: Serialize>(
     rotate_bytes: u64,
     stem: &str,
 ) -> Result<(), String> {
+    append_jsonl_rows(path, std::slice::from_ref(value), rotate_bytes, stem)
+}
+
+fn append_jsonl_rows<T: Serialize>(
+    path: &Path,
+    rows: &[T],
+    rotate_bytes: u64,
+    stem: &str,
+) -> Result<(), String> {
     let _guard = FILE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    if line.len() as u64 >= MAX_LINE_BYTES {
-        return Err(format!("{stem} entry exceeds evidence limit"));
+    let mut bytes = Vec::new();
+    for row in rows {
+        let prior_len = bytes.len();
+        serde_json::to_writer(&mut bytes, row).map_err(|e| e.to_string())?;
+        if (bytes.len() - prior_len) as u64 >= MAX_LINE_BYTES {
+            return Err(format!("{stem} entry exceeds evidence limit"));
+        }
+        bytes.push(b'\n');
     }
-    line.push(b'\n');
     rotate_if_full(path, rotate_bytes, stem).map_err(|e| e.to_string())?;
-    append_synced(path, &line).map_err(|e| format!("{stem} append {}: {e}", path.display()))
+    append_synced(path, &bytes).map_err(|e| format!("{stem} append {}: {e}", path.display()))
 }
 
 fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

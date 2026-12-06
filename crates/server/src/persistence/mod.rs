@@ -11,11 +11,14 @@
 //!   error naming the path, never a fresh founding.
 
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use society_sim::save_delta::{SaveAnchor, TurnDelta};
 use society_sim::{Event, EventKind, Place, World};
+
+mod compact;
 
 /// Bumped whenever the serialised shape changes incompatibly. A save carrying
 /// any other version is rejected with its path, not misparsed.
@@ -120,10 +123,6 @@ impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
 /// so only the world's presence matters here.
 #[derive(Deserialize)]
 struct WorldEnvelope {
-    #[allow(
-        dead_code,
-        reason = "the version is checked from the header, not the parse"
-    )]
     version: u32,
     world: Option<World>,
 }
@@ -203,8 +202,16 @@ pub fn save_path() -> PathBuf {
 ///
 /// Returns a `SaveError` if the file cannot be read, parsed, or migrated.
 pub fn load(path: &Path) -> Result<Option<World>, SaveError> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
+    Ok(open(path)?.map(|loaded| loaded.0))
+}
+
+pub(crate) fn open(path: &Path) -> Result<Option<(World, SaveWriter)>, SaveError> {
+    society_sim::intern_history_during(|| read_save(path))
+}
+
+fn read_save(path: &Path) -> Result<Option<(World, SaveWriter)>, SaveError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(SaveError::Io {
@@ -215,7 +222,31 @@ pub fn load(path: &Path) -> Result<Option<World>, SaveError> {
         },
     };
 
-    let header: Header = serde_json::from_slice(&bytes).map_err(|e| SaveError::Corrupt {
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let prefix = reader.fill_buf().map_err(|e| io_error(path, "read", e))?;
+    if prefix.starts_with(compact::MAGIC) {
+        let (world, cursor) = compact::load(reader, path)?;
+        return Ok(Some((
+            world,
+            SaveWriter {
+                cursor: Some(cursor),
+                incremental: true,
+                frame_buffer: Vec::new(),
+            },
+        )));
+    }
+    // Files written by this version start with the version before the world.
+    // Parse those directly. The general reader still accepts rearranged
+    // fields and diagnoses unsupported versions before interpreting a world.
+    let canonical_prefix = format!("{{\"version\":{SAVE_VERSION},\"world\":");
+    if prefix.starts_with(canonical_prefix.as_bytes()) {
+        match serde_json::from_reader::<_, WorldEnvelope>(&mut reader) {
+            Ok(envelope) => return loaded_json(envelope, path),
+            Err(error) if error.is_io() => return Err(io_error(path, "read", error.into())),
+            Err(_) => reader.rewind().map_err(|e| io_error(path, "read", e))?,
+        }
+    }
+    let header: Header = serde_json::from_reader(&mut reader).map_err(|e| SaveError::Corrupt {
         path: path.to_path_buf(),
         reason: e.to_string(),
     })?;
@@ -232,11 +263,23 @@ pub fn load(path: &Path) -> Result<Option<World>, SaveError> {
             expected: SAVE_VERSION,
         });
     }
+    reader.rewind().map_err(|source| SaveError::Io {
+        path: path.to_path_buf(),
+        action: "read",
+        source,
+    })?;
     let envelope: WorldEnvelope =
-        serde_json::from_slice(&bytes).map_err(|e| SaveError::Corrupt {
+        serde_json::from_reader(reader).map_err(|e| SaveError::Corrupt {
             path: path.to_path_buf(),
             reason: e.to_string(),
         })?;
+    loaded_json(envelope, path)
+}
+
+fn loaded_json(
+    envelope: WorldEnvelope,
+    path: &Path,
+) -> Result<Option<(World, SaveWriter)>, SaveError> {
     let Some(mut world) = envelope.world else {
         return Err(SaveError::Corrupt {
             path: path.to_path_buf(),
@@ -244,7 +287,94 @@ pub fn load(path: &Path) -> Result<Option<World>, SaveError> {
         });
     };
     world.warm_caches();
-    Ok(Some(world))
+    Ok(Some((world, SaveWriter::default())))
+}
+
+/// The app's single writer, shared by all callers that hold its world lock.
+#[derive(Debug, Default)]
+pub struct SaveWriter {
+    cursor: Option<compact::Cursor>,
+    incremental: bool,
+    frame_buffer: Vec<u8>,
+}
+
+impl SaveWriter {
+    pub(crate) fn capture(&self, world: &World) -> Option<SaveAnchor> {
+        self.cursor
+            .filter(|cursor| cursor.turn == world.turn)
+            .map(|_| SaveAnchor::capture(world))
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn checkpoint(&mut self, world: &World, path: &Path) -> Result<(), SaveError> {
+        // Keep small villages directly readable as JSON. Once either of the
+        // main histories becomes large, migrate on the next successful save.
+        self.incremental |= world.events.len() >= 32_768 || world.town.wards().len() >= 512;
+        if self.incremental {
+            self.cursor = Some(compact::checkpoint(world, path, self.cursor)?);
+        } else {
+            save(world, path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn turn(
+        &mut self,
+        world: &World,
+        path: &Path,
+        anchor: Option<&SaveAnchor>,
+    ) -> Result<(), SaveError> {
+        if let Some((cursor, anchor)) = self
+            .cursor
+            .zip(anchor)
+            .filter(|(cursor, anchor)| cursor.turn == anchor.turn())
+        {
+            let delta =
+                TurnDelta::between(anchor, world).map_err(|reason| SaveError::Unwritable {
+                    path: path.to_path_buf(),
+                    reason: reason.into(),
+                })?;
+            let append = compact::append(path, cursor, world.turn, &delta, &mut self.frame_buffer);
+            if self.frame_buffer.capacity() > 256 * 1024 {
+                self.frame_buffer = Vec::new();
+            }
+            if let Some(next) = append? {
+                self.cursor = Some(next);
+                return Ok(());
+            }
+        }
+        // Also bridges an unsaved turn or a whole-world observer mutation.
+        self.checkpoint(world, path)
+    }
+}
+
+pub(super) fn io_error(path: &Path, action: &'static str, source: io::Error) -> SaveError {
+    SaveError::Io {
+        path: path.to_path_buf(),
+        action,
+        source,
+    }
+}
+
+pub(super) fn format_error(path: &Path, reason: String) -> SaveError {
+    SaveError::Corrupt {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
+pub(super) fn encode_error(path: &Path, e: serde_json::Error) -> SaveError {
+    if e.is_io() {
+        io_error(path, "write", e.into())
+    } else {
+        SaveError::Unwritable {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        }
+    }
 }
 
 /// Inspect a village save file without replacing the active simulation state.
@@ -294,27 +424,7 @@ pub fn validate_world(world: &World, path: &Path) -> Result<(), SaveError> {
         }
     }
     for a in &world.agents {
-        if ![
-            a.standing,
-            a.stress,
-            a.hope,
-            a.devotion,
-            a.opinion,
-            a.reflection_poignancy,
-        ]
-        .into_iter()
-        .all(f32::is_finite)
-            || a.trust.iter().any(|(_, v)| !v.is_finite())
-            || a.relations.iter().any(|r| {
-                ![r.affinity, r.respect, r.grudge, r.credibility]
-                    .into_iter()
-                    .all(f32::is_finite)
-            })
-            || a.memories
-                .iter()
-                .any(|m| !m.salience.is_finite() || !m.valence.is_finite())
-            || a.facts.iter().any(|f| !f.confidence.is_finite())
-        {
+        if !a.current_floats_are_finite() || a.facts.iter().any(|f| !f.confidence.is_finite()) {
             return Err(unwritable(format!("non-finite state for agent {}", a.name)));
         }
     }
@@ -333,13 +443,7 @@ pub fn save(world: &World, path: &Path) -> Result<(), SaveError> {
         version: SAVE_VERSION,
         world,
     };
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir).map_err(|source| SaveError::Io {
-            path: path.to_path_buf(),
-            action: "create",
-            source,
-        })?;
-    }
+    ensure_parent(path)?;
 
     let tmp = temp_path(path);
     if let Err(error) = write_save(&envelope, path, &tmp) {
@@ -354,6 +458,13 @@ pub fn save(world: &World, path: &Path) -> Result<(), SaveError> {
             source,
         }
     })
+}
+
+pub(super) fn ensure_parent(path: &Path) -> Result<(), SaveError> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).map_err(|source| io_error(path, "create", source))?;
+    }
+    Ok(())
 }
 
 fn write_save(envelope: &EnvelopeRef<'_>, path: &Path, tmp: &Path) -> Result<(), SaveError> {
@@ -405,7 +516,7 @@ pub fn mark_reset(world: &mut World, cause: &str) {
         place: Place::Granary,
         kind: EventKind::Divine,
         action: "reset".into(),
-        text: cause.to_owned(),
+        text: cause.to_owned().into(),
         spoken: false,
         social: None,
         intensity: None,
@@ -466,6 +577,127 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn incremental_turns_reopen_with_exact_history_and_census() {
+        let dir = TempDir::new();
+        let path = dir.join("village.save");
+        let mut world = World::founding(7);
+        while (world.town.wards().is_empty() || world.turn % 144 != 141) && world.turn < 3000 {
+            society_sim::step(&mut world).unwrap();
+        }
+        assert_ne!(world.town.wards(), []);
+        let year = world.town.census_year();
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&world, &path).unwrap();
+        let initial_size = fs::metadata(&path).unwrap().len();
+        let mut previous_event_count = world.events.len();
+        for _ in 0..20 {
+            let anchor = writer.capture(&world).unwrap();
+            society_sim::step(&mut world).unwrap();
+            writer.turn(&world, &path, Some(&anchor)).unwrap();
+            assert!(world.events.len() > previous_event_count);
+            previous_event_count = world.events.len();
+        }
+        assert!(world.town.census_year() > year);
+        assert!(fs::metadata(&path).unwrap().len() < initial_size * 2);
+        let mut loaded = load(&path).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&world).unwrap(),
+            serde_json::to_vec(&loaded).unwrap()
+        );
+        let expected = society_sim::step(&mut world).unwrap();
+        let actual = society_sim::step(&mut loaded).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&expected).unwrap(),
+            serde_json::to_vec(&actual).unwrap()
+        );
+    }
+
+    #[test]
+    fn incomplete_compact_tail_is_discarded_before_appending_again() {
+        let dir = TempDir::new();
+        let path = dir.join("interrupted.save");
+        let mut world = World::founding(7);
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&world, &path).unwrap();
+        let anchor = writer.capture(&world).unwrap();
+        society_sim::step(&mut world).unwrap();
+        writer.turn(&world, &path, Some(&anchor)).unwrap();
+        let end = fs::metadata(&path).unwrap().len();
+        {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let length = 1024_u32;
+            file.write_all(&length.to_le_bytes()).unwrap();
+            file.write_all(&(!length).to_le_bytes()).unwrap();
+            file.write_all(&[0; 5]).unwrap();
+        }
+        let (mut loaded, mut writer) = open(&path).unwrap().unwrap();
+        assert_eq!(world.turn, loaded.turn);
+        assert_eq!(
+            serde_json::to_vec(&world).unwrap(),
+            serde_json::to_vec(&loaded).unwrap()
+        );
+        let anchor = writer.capture(&loaded).unwrap();
+        society_sim::step(&mut loaded).unwrap();
+        writer.turn(&loaded, &path, Some(&anchor)).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().turn, 2);
+        assert!(fs::metadata(&path).unwrap().len() > end);
+    }
+
+    #[test]
+    fn a_corrupt_complete_compact_frame_is_a_load_error() {
+        let dir = TempDir::new();
+        let path = dir.join("corrupt.save");
+        let mut world = World::founding(7);
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&world, &path).unwrap();
+        let anchor = writer.capture(&world).unwrap();
+        society_sim::step(&mut world).unwrap();
+        writer.turn(&world, &path, Some(&anchor)).unwrap();
+        let file_bytes = fs::read(&path).unwrap();
+        let end_of_checkpoint = 20
+            + usize::try_from(u64::from_le_bytes(file_bytes[8..16].try_into().unwrap())).unwrap();
+        let payload = &file_bytes[end_of_checkpoint + 12..];
+        let digit = payload
+            .windows(br#""day":0"#.len())
+            .position(|w| w == br#""day":0"#)
+            .unwrap()
+            + br#""day":"#.len();
+        let offset = u64::try_from(end_of_checkpoint + 12 + digit).unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(io::SeekFrom::Start(offset)).unwrap();
+        file.write_all(b"1").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(matches!(err, SaveError::Corrupt { reason, .. } if reason.contains("checksum")));
+    }
+
+    #[test]
+    fn a_second_writer_cannot_replace_a_newer_compact_checkpoint() {
+        let dir = TempDir::new();
+        let path = dir.join("competing.save");
+        let mut world = World::founding(7);
+        let mut first = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        first.checkpoint(&world, &path).unwrap();
+        let (stale, mut second) = open(&path).unwrap().unwrap();
+        let anchor = first.capture(&world).unwrap();
+        society_sim::step(&mut world).unwrap();
+        first.turn(&world, &path, Some(&anchor)).unwrap();
+        assert!(second.checkpoint(&stale, &path).is_err());
+        assert_eq!(load(&path).unwrap().unwrap().turn, world.turn);
     }
 
     /// A world that differs from the founding in every field the observer can
@@ -613,6 +845,24 @@ mod tests {
     }
 
     #[test]
+    fn portable_envelope_accepts_world_before_version() {
+        let dir = TempDir::new();
+        let path = dir.join("ordered.json");
+        let world = World::founding(7);
+        let json_world = serde_json::to_string(&world).unwrap();
+        fs::write(
+            &path,
+            format!("{{\"world\":{json_world}, \"version\":{SAVE_VERSION}}}"),
+        )
+        .unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&loaded).unwrap(),
+            serde_json::to_vec(&world).unwrap()
+        );
+    }
+
+    #[test]
     fn wrong_version_fails_loudly_and_names_the_path() {
         let dir = TempDir::new();
         let path = dir.join("future.json");
@@ -681,11 +931,13 @@ mod tests {
         for i in 0..40 {
             big.push_event(Event {
                 turn: 30,
-                actor: format!("Villager {i}"),
+                actor: format!("Villager {i}").into(),
                 place: Place::Market,
                 kind: EventKind::Speech,
                 action: "speak".into(),
-                text: "a long line that makes the save longer than the next one".repeat(8),
+                text: "a long line that makes the save longer than the next one"
+                    .repeat(8)
+                    .into(),
                 spoken: true,
                 social: Some("gossip".into()),
                 intensity: Some(1.0),

@@ -357,7 +357,7 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
         w.village_morale = (w.village_morale + 0.25).min(4.0);
         emitted.push(Event {
             turn,
-            actor: actor_name,
+            actor: actor_name.into(),
             place: target_place,
             kind: EventKind::System,
             action: festival_name.into(),
@@ -402,13 +402,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
                 }
                 emitted.push(Event {
                     turn,
-                    actor: donor_name.clone(),
+                    actor: donor_name.clone().into(),
                     place,
                     kind: EventKind::Transfer,
                     action: "parish_relief".into(),
                     text: format!(
                         "{donor_name} distributed emergency parish grain to {recipient_name}."
-                    ),
+                    )
+                    .into(),
                     spoken: false,
                     social: Some("altruistic".into()),
                     intensity: Some(0.65),
@@ -431,13 +432,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
                 }
                 emitted.push(Event {
                     turn,
-                    actor: donor_name.clone(),
+                    actor: donor_name.clone().into(),
                     place,
                     kind: EventKind::Transfer,
                     action: "water_relief".into(),
                     text: format!(
                         "{donor_name} shared a skin of well water with parched {recipient_name}."
-                    ),
+                    )
+                    .into(),
                     spoken: false,
                     social: Some("supportive".into()),
                     intensity: Some(0.60),
@@ -486,13 +488,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
                 }
                 emitted.push(Event {
                     turn,
-                    actor: healer_name.clone(),
+                    actor: healer_name.clone().into(),
                     place,
                     kind: EventKind::Heal,
                     action: "poultice_triage".into(),
                     text: format!(
                         "{healer_name} steeped bitter herbs to tend {patient_name}'s constitution."
-                    ),
+                    )
+                    .into(),
                     spoken: false,
                     social: Some("caring".into()),
                     intensity: Some(0.70),
@@ -563,13 +566,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
             }
             emitted.push(Event {
                 turn,
-                actor: mentor_name.clone(),
+                actor: mentor_name.clone().into(),
                 place,
                 kind: EventKind::Bond,
                 action: "guild_apprenticeship".into(),
                 text: format!(
                     "{mentor_name} instructed {pupil_name} in the finer points of {skill}."
-                ),
+                )
+                .into(),
                 spoken: false,
                 social: Some("mentorship".into()),
                 intensity: Some(0.55),
@@ -1606,7 +1610,7 @@ impl App {
                 place: market,
                 kind: EventKind::Divine,
                 action: "decree".into(),
-                text,
+                text: text.into(),
                 spoken: false,
                 social: Some("providence".into()),
                 intensity: Some(0.85),
@@ -2634,11 +2638,11 @@ impl App {
                         let (_, col) = event_style(ev.kind);
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .selectable_label(false, RichText::new(&ev.actor).strong())
+                                .selectable_label(false, RichText::new(ev.actor.as_str()).strong())
                                 .clicked()
-                                && s.agents.iter().any(|a| a.name == ev.actor)
+                                && s.agents.iter().any(|a| a.name == ev.actor.as_str())
                             {
-                                self.selected = Some(ev.actor.clone());
+                                self.selected = Some(ev.actor.to_string());
                                 self.tab = Tab::Inspector;
                             }
                             ui.label(
@@ -2647,7 +2651,7 @@ impl App {
                                     .color(col),
                             );
                         });
-                        ui.label(RichText::new(&ev.text).small());
+                        ui.label(RichText::new(ev.text.as_str()).small());
                     });
                 }
             },
@@ -2997,11 +3001,14 @@ impl App {
                             let (label, color) = event_style(e.kind);
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .selectable_label(false, RichText::new(&e.actor).strong())
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(e.actor.as_str()).strong(),
+                                    )
                                     .clicked()
-                                    && s.agents.iter().any(|a| a.name == e.actor)
+                                    && s.agents.iter().any(|a| a.name == e.actor.as_str())
                                 {
-                                    self.selected = Some(e.actor.clone());
+                                    self.selected = Some(e.actor.to_string());
                                     self.tab = Tab::Inspector;
                                 }
                                 ui.label(
@@ -3014,12 +3021,13 @@ impl App {
                                 );
                             });
                             if !e.text.is_empty() {
-                                ui.label(&e.text);
+                                ui.label(e.text.as_str());
                             }
                             if let Some(a) = rec.and_then(|r| {
-                                r.agents
-                                    .iter()
-                                    .find(|a| (&a.name, &a.action) == (&e.actor, &e.action))
+                                r.agents.iter().find(|a| {
+                                    (a.name.as_str(), a.action.as_str())
+                                        == (e.actor.as_str(), e.action.as_str())
+                                })
                             }) {
                                 ui.label(RichText::new(turn_meta(a)).weak().small());
                                 if let Some(note) = &a.note {
@@ -3124,7 +3132,7 @@ impl App {
             }
             ui.label(format!("{}–{} of {}", from + 1, to, facts.len()));
         });
-        for fact in &facts[from..to] {
+        for fact in facts.range(from..to) {
             ui.label(format!(
                 "#{} · {}: {} · confidence {:.2}",
                 fact.id, fact.subject, fact.text, fact.confidence
@@ -3807,6 +3815,7 @@ mod tests {
                 run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
                 telemetry: Arc::new(society_server::telemetry::Telemetry::open(&save_path, true)),
                 save_path,
+                save_writer: Arc::default(),
                 save_error: Arc::new(tokio::sync::Mutex::new(None)),
             },
             Launch {
@@ -3890,7 +3899,7 @@ mod tests {
         app.feed_filter = FeedFilter::Economy;
         app.feed_search = "construction_complete".into();
         let feed = render(&mut app, Tab::Feed, [1440.0, 1050.0]);
-        assert!(feed.contains(&narration), "{feed}");
+        assert!(feed.contains(narration.as_str()), "{feed}");
     }
 
     #[test]
@@ -4604,7 +4613,7 @@ mod tests {
                 place: Place::Market,
                 kind,
                 action: action.into(),
-                text: format!("saved {action}"),
+                text: format!("saved {action}").into(),
                 spoken: false,
                 social: None,
                 intensity: None,

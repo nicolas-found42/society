@@ -21,10 +21,13 @@ mod check;
 mod grammar;
 mod grammar_first;
 mod grammar_second;
+mod history;
+mod history_text;
 mod memory;
 mod policy;
 mod profession;
 mod rng;
+pub mod save_delta;
 mod speaker;
 mod town;
 pub mod turn;
@@ -44,6 +47,8 @@ pub use building::{Building, BuildingKind, Settlement};
 pub use catalog::{meta_for, ActionMeta, Category, Need, ACTIONS, GO_META, SPEECH_MENU};
 pub use check::{grounded, settle, Claim, Pred, Verdict, DISCREDITED, GROUNDED};
 pub use grammar::{count_rules, missing_cells, FIRST_FLOOR, REGISTER_KEYS, SECOND_FLOOR};
+pub use history::{History, HistoryIter};
+pub use history_text::{intern_history_during, HistoryText};
 pub use memory::{Belief, Fact, Memory, MemoryKind, MEMORY_CAP, REFLECTION_BUDGET};
 pub use policy::{
     addressee_of, agent_rng, decide, derive_motive, is_survival, obligation_against, Candidate,

@@ -279,7 +279,7 @@ pub fn step(w: &mut World) -> Result<TurnRecord, String> {
         .take_while(|e| e.turn >= turn)
         .filter(|e| e.turn == turn && e.kind == EventKind::Birth)
         .map(|e| BirthRecord {
-            child: e.actor.clone(),
+            child: e.actor.to_string(),
             parents: e
                 .text
                 .split(" born to ")

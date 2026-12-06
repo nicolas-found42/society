@@ -89,14 +89,19 @@ pub fn boot(
     save_path: &Path,
     reset: bool,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let (world, fresh) = if reset {
+    let (world, writer, fresh) = if reset {
         persistence::clear(save_path)?;
         let mut w = World::founding(seed);
         persistence::mark_reset(&mut w, "the observer reset the village at startup");
-        (w, true)
+        (w, persistence::SaveWriter::default(), true)
+    } else if let Some((world, writer)) = persistence::open(save_path)? {
+        (world, writer, false)
     } else {
-        let (w, resumed) = persistence::load_or_found(save_path, seed)?;
-        (w, !resumed)
+        (
+            World::founding(seed),
+            persistence::SaveWriter::default(),
+            true,
+        )
     };
     // A brand-new village is written immediately, so the file the observer is
     // about to watch is the file a restart would read. A resumed village is
@@ -112,6 +117,7 @@ pub fn boot(
         run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         telemetry: Arc::new(telemetry::Telemetry::open(save_path, fresh)),
         save_path: save_path.to_path_buf(),
+        save_writer: Arc::new(std::sync::Mutex::new(writer)),
         save_error: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let (turn, actual_seed) = {

@@ -7,6 +7,7 @@ edition.workspace = true
 society-sim.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+crc32fast = "1.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 reqwest = { version = "0.12", features = ["json"] }
 axum = "0.8"

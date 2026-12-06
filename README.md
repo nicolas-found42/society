@@ -63,6 +63,24 @@ same turn, same stores, same grudges, same dead. `--seed` only founds a world wh
 there is no save; a corrupt or wrong-version save is a startup failure naming the
 file, never a silent reset.
 
+### Large saves
+
+Small villages use the portable JSON format. Once a world has at least 32,768
+events or 512 wards, its next live save switches to a single checkpoint file
+with checksummed turn updates appended. Each update is synced before the turn
+is reported saved, and a restart restores the exact saved state. The first
+conversion and observer interventions write a fresh checkpoint. An incomplete
+update at the end of the file is discarded on recovery.
+
+Existing JSON saves open automatically. To read a large save with a JSON tool,
+export a copy while the village is paused:
+
+```bash
+SOCIETY_SAVE_PATH=data/society.json cargo run -p society --release --   --headless --export-save data/society-export.json
+```
+
+The journal and diagnostics beside the save remain independent records.
+
 ## What you are looking at
 
 The header is the village: day, turn, season, the era it is living through, the
@@ -106,7 +124,7 @@ is where the code stops looking like a black box.
 ![Fast forward at 100x: turns commit as fast as the disk allows while the window keeps redrawing](docs/media/speed.gif)
 
 The dial goes to 100×, but the village will not go faster than its disk: each
-committed turn rewrites the save and flushes it. That is the real ceiling, and the
+committed turn syncs its saved state, journal and diagnostics. That is the real ceiling, and the
 [Performance](#performance) section has the numbers.
 
 ## Things to try (in five minutes)
@@ -332,7 +350,7 @@ say what is provable, and what is merely retained.
 
 ## Performance
 
-Measured on this machine, release profile, deterministic seed-7 fixture at turn 233
+Historical baseline on this machine, release profile, deterministic seed-7 fixture at turn 233
 (`tools/bench.sh`, 1,000 iterations per path):
 
 | path | p50 | p99 | what it is |
@@ -343,13 +361,12 @@ Measured on this machine, release profile, deterministic seed-7 fixture at turn 
 | `durable_load` | 3.3 ms | 4.8 ms | the village read back at startup |
 | `observer_snapshot` | 0.087 ms | 0.155 ms | `/state`'s payload |
 
-**A turn is 1% thinking and 99% making the thinking survive.** The engine is
-0.21 ms; the rest is four durable writes — the save, the journal row and two audit
-rows — each flushed before the turn is reported. On macOS `sync_all` is
-`F_FULLFSYNC`, which measures ~3.7 ms per call on this disk, so the flushes bound
-playback, not the simulation. `engine_turn` and `observer_snapshot` stay flat after
-3,000 turns and 35,885 events; the save grows linearly with recorded history (432
-bytes per event), so fast-forwarding a very old village is slower than a young one.
+The baseline's committed turn included the save, one journal row and two audit
+rows. On macOS, `sync_all` uses `F_FULLFSYNC`, and its latency affects playback
+regardless of how fast the simulation runs. Large saves now append state
+changes after their initial checkpoint, so a routine turn writes new records
+and changed state without serializing prior history. The portable JSON export
+still includes the complete world.
 
 ```bash
 cargo test --workspace                 # offline, no models

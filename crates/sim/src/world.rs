@@ -706,7 +706,7 @@ pub struct Agent {
     #[serde(default)]
     pub beliefs: Vec<Belief>,
     #[serde(default)]
-    pub facts: Vec<Fact>,
+    pub facts: crate::History<Fact>,
     #[serde(default)]
     pub reflection_poignancy: f32,
     /// Memories the cap has evicted, counted so belief loss is measurable.
@@ -753,6 +753,30 @@ fn relax(value: f32, baseline: f32, rate: f32) -> f32 {
 }
 
 impl Agent {
+    #[must_use]
+    pub fn current_floats_are_finite(&self) -> bool {
+        [
+            self.standing,
+            self.stress,
+            self.hope,
+            self.devotion,
+            self.opinion,
+            self.reflection_poignancy,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+            && self.trust.iter().all(|(_, trust)| trust.is_finite())
+            && self.relations.iter().all(|r| {
+                [r.affinity, r.respect, r.grudge, r.credibility]
+                    .into_iter()
+                    .all(f32::is_finite)
+            })
+            && self
+                .memories
+                .iter()
+                .all(|m| m.salience.is_finite() && m.valence.is_finite())
+    }
+
     /// Copy the current agent for the desktop observer without the archived
     /// facts. The inspector reads fact pages directly from the live world.
     #[must_use]
@@ -795,7 +819,7 @@ impl Agent {
             partner: self.partner.clone(),
             relations: self.relations.clone(),
             beliefs: self.beliefs.clone(),
-            facts: Vec::new(),
+            facts: crate::History::default(),
             reflection_poignancy: self.reflection_poignancy,
             evicted_memories: self.evicted_memories,
             line_ledger: self.line_ledger.clone(),
@@ -901,7 +925,7 @@ impl Agent {
             partner: None,
             relations,
             beliefs: Vec::new(),
-            facts: Vec::new(),
+            facts: crate::History::default(),
             reflection_poignancy: 0.0,
             evicted_memories: 0,
             line_ledger: Vec::new(),
@@ -1014,6 +1038,20 @@ impl Agent {
         }
     }
 
+    // In a normal turn only live facts can change. A cold or out-of-date
+    // cache is handled here exactly as record_fact handles it.
+    pub(crate) fn live_fact_offsets(&self, turn: u64) -> Vec<usize> {
+        if self.cached_facts_len == Some(self.facts.len()) && self.cached_facts_tick <= turn {
+            self.live_fact_indices.clone()
+        } else {
+            self.facts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, fact)| fact.live(turn).then_some(index))
+                .collect()
+        }
+    }
+
     pub(crate) fn warm_fact_cache(&mut self, tick: u64) {
         self.live_fact_indices.clear();
         for (idx, f) in self.facts.iter().enumerate() {
@@ -1052,8 +1090,8 @@ impl Agent {
         let id = new_idx as u64 + 1;
         self.facts.push(Fact {
             id,
-            subject,
-            text,
+            subject: subject.into(),
+            text: text.into(),
             valid_at: tick,
             invalid_at: None,
             expired_at: None,
@@ -1355,11 +1393,11 @@ pub enum EventKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub turn: u64,
-    pub actor: String,
+    pub actor: crate::HistoryText,
     pub place: Place,
     pub kind: EventKind,
-    pub action: String,
-    pub text: String,
+    pub action: crate::HistoryText,
+    pub text: crate::HistoryText,
     /// Actual spoken words (`true`) vs narrator/system prose (`false`).
     /// Only spoken lines enter conversation history
     /// (`recent_place_dialogue`): deaths, births, foundings, halts,
@@ -1369,7 +1407,7 @@ pub struct Event {
     #[serde(default)]
     pub spoken: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub social: Option<String>,
+    pub social: Option<crate::HistoryText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intensity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1395,7 +1433,7 @@ pub struct World {
     pub buildings: crate::Settlement,
     #[serde(default)]
     pub town: crate::Town,
-    pub events: Vec<Event>,
+    pub events: crate::History<Event>,
     /// Weather multiplier for harvest this day.
     pub weather: f32,
     #[serde(default = "default_weather_kind")]
@@ -1578,7 +1616,7 @@ impl World {
             places,
             buildings: crate::Settlement::default(),
             town: crate::Town::default(),
-            events: Vec::new(),
+            events: crate::History::default(),
             weather: 1.0,
             weather_kind: WeatherKind::Clear,
             temperature_c: 14,
@@ -1802,11 +1840,11 @@ impl World {
         for (name, place) in died {
             self.push_event(Event {
                 turn,
-                actor: name.clone(),
+                actor: name.clone().into(),
                 place,
                 kind: EventKind::Death,
                 action: "death".into(),
-                text: format!("{name} died of hunger."),
+                text: format!("{name} died of hunger.").into(),
                 spoken: false,
                 social: None,
                 intensity: Some(4.0),
@@ -1844,13 +1882,13 @@ impl World {
                             .iter()
                             .rposition(|e| e.turn < pr.made_turn)
                             .map_or(0, |i| i + 1);
-                        let window = &self.events[start..];
+                        let window = start..self.events.len();
                         let keeper = a.name.as_str();
-                        let reachable = window.iter().any(|e| {
+                        let reachable = self.events.range(window.clone()).any(|e| {
                             e.turn >= pr.made_turn
                                 && e.turn <= turn
                                 && e.actor == pr.to
-                                && window.iter().any(|k| {
+                                && self.events.range(window.clone()).any(|k| {
                                     k.turn == e.turn && k.actor == keeper && k.place == e.place
                                 })
                         });
@@ -2070,11 +2108,11 @@ impl World {
         self.place_state_mut(Place::Granary).food -= BIRTH_COST;
         self.push_event(Event {
             turn,
-            actor: name.clone(),
+            actor: name.clone().into(),
             place,
             kind: EventKind::Birth,
             action: "birth".into(),
-            text: format!("{name} was born to {mother} and {father}."),
+            text: format!("{name} was born to {mother} and {father}.").into(),
             spoken: false,
             social: None,
             intensity: Some(3.5),
@@ -2110,7 +2148,7 @@ impl World {
             place: Place::Granary,
             kind: EventKind::System,
             action: "halt".into(),
-            text: reason,
+            text: reason.into(),
             spoken: false,
             social: None,
             intensity: None,
@@ -2305,7 +2343,7 @@ mod tests {
                     place: Place::Hut,
                     kind: EventKind::Rest,
                     action: "rest".into(),
-                    text: String::new(),
+                    text: String::new().into(),
                     spoken: false,
                     social: None,
                     intensity: None,

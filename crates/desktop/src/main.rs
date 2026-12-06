@@ -50,6 +50,9 @@ struct Args {
     /// Maximum number of turns in a headless growth batch.
     #[arg(long, default_value_t = 150_000, requires = "grow_until")]
     turn_limit: u64,
+    /// Write a portable JSON copy of the current save and exit.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["reset", "warmup", "grow_until"])]
+    export_save: Option<std::path::PathBuf>,
     /// Open on this view: world, council, feed, or inspector.
     #[arg(long, default_value = "world")]
     view: String,
@@ -138,8 +141,32 @@ fn grow_until(
     Ok(())
 }
 
+fn export_save(destination: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use society_server::persistence;
+    if destination.try_exists()? {
+        return Err(format!(
+            "export destination already exists: {}",
+            destination.display()
+        )
+        .into());
+    }
+    let source = persistence::save_path();
+    let world =
+        persistence::load(&source)?.ok_or_else(|| format!("no village at {}", source.display()))?;
+    persistence::save(&world, destination)?;
+    println!("Exported turn {} to {}", world.turn, destination.display());
+    Ok(())
+}
+
 fn main() {
     let args = Args::parse();
+    if let Some(destination) = &args.export_save {
+        if let Err(error) = export_save(destination) {
+            eprintln!("save export failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let [population, buildings] = args.grow_until.as_slice() {
         if let Err(error) = grow_until(&args, *population, *buildings) {
             eprintln!("growth run failed: {error}");

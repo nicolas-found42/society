@@ -1122,11 +1122,11 @@ fn apply_resolved(
             if complete {
                 w.push_event(Event {
                     turn,
-                    actor: actor.to_owned(),
+                    actor: actor.into(),
                     place: district,
                     kind: EventKind::Construction,
                     action: "construction_complete".into(),
-                    text: note.clone(),
+                    text: note.clone().into(),
                     spoken: false,
                     social: None,
                     intensity: None,
@@ -1432,15 +1432,15 @@ fn apply_resolved(
 
         w.push_event(Event {
             turn,
-            actor: actor.to_owned(),
+            actor: actor.into(),
             place,
             kind,
-            action: intent.action.clone(),
-            text: speech.to_owned(),
+            action: intent.action.clone().into(),
+            text: speech.into(),
             // Spoken iff the villager said words (ticket #4): silent harvests
             // and chores record an empty chronicle line, never dialogue.
             spoken: !speech.trim().is_empty(),
-            social: Some(social.id().to_owned()),
+            social: Some(social.id().into()),
             intensity,
             grounded: Some(grounded),
             divine: false,
@@ -1463,11 +1463,11 @@ fn apply_resolved(
     } else {
         w.push_event(Event {
             turn,
-            actor: actor.to_owned(),
+            actor: actor.into(),
             place: w.agent(actor).map_or(Place::Granary, |a| a.place),
             kind: EventKind::Confusion,
-            action: intent.action.clone(),
-            text: note.clone().unwrap_or_else(|| "confused".into()),
+            action: intent.action.clone().into(),
+            text: note.clone().unwrap_or_else(|| "confused".into()).into(),
             // Rejections explain the world; the villager said nothing.
             spoken: false,
             social: None,
@@ -1699,11 +1699,11 @@ mod tests {
         let place = w.agent(name).map_or(Place::Granary, |a| a.place);
         w.push_event(Event {
             turn,
-            actor: name.to_owned(),
+            actor: name.into(),
             place,
             kind: EventKind::System,
-            action: action.to_owned(),
-            text: String::new(),
+            action: action.into(),
+            text: "".into(),
             spoken: false,
             social: None,
             intensity: None,

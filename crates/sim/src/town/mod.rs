@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod delta;
+
 use crate::{Event, EventKind, Place, World};
 
 const YEAR_TURNS: u64 = 12 * 12;
@@ -489,8 +491,8 @@ pub struct Town {
     next_resident: u64,
     year: u64,
     totals: Census,
-    rain_sum: u32,
-    rain_days: u8,
+    pub(crate) rain_sum: u32,
+    pub(crate) rain_days: u8,
 }
 
 impl Town {
@@ -693,7 +695,7 @@ impl World {
             place: Place::Hut,
             kind: EventKind::System,
             action: "ward_census".into(),
-            text: narrative,
+            text: narrative.into(),
             spoken: false,
             social: None,
             intensity: None,

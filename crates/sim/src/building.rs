@@ -88,7 +88,7 @@ impl Settlement {
         self.0.iter().flatten()
     }
 
-    const fn at_mut(&mut self, district: Place) -> &mut Vec<Building> {
+    pub(crate) const fn at_mut(&mut self, district: Place) -> &mut Vec<Building> {
         &mut self.0[district.ring_index()]
     }
 

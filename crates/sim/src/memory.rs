@@ -154,8 +154,8 @@ impl Belief {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fact {
     pub id: u64,
-    pub subject: String,
-    pub text: String,
+    pub subject: crate::HistoryText,
+    pub text: crate::HistoryText,
     pub valid_at: u64,
     pub invalid_at: Option<u64>,
     pub expired_at: Option<u64>,

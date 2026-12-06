@@ -3666,6 +3666,7 @@ name = "society-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "crc32fast",
  "reqwest",
  "serde",
  "serde_json",

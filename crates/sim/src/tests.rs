@@ -776,11 +776,11 @@ fn broken_promise_becomes_a_scar() {
         for actor in [&who, &to] {
             w.events.push(crate::world::Event {
                 turn: t,
-                actor: actor.clone(),
+                actor: actor.clone().into(),
                 place: Place::Market,
                 kind: EventKind::Move,
                 action: "go:market".into(),
-                text: String::new(),
+                text: String::new().into(),
                 spoken: false,
                 social: None,
                 intensity: None,
@@ -1045,7 +1045,7 @@ fn pair_world(seed: u64) -> World {
         places,
         buildings: crate::Settlement::default(),
         town: crate::Town::default(),
-        events: Vec::new(),
+        events: crate::History::default(),
         weather: 1.0,
         weather_kind: crate::world::WeatherKind::Clear,
         temperature_c: 14,
