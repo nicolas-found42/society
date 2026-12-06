@@ -132,16 +132,10 @@ impl<'a> ListPatch<'a> {
         }
     }
 
-    pub(crate) fn matches(&self, previous: &Agent, state: &Agent) -> bool {
-        state.memories.is_empty()
-            && state.relations.is_empty()
-            && state.beliefs.is_empty()
-            && state.trust.is_empty()
-            && state.line_ledger.is_empty()
-            && self
-                .memories
-                .as_ref()
-                .is_none_or(|edit| edit.valid(previous.memories.len()))
+    pub(crate) fn matches(&self, previous: &Agent) -> bool {
+        self.memories
+            .as_ref()
+            .is_none_or(|edit| edit.valid(previous.memories.len()))
             && self
                 .relations
                 .as_ref()

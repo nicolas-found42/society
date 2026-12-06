@@ -625,6 +625,7 @@ pub struct RelationDetail {
     pub credibility: f32,
 }
 
+// Declaration order also defines the positional agent state written by save_delta.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub name: String,
@@ -757,16 +758,7 @@ fn relax(value: f32, baseline: f32, rate: f32) -> f32 {
 impl Agent {
     #[must_use]
     pub fn current_floats_are_finite(&self) -> bool {
-        [
-            self.standing,
-            self.stress,
-            self.hope,
-            self.devotion,
-            self.opinion,
-            self.reflection_poignancy,
-        ]
-        .into_iter()
-        .all(f32::is_finite)
+        self.scalar_floats_are_finite()
             && self.trust.iter().all(|(_, trust)| trust.is_finite())
             && self.relations.iter().all(|r| {
                 [r.affinity, r.respect, r.grudge, r.credibility]
@@ -777,6 +769,19 @@ impl Agent {
                 .memories
                 .iter()
                 .all(|m| m.salience.is_finite() && m.valence.is_finite())
+    }
+
+    pub(crate) fn scalar_floats_are_finite(&self) -> bool {
+        [
+            self.standing,
+            self.stress,
+            self.hope,
+            self.devotion,
+            self.opinion,
+            self.reflection_poignancy,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
     }
 
     /// Copy the current agent for the desktop observer without the archived

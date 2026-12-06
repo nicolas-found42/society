@@ -3,7 +3,8 @@
 
 use std::borrow::Cow;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::agent_lists::{AgentLists, ListPatch};
 use crate::town::delta::{CensusAnchor, CensusUpdate};
@@ -112,8 +113,94 @@ impl TurnSaveBaseline {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AgentPatch<'a> {
-    state: Agent,
+    #[serde(serialize_with = "serialize_agent_patch_state")]
+    state: Cow<'a, Agent>,
     lists: ListPatch<'a>,
+}
+
+#[expect(
+    clippy::ptr_arg,
+    reason = "Serde passes the field by reference and its ownership indicates how it was created"
+)]
+fn serialize_agent_patch_state<S: Serializer>(
+    state: &Cow<'_, Agent>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let Cow::Borrowed(agent) = state else {
+        return state.serialize(serializer);
+    };
+
+    // Agent's derived deserializer accepts fields in declaration order.
+    // Lists and historical facts travel separately in AgentUpdate.
+    let empty: [(); 0] = [];
+    let mut row = serializer.serialize_tuple(41)?;
+    row.serialize_element(&agent.name)?;
+    row.serialize_element(&agent.persona)?;
+    row.serialize_element(&agent.place)?;
+    row.serialize_element(&agent.food)?;
+    row.serialize_element(&agent.hunger)?;
+    row.serialize_element(&agent.starving_turns)?;
+    row.serialize_element(&agent.standing)?;
+    row.serialize_element(&agent.alive)?;
+    row.serialize_element(&empty)?; // trust
+    row.serialize_element(&empty)?; // memories
+    row.serialize_element(&agent.promise)?;
+    row.serialize_element(&agent.born_turn)?;
+    row.serialize_element(&agent.generation)?;
+    row.serialize_element(&agent.parents)?;
+    row.serialize_element(&agent.water)?;
+    row.serialize_element(&agent.wood)?;
+    row.serialize_element(&agent.herbs)?;
+    row.serialize_element(&agent.tools)?;
+    row.serialize_element(&agent.coin)?;
+    row.serialize_element(&agent.thirst)?;
+    row.serialize_element(&agent.energy)?;
+    row.serialize_element(&agent.warmth)?;
+    row.serialize_element(&agent.health)?;
+    row.serialize_element(&agent.ailment)?;
+    row.serialize_element(&agent.role)?;
+    row.serialize_element(&agent.skills)?;
+    row.serialize_element(&agent.mood)?;
+    row.serialize_element(&agent.stress)?;
+    row.serialize_element(&agent.hope)?;
+    row.serialize_element(&agent.devotion)?;
+    row.serialize_element(&agent.current_goal)?;
+    row.serialize_element(&agent.explicit_goal)?;
+    row.serialize_element(&agent.motive)?;
+    row.serialize_element(&agent.opinion)?;
+    row.serialize_element(&agent.partner)?;
+    row.serialize_element(&empty)?; // relations
+    row.serialize_element(&empty)?; // beliefs
+    row.serialize_element(&empty)?; // facts
+    row.serialize_element(&agent.reflection_poignancy)?;
+    row.serialize_element(&agent.evicted_memories)?;
+    row.serialize_element(&empty)?; // line ledger
+    row.end()
+}
+
+impl AgentPatch<'_> {
+    fn matches(&self, old: &Agent) -> bool {
+        self.lists.matches(old)
+            && match &self.state {
+                Cow::Borrowed(_) => true,
+                Cow::Owned(state) => {
+                    state.facts.is_empty()
+                        && state.memories.is_empty()
+                        && state.relations.is_empty()
+                        && state.beliefs.is_empty()
+                        && state.trust.is_empty()
+                        && state.line_ledger.is_empty()
+                },
+            }
+    }
+
+    fn finite(&self) -> bool {
+        let state_is_finite = match &self.state {
+            Cow::Borrowed(agent) => agent.scalar_floats_are_finite(),
+            Cow::Owned(agent) => agent.current_floats_are_finite(),
+        };
+        state_is_finite && self.lists.finite()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -154,7 +241,7 @@ impl<'a> AgentUpdate<'a> {
                 (
                     None,
                     Some(Box::new(AgentPatch {
-                        state: agent.save_copy(),
+                        state: Cow::Borrowed(agent),
                         lists: ListPatch::between(baseline, agent),
                     })),
                 )
@@ -174,18 +261,15 @@ impl<'a> AgentUpdate<'a> {
     }
 
     fn matches(&self, old: Option<&Agent>) -> bool {
-        let state = match (&self.state, &self.patch) {
-            (Some(state), None) => state,
-            (None, Some(patch))
-                if old.is_some_and(|agent| patch.lists.matches(agent, &patch.state)) =>
-            {
-                &patch.state
+        let name = match (&self.state, &self.patch) {
+            (Some(state), None) if state.facts.is_empty() => &state.name,
+            (None, Some(patch)) if old.is_some_and(|agent| patch.matches(agent)) => {
+                &patch.state.name
             },
             _ => return false,
         };
-        old.is_none_or(|agent| agent.name == state.name)
+        old.is_none_or(|agent| &agent.name == name)
             && old.map_or(0, |agent| agent.facts.len()) == self.prior_facts
-            && state.facts.is_empty()
             && self
                 .invalidations
                 .iter()
@@ -196,17 +280,18 @@ impl<'a> AgentUpdate<'a> {
         self.state
             .as_ref()
             .is_none_or(|state| state.current_floats_are_finite())
-            && self
-                .patch
-                .as_ref()
-                .is_none_or(|patch| patch.state.current_floats_are_finite() && patch.lists.finite())
+            && self.patch.as_ref().is_none_or(|patch| patch.finite())
             && self.new_facts.iter().all(|f| f.confidence.is_finite())
     }
 
     fn apply(self, index: usize, agents: &mut Vec<Agent>) {
         let mut old = agents.get_mut(index);
         let mut agent = if let Some(patch) = self.patch {
-            let AgentPatch { mut state, lists } = *patch;
+            let AgentPatch { state, lists } = *patch;
+            let mut state = match state {
+                Cow::Borrowed(agent) => agent.save_copy(),
+                Cow::Owned(agent) => agent,
+            };
             lists.apply(
                 old.as_mut().expect("verified agent patch predecessor"),
                 &mut state,
@@ -490,9 +575,12 @@ mod tests {
         after.agents.push(child);
 
         let delta = TurnDelta::with_baseline(&anchor, &after, Some(&baseline)).unwrap();
+        let patch = delta.agents[0].patch.as_ref().unwrap();
+        assert!(matches!(patch.state, Cow::Borrowed(_)));
         let encoded = serde_json::to_vec(&delta).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(json["agents"][0].get("state").is_none());
+        assert!(json["agents"][0]["patch"]["state"].is_array());
         assert_eq!(
             json["agents"][after.agents.len() - 1]["state"]["memories"]
                 .as_array()
@@ -501,7 +589,7 @@ mod tests {
             4
         );
 
-        let mut malformed = json;
+        let mut malformed = json.clone();
         malformed["agents"][0]["patch"]["lists"]["memories"]["remove"] = u64::MAX.into();
         let original = serde_json::to_vec(&previous).unwrap();
         assert!(serde_json::from_value::<TurnDelta<'static>>(malformed)
@@ -509,6 +597,41 @@ mod tests {
             .apply(&mut previous)
             .is_err());
         assert_eq!(serde_json::to_vec(&previous).unwrap(), original);
+
+        let mut malformed = json.clone();
+        malformed["agents"][0]["patch"]["state"][8] = serde_json::json!([["extra", 1.0]]);
+        assert!(serde_json::from_value::<TurnDelta<'static>>(malformed)
+            .unwrap()
+            .apply(&mut previous)
+            .is_err());
+        assert_eq!(serde_json::to_vec(&previous).unwrap(), original);
+
+        let mut legacy = json;
+        for update in legacy["agents"].as_array_mut().unwrap() {
+            if let Some(state) = update.get_mut("patch").and_then(|v| v.get_mut("state")) {
+                let agent: Agent = serde_json::from_value(state.take()).unwrap();
+                *state = serde_json::to_value(agent).unwrap();
+            }
+        }
+        let mut from_legacy = previous.clone();
+        serde_json::from_value::<TurnDelta<'static>>(legacy)
+            .unwrap()
+            .apply(&mut from_legacy)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&from_legacy).unwrap(),
+            serde_json::to_vec(&after).unwrap()
+        );
+
+        let mut direct = previous.clone();
+        TurnDelta::with_baseline(&anchor, &after, Some(&baseline))
+            .unwrap()
+            .apply(&mut direct)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&direct).unwrap(),
+            serde_json::to_vec(&after).unwrap()
+        );
 
         serde_json::from_slice::<TurnDelta<'static>>(&encoded)
             .unwrap()
@@ -528,6 +651,53 @@ mod tests {
             .unwrap()
             .iter()
             .all(|agent| agent["patch"]["lists"].as_object().unwrap().is_empty()));
+    }
+
+    #[test]
+    fn positional_agent_state_matches_the_named_projection() {
+        let mut world = World::founding(7);
+        let anchor = SaveAnchor::capture(&world);
+        let baseline = TurnSaveBaseline::capture(&world);
+        world.turn += 1;
+        let agent = &mut world.agents[0];
+        agent.food = 1;
+        agent.hunger = 2;
+        agent.starving_turns = 3;
+        agent.standing = -0.0;
+        agent.born_turn = 10;
+        agent.generation = 11;
+        agent.parents = vec!["first parent".into(), "second parent".into()];
+        agent.water = 12;
+        agent.wood = 13;
+        agent.herbs = 14;
+        agent.tools = 15;
+        agent.coin = 16;
+        agent.thirst = 17;
+        agent.energy = 18;
+        agent.warmth = 19;
+        agent.health = 20;
+        agent.stress = 20.125;
+        agent.hope = 21.25;
+        agent.devotion = 22.5;
+        agent.current_goal = "current".into();
+        agent.explicit_goal = Some("explicit".into());
+        agent.motive = Some("intent".into());
+        agent.opinion = 0.25;
+        agent.partner = Some("partner".into());
+        agent.reflection_poignancy = 23.75;
+        agent.evicted_memories = 24;
+        agent.record_fact("subject", "archived value", 1, 0.5);
+        let expected = serde_json::to_value(agent.save_copy()).unwrap();
+        let delta = TurnDelta::with_baseline(&anchor, &world, Some(&baseline)).unwrap();
+        let encoded = serde_json::to_value(delta).unwrap();
+        let row = &encoded["agents"][0]["patch"]["state"];
+        assert_eq!(
+            row.as_array().unwrap().len(),
+            expected.as_object().unwrap().len()
+        );
+        let decoded: Agent = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(decoded.standing.to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     }
 
     #[test]
