@@ -156,9 +156,154 @@ impl DenseFact {
     }
 }
 
+// Ten text bits, nine valid-offset bits and five bits for the time between
+// assertion and invalidation. The uncommon longer date pairs stay in a
+// sorted side table with their original dense offsets.
+const SHORT_VALID_BITS: u32 = 9;
+const SHORT_VALID_MASK: u16 = (1 << SHORT_VALID_BITS) - 1;
+const SHORT_END_SHIFT: u32 = DENSE_TEXT_BITS + SHORT_VALID_BITS;
+const SHORT_END_EXTERNAL: u16 = 31;
+const SHORT_END_OPEN: u16 = SHORT_END_EXTERNAL - 1;
+const _: () = assert!(SHORT_END_SHIFT + 5 == 24 && BLOCK <= 1 << DENSE_TEXT_BITS);
+
+#[derive(Clone, Copy, Debug)]
+struct ShortFact([u8; 3]);
+
+impl ShortFact {
+    fn pack(fact: DenseFact) -> Option<Self> {
+        let (valid, invalid) = fact.offsets();
+        if valid > SHORT_VALID_MASK {
+            return None;
+        }
+        let delay = match invalid {
+            EXTENDED => SHORT_END_OPEN,
+            invalid => invalid
+                .checked_sub(valid)
+                .filter(|&delay| delay < SHORT_END_OPEN)?,
+        };
+        Some(Self::with_dates(fact, valid, delay))
+    }
+
+    const fn with_dates(fact: DenseFact, valid: u16, delay: u16) -> Self {
+        let row = (fact.0 & DENSE_TEXT_MASK)
+            | ((valid as u32) << DENSE_TEXT_BITS)
+            | ((delay as u32) << SHORT_END_SHIFT);
+        let [low, mid, high, _] = row.to_le_bytes();
+        Self([low, mid, high])
+    }
+
+    const fn word(self) -> u32 {
+        let [low, mid, high] = self.0;
+        u32::from_le_bytes([low, mid, high, 0])
+    }
+
+    const fn has_external_dates(self) -> bool {
+        self.word() >> SHORT_END_SHIFT == SHORT_END_EXTERNAL as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DateException(u32);
+
+impl DateException {
+    const fn new(index: usize, original: DenseFact) -> Self {
+        // The dense word's text field has enough room for the block index.
+        Self((original.0 & !DENSE_TEXT_MASK) | index as u32)
+    }
+
+    const fn index(self) -> usize {
+        (self.0 & DENSE_TEXT_MASK) as usize
+    }
+
+    const fn with_text(self, text: u32) -> DenseFact {
+        DenseFact((self.0 & !DENSE_TEXT_MASK) | text)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DenseRows {
+    Short {
+        rows: Box<[ShortFact; BLOCK]>,
+        exceptions: Box<[DateException]>,
+    },
+    Full(Box<[DenseFact]>),
+}
+
+impl DenseRows {
+    fn seal(full: Vec<DenseFact>) -> Self {
+        let mut short = Vec::with_capacity(full.len());
+        let mut exceptions = Vec::new();
+        let room = full.len() * (size_of::<DenseFact>() - size_of::<ShortFact>());
+        for (index, &row) in full.iter().enumerate() {
+            short.push(if let Some(row) = ShortFact::pack(row) {
+                row
+            } else {
+                exceptions.push(DateException::new(index, row));
+                if exceptions.len() * size_of::<DateException>() >= room {
+                    return Self::Full(full.into_boxed_slice());
+                }
+                ShortFact::with_dates(row, 0, SHORT_END_EXTERNAL)
+            });
+        }
+        Self::Short {
+            rows: short
+                .into_boxed_slice()
+                .try_into()
+                .expect("a sealed block contains the full row count"),
+            exceptions: exceptions.into_boxed_slice(),
+        }
+    }
+
+    fn get(&self, index: usize) -> DenseFact {
+        match self {
+            Self::Full(rows) => rows[index],
+            Self::Short { rows, exceptions } => {
+                let word = rows[index].word();
+                let text = word & DENSE_TEXT_MASK;
+                let delay = (word >> SHORT_END_SHIFT) as u16;
+                if delay == SHORT_END_EXTERNAL {
+                    let slot = exceptions
+                        .binary_search_by_key(&index, |exception| exception.index())
+                        .expect("each short fact with external dates has an entry");
+                    return exceptions[slot].with_text(text);
+                }
+                let valid = ((word >> DENSE_TEXT_BITS) as u16) & SHORT_VALID_MASK;
+                let invalid = if delay == SHORT_END_OPEN {
+                    DENSE_INVALID_ESCAPE
+                } else {
+                    valid + delay
+                };
+                DenseFact(
+                    text | (u32::from(valid) << DENSE_TEXT_BITS)
+                        | (u32::from(invalid) << DENSE_INVALID_SHIFT),
+                )
+            },
+        }
+    }
+
+    fn replace(&mut self, index: usize, row: DenseFact) {
+        match self {
+            Self::Full(rows) => rows[index] = row,
+            Self::Short { rows, .. } => {
+                if !rows[index].has_external_dates() {
+                    if let Some(short) = ShortFact::pack(row) {
+                        rows[index] = short;
+                        return;
+                    }
+                }
+                // A late exception is uncommon in a sealed block. Widen
+                // once so future edits don't have to maintain the side table.
+                let mut full: Box<[_]> = (0..rows.len()).map(|i| self.get(i)).collect();
+                full[index] = row;
+                *self = Self::Full(full);
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DenseFactBlock {
-    rows: Box<[DenseFact]>,
+    rows: DenseRows,
     subjects: Box<[u8; BLOCK / 2]>,
     subject_symbols: Box<[u16]>,
 }
@@ -182,7 +327,7 @@ impl DenseFactBlock {
             subjects[index / 2] |= *symbol << (4 * (index % 2));
         }
         Some(Self {
-            rows: rows.into_boxed_slice(),
+            rows: DenseRows::seal(rows),
             subjects,
             subject_symbols: subject_symbols.into_boxed_slice(),
         })
@@ -194,7 +339,7 @@ impl DenseFactBlock {
     }
 
     fn at(&self, offset: usize) -> PackedFact {
-        let row = self.rows[offset];
+        let row = self.rows.get(offset);
         let (valid_at, invalid_at) = row.offsets();
         PackedFact {
             subject: self.subject(offset),
@@ -245,7 +390,7 @@ impl FactBlock {
             Self::Dense(block) => {
                 debug_assert_eq!(block.subject(index), fact.subject);
                 if let Some(row) = DenseFact::pack(fact) {
-                    block.rows[index] = row;
+                    block.rows.replace(index, row);
                 } else {
                     let mut rows: Vec<_> = (0..BLOCK).map(|offset| block.at(offset)).collect();
                     rows[index] = fact;
@@ -323,7 +468,7 @@ impl FactHistory {
     fn dates_at(&self, index: usize) -> Dates {
         let offset = index % BLOCK;
         let offsets = match self.sealed.get(index / BLOCK) {
-            Some(FactBlock::Dense(block)) => block.rows[offset].offsets(),
+            Some(FactBlock::Dense(block)) => block.rows.get(offset).offsets(),
             Some(block) => block.at(offset).offsets(),
             None => self.active[offset].offsets(),
         };
@@ -840,6 +985,63 @@ mod tests {
         original[BLOCK + 1].invalid_at = wide_date;
         assert!(matches!(history.sealed[1], FactBlock::Wide(_)));
         assert_history(&history, &original);
+    }
+
+    #[test]
+    fn short_fact_rows_keep_sparse_extreme_dates_and_widen_on_edit() {
+        assert_eq!(size_of::<ShortFact>(), 3);
+        assert_eq!(size_of::<DateException>(), 4);
+        let pack = |valid_at, invalid_at| {
+            DenseFact::pack(PackedFact {
+                subject: 0,
+                text: DENSE_TEXT_MASK as u16,
+                valid_at,
+                invalid_at,
+            })
+            .unwrap()
+        };
+        let common = pack(SHORT_VALID_MASK, SHORT_VALID_MASK + SHORT_END_OPEN - 1);
+        let mut original = vec![common; BLOCK];
+        original[0] = pack(SHORT_VALID_MASK, EXTENDED);
+        original[1] = pack(5, 4);
+        original[17] = pack(2, 2 + SHORT_END_OPEN);
+        original[32] = pack(EXTENDED, EXTENDED);
+        original[BLOCK - 1] = pack(DENSE_VALID_ESCAPE - 1, DENSE_INVALID_ESCAPE - 1);
+        let mut stored = DenseRows::seal(original.clone());
+        let DenseRows::Short { exceptions, .. } = &stored else {
+            panic!("only four dates need to be stored separately");
+        };
+        assert!(exceptions
+            .iter()
+            .map(|entry| entry.index())
+            .eq([1, 17, 32, BLOCK - 1]));
+        for (index, row) in original.iter().enumerate() {
+            assert_eq!(stored.get(index).0, row.0);
+        }
+
+        original[2] = pack(0, 0);
+        stored.replace(2, original[2]);
+        assert!(matches!(stored, DenseRows::Short { .. }));
+        original[2] = pack(0, DENSE_INVALID_ESCAPE - 1);
+        stored.replace(2, original[2]);
+        assert!(matches!(stored, DenseRows::Full(_)));
+        for (index, row) in original.iter().enumerate() {
+            assert_eq!(stored.get(index).0, row.0);
+        }
+    }
+
+    #[test]
+    fn short_fact_blocks_only_keep_exception_tables_that_save_space() {
+        let mut full = vec![DenseFact(0); BLOCK];
+        let exception = DenseFact(u32::from(DENSE_VALID_ESCAPE - 1) << DENSE_TEXT_BITS);
+        let limit = BLOCK / size_of::<DateException>();
+        full[..limit - 1].fill(exception);
+        assert!(matches!(
+            DenseRows::seal(full.clone()),
+            DenseRows::Short { .. }
+        ));
+        full[limit - 1] = exception;
+        assert!(matches!(DenseRows::seal(full), DenseRows::Full(_)));
     }
 
     #[test]
