@@ -16,11 +16,16 @@
 //!
 //! Both are served back through `/log` (durable records) and `/diagnostics`.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
 
 use crate::telemetry::Context;
+
+mod growth;
+
+pub use growth::{journal_growth, JournalGrowth};
 
 // Share the append buffer under the same lock that orders reads and writes.
 static FILE_LOCK: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -492,26 +497,48 @@ fn scan<T: serde::de::DeserializeOwned>(
     limit: usize,
     include: impl Fn(&T) -> bool,
 ) -> Evidence<T> {
-    let Retained {
-        entries,
-        reads,
-        truncated,
-    } = scan_retained(head, limit, include);
+    let Retained { tail, reads } = scan_retained(head, limit, include);
     Evidence {
-        entries: entries.into_iter().map(|(entry, _)| entry).collect(),
+        entries: tail.entries.into_iter().map(|(entry, _)| entry).collect(),
         corrupt_lines: reads.corrupt_lines,
         read_errors: reads.read_errors,
         head_missing: reads.head_missing,
-        truncated,
+        truncated: tail.truncated,
         files_read: reads.files_read,
     }
 }
 
-/// A bounded tail before a caller materialises rows or summarises their turns.
 struct Retained<T> {
-    entries: std::collections::VecDeque<(T, usize)>,
+    tail: Tail<T>,
     reads: ReadStats,
+}
+
+/// A suffix bounded by both the number of entries and their original bytes.
+struct Tail<T> {
+    entries: VecDeque<(T, usize)>,
+    bytes: usize,
     truncated: bool,
+}
+
+impl<T> Tail<T> {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, entry: T, size: usize, limit: usize) {
+        self.bytes += size;
+        self.entries.push_back((entry, size));
+        while self.entries.len() > limit || self.bytes > MAX_RESULT_BYTES {
+            if let Some((_, size)) = self.entries.pop_front() {
+                self.bytes -= size;
+            }
+            self.truncated = true;
+        }
+    }
 }
 
 fn scan_retained<T: serde::de::DeserializeOwned>(
@@ -523,31 +550,18 @@ fn scan_retained<T: serde::de::DeserializeOwned>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let limit = limit.min(MAX_QUERY_ENTRIES);
-    let mut tail = std::collections::VecDeque::new();
-    let mut tail_bytes = 0;
-    let mut truncated = false;
-    let reads = read_segments(head, |bytes| {
-        match serde_json::from_slice::<T>(bytes) {
-            Ok(e) if include(&e) => {
-                tail_bytes += bytes.len();
-                tail.push_back((e, bytes.len()));
-                while tail.len() > limit || tail_bytes > MAX_RESULT_BYTES {
-                    if let Some((_, size)) = tail.pop_front() {
-                        tail_bytes -= size;
-                    }
-                    truncated = true;
-                }
-            },
-            Ok(_) => {},
-            Err(_) => return Line::Corrupt,
-        }
-        Line::Parsed
+    let mut tail = Tail::new();
+    let reads = read_segments(head, |file, line| {
+        read_lines(file, line, |bytes| {
+            match serde_json::from_slice::<T>(bytes) {
+                Ok(entry) if include(&entry) => tail.push(entry, bytes.len(), limit),
+                Ok(_) => {},
+                Err(_) => return Line::Corrupt,
+            }
+            Line::Parsed
+        })
     });
-    Retained {
-        entries: tail,
-        reads,
-        truncated,
-    }
+    Retained { tail, reads }
 }
 
 /// What [`read_segments`] saw of the store itself, separate from any rows it
@@ -568,13 +582,11 @@ enum Line {
     Corrupt,
 }
 
-/// Read the retained evidence stream `head` and its rotated segments, oldest
-/// first, handing every non-blank line to `on_line`.
-///
-/// A line over [`MAX_LINE_BYTES`] counts as corrupt and is discarded without
-/// buffering the rest of it. The line buffer is reused across lines: a scan of
-/// a long journal would otherwise allocate once per row.
-fn read_segments(head: &Path, mut on_line: impl FnMut(&[u8]) -> Line) -> ReadStats {
+/// Open the head and its rotated segments in retained order, oldest first.
+fn read_segments(
+    head: &Path,
+    mut read: impl FnMut(&fs::File, &mut Vec<u8>) -> ReadStats,
+) -> ReadStats {
     let mut stats = ReadStats::default();
     let parent = head
         .parent()
@@ -601,86 +613,53 @@ fn read_segments(head: &Path, mut on_line: impl FnMut(&[u8]) -> Line) -> ReadSta
             },
         };
         stats.files_read += 1;
-        let mut reader = std::io::BufReader::new(file);
-        loop {
-            line.clear();
-            match reader
-                .by_ref()
-                .take(MAX_LINE_BYTES + 1)
-                .read_until(b'\n', &mut line)
-            {
-                Ok(0) => break,
-                Err(_) => {
-                    stats.read_errors += 1;
-                    break;
-                },
-                Ok(_) => {},
-            }
-            if line.len() as u64 > MAX_LINE_BYTES {
-                stats.corrupt_lines += 1;
-                if line.last() != Some(&b'\n') && discard_line(&mut reader).is_err() {
-                    stats.read_errors += 1;
-                    break;
-                }
-                continue;
-            }
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            match on_line(&line) {
-                Line::Parsed => {},
-                Line::Corrupt => stats.corrupt_lines += 1,
-            }
-        }
+        let file_stats = read(&file, &mut line);
+        stats.read_errors += file_stats.read_errors;
+        stats.corrupt_lines += file_stats.corrupt_lines;
     }
     stats
 }
 
-/// What the retained journal looks like without materialising its rows.
-///
-/// `/health` reports growth, not history: it needs the count and the turn
-/// range of the retained window, not the recorded turns themselves. A journal
-/// row costs ~9 KB in this village, five times the whole save, so building the
-/// typed records to read two numbers off them made one health poll the most
-/// expensive read in the shell. Rows are validated as journal rows (the JSON of
-/// the line and its `turn`) and skipped otherwise; [`scan_journal`] remains the
-/// typed reader for callers that need the records.
-#[derive(Debug, Default)]
-pub struct JournalGrowth {
-    /// Rows retained inside the window.
-    pub turns: usize,
-    /// Lowest turn among them.
-    pub oldest_turn: Option<u64>,
-    pub truncated: bool,
-    pub corrupt_lines: usize,
-    pub read_errors: usize,
-    pub head_missing: bool,
-    pub files_read: usize,
-}
-
-/// The one field of a journal row that says where the window starts.
-#[derive(Deserialize)]
-struct JournalRowTurn {
-    turn: u64,
-}
-
-/// Summarise the retained journal window. See [`JournalGrowth`].
-#[must_use]
-pub fn journal_growth(save: &Path, limit: usize) -> JournalGrowth {
-    let Retained {
-        entries,
-        reads,
-        truncated,
-    } = scan_retained(&journal_path(save), limit, |_: &JournalRowTurn| true);
-    JournalGrowth {
-        turns: entries.len(),
-        oldest_turn: entries.iter().map(|(row, _)| row.turn).min(),
-        truncated,
-        corrupt_lines: reads.corrupt_lines,
-        read_errors: reads.read_errors,
-        head_missing: reads.head_missing,
-        files_read: reads.files_read,
+/// One line buffer serves every segment. Oversized lines count as corrupt
+/// without retaining the rest of the line.
+fn read_lines(
+    file: &fs::File,
+    line: &mut Vec<u8>,
+    mut on_line: impl FnMut(&[u8]) -> Line,
+) -> ReadStats {
+    let mut stats = ReadStats::default();
+    let mut reader = std::io::BufReader::new(file);
+    loop {
+        line.clear();
+        match reader
+            .by_ref()
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', line)
+        {
+            Ok(0) => break,
+            Err(_) => {
+                stats.read_errors += 1;
+                break;
+            },
+            Ok(_) => {},
+        }
+        if line.len() as u64 > MAX_LINE_BYTES {
+            stats.corrupt_lines += 1;
+            if line.last() != Some(&b'\n') && discard_line(&mut reader).is_err() {
+                stats.read_errors += 1;
+                break;
+            }
+            continue;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match on_line(line) {
+            Line::Parsed => {},
+            Line::Corrupt => stats.corrupt_lines += 1,
+        }
     }
+    stats
 }
 
 fn discard_line(reader: &mut impl std::io::BufRead) -> std::io::Result<()> {
@@ -1608,6 +1587,87 @@ mod tests {
             assert_eq!(growth.files_read, typed.files_read, "limit {limit}");
             assert_eq!(growth.corrupt_lines, typed.corrupt_lines, "limit {limit}");
         }
+    }
+
+    #[test]
+    fn journal_growth_rechecks_warm_segments_after_external_changes() {
+        use std::io::Write as _;
+
+        let dir = tmp("journal-growth-external");
+        let save = dir.join("v.json");
+        let head = journal_path(&save);
+        let archive = segment_path(&head, "journal", 1);
+        fs::write(&archive, b"{\"turn\":10}\n").unwrap();
+        fs::write(&head, b"{\"turn\":50}\n").unwrap();
+        let initial = journal_growth(&save, 100);
+        assert_eq!(initial.oldest_turn, Some(10));
+        assert_eq!(initial, journal_growth(&save, 100));
+
+        let modified = fs::metadata(&archive).unwrap().modified().unwrap();
+        let rewrite = fs::OpenOptions::new().write(true).open(&archive).unwrap();
+        (&rewrite).write_all(b"{\"turn\":70}\n").unwrap();
+        rewrite
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(journal_growth(&save, 100).oldest_turn, Some(50));
+
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, b"{\"turn\":20}\n").unwrap();
+        fs::rename(&replacement, &archive).unwrap();
+        assert_eq!(journal_growth(&save, 100).oldest_turn, Some(20));
+        fs::write(&head, b"{\"turn\":").unwrap();
+        let damaged = journal_growth(&save, 100);
+        assert_eq!((damaged.turns, damaged.corrupt_lines), (1, 1));
+
+        append_jsonl(&head, &json!({"turn": 80}), 1, "journal").unwrap();
+        let rotated = journal_growth(&save, 100);
+        assert_eq!(
+            (rotated.turns, rotated.corrupt_lines, rotated.files_read),
+            (2, 1, 3)
+        );
+        assert_eq!(rotated.oldest_turn, Some(20));
+        fs::remove_file(&head).unwrap();
+        let missing = journal_growth(&save, 100);
+        assert!(missing.head_missing);
+        assert_eq!(
+            (missing.turns, missing.corrupt_lines, missing.files_read),
+            (1, 1, 2)
+        );
+
+        fs::create_dir(&head).unwrap();
+        let unreadable = journal_growth(&save, 100);
+        assert!(unreadable.read_errors > 0);
+        assert!(!unreadable.head_missing);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_byte_clipping_cannot_bring_back_an_earlier_segment() {
+        use std::io::Write as _;
+
+        let dir = tmp("journal-growth-clipped-archive");
+        let save = dir.join("v.json");
+        let head = journal_path(&save);
+        fs::write(segment_path(&head, "journal", 1), b"{\"turn\":1}\n").unwrap();
+        let line = b"{\"turn\":5}";
+        let mut long_line = vec![b' '; usize::try_from(MAX_LINE_BYTES).unwrap()];
+        long_line[..line.len()].copy_from_slice(line);
+        *long_line.last_mut().unwrap() = b'\n';
+        let mut writer = fs::File::create(&head).unwrap();
+        for _ in 0..8 {
+            writer.write_all(&long_line).unwrap();
+        }
+        writer.write_all(b"{\"turn\":9}\n").unwrap();
+        drop(writer);
+
+        for limit in [100, 100, 2, 0] {
+            let growth = journal_growth(&save, limit);
+            assert_eq!(growth.turns, limit.min(8));
+            assert_eq!(growth.oldest_turn, (limit != 0).then_some(5));
+            assert!(growth.truncated);
+            assert_eq!((growth.corrupt_lines, growth.read_errors), (0, 0));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
