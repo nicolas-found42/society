@@ -1,7 +1,7 @@
 //! Wards are the city-scale simulation. Residents have stable identities; the
 //! annual census updates their age groups and assigns local labor in batches.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
@@ -309,8 +309,9 @@ impl Ward {
     }
 
     fn harvest(&mut self, workers: u32, capacity: Capacity, rain: u32) -> u32 {
-        let food_hands = (self.residents + 12).div_ceil(4).min(workers);
-        let water_hands = (self.residents + 12).div_ceil(20).min(workers - food_hands);
+        // Even a single household can divide its labor between the fields and water.
+        let water_hands = (self.residents + 12).div_ceil(20).min(workers / 2);
+        let food_hands = (self.residents + 12).div_ceil(4).min(workers - water_hands);
         let forestry = (workers / 8).min(workers - food_hands - water_hands);
         // Foundations include a spring and garden. Farms provide additional
         // land, and workforce and seasonal weather determine actual output.
@@ -548,6 +549,21 @@ fn allocate(next_id: &mut u64, size: u32, born: u64) -> Cohort {
     }
 }
 
+fn local_harvest(x: i32, y: i32, regional_yield: u32, season_seed: u64) -> u32 {
+    // Nearby farms share local growing conditions within each eight-ward area.
+    let area = |coordinate| (i64::from(coordinate) + 4).div_euclid(8) as u32;
+    let location = (u64::from(area(x)) << 32) | u64::from(area(y));
+    // Four of 128 outcomes are crop failures. The other outcomes put an
+    // ordinary harvest near its regional forecast, with a combined mean of 100%.
+    let draw = Rng::new(season_seed ^ location).range_u32(0, 127);
+    let local_yield = if draw < 4 {
+        62 + 5 * draw
+    } else {
+        86 + (draw - 4) / 4
+    };
+    regional_yield * local_yield / 100
+}
+
 /// Saved separately from the founding cast's social graph. The graph remains
 /// local to that cast; ward births do not allocate a matrix of strangers.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -639,6 +655,7 @@ impl Town {
     fn census(&mut self, rain: u32, turn: u64, seed: u64) -> Census {
         self.year = 100 + turn / YEAR_TURNS;
         let mut rng = Rng::new(seed ^ turn);
+        let season_seed = rng.clone().next_u64();
         let mut census = Census::default();
         let builders: Vec<_> = self
             .wards
@@ -650,7 +667,8 @@ impl Town {
                     capacity.crowded(ward.residents),
                     &mut rng,
                 );
-                ward.harvest(ward.workers(self.year), capacity, rain)
+                let yield_percent = local_harvest(ward.x, ward.y, rain, season_seed);
+                ward.harvest(ward.workers(self.year), capacity, yield_percent)
             })
             .collect();
         for i in 0..self.wards.len() {
@@ -676,12 +694,17 @@ impl Town {
                 ));
             }
         }
-        let occupied: HashSet<_> = self.wards.iter().map(|w| (w.x, w.y)).collect();
+        let occupied: HashMap<_, _> = self
+            .wards
+            .iter()
+            .enumerate()
+            .map(|(index, ward)| ((ward.x, ward.y), index))
+            .collect();
         let mut frontier = BTreeMap::new();
         for ward in &self.wards {
             for (dx, dy) in MAP_DIRECTIONS {
                 let plot = (ward.x + dx, ward.y + dy);
-                if !occupied.contains(&plot) {
+                if !occupied.contains_key(&plot) {
                     frontier.entry(plot).or_insert((ward.id, ward.gate));
                 }
             }
@@ -719,7 +742,7 @@ impl Town {
             new_wards.push(next);
         }
         self.wards.extend(new_wards);
-        census.arrivals = self.welcome_households(&mut rng);
+        self.welcome_households(&occupied, &mut census, &mut rng);
         self.totals.arrivals += census.arrivals;
         self.totals.births += census.births;
         self.totals.deaths += census.deaths;
@@ -791,6 +814,8 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -860,6 +885,28 @@ mod tests {
         assert_eq!((farm, town), (165, 120));
         assert_eq!(deliver(&mut farm, 100, &mut town, 200), 15);
         assert_eq!((farm, town), (150, 135));
+    }
+
+    #[test]
+    fn harvest_varies_by_area_within_the_same_growing_season() {
+        let mut years_with_local_variation = 0;
+        let mut severe_years = 0;
+        let mut total_yield = 0;
+        for year in 1..=512 {
+            let season_seed = Rng::new(7 ^ (year * YEAR_TURNS)).next_u64();
+            let center = local_harvest(0, 0, 100, season_seed);
+            let outer = local_harvest(-11, 12, 100, season_seed);
+            assert_eq!(center, local_harvest(-1, 1, 100, season_seed));
+            assert_eq!(outer, local_harvest(-10, 13, 100, season_seed));
+            assert!((62..=116).contains(&center) && (62..=116).contains(&outer));
+            assert_eq!(local_harvest(-12, 12, 0, season_seed), 0);
+            years_with_local_variation += usize::from(center != outer);
+            severe_years += usize::from(center < 80);
+            total_yield += center;
+        }
+        assert!(years_with_local_variation >= 470);
+        assert!((6..=32).contains(&severe_years));
+        assert!((99..=102).contains(&(total_yield / 512)));
     }
 
     #[test]

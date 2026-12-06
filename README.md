@@ -202,12 +202,16 @@ groups to an empty plot connected to the street network. They keep their
 resident IDs.
 
 Wards settle their economy and census once per game year. Harvest depends on
-the growing season's weather, available farmland and working-age residents.
-Wells and cisterns supply water. Road neighbors can share spare food and water
-in a shortage. Some young adults leave for work, especially after shortages.
-A limited number of households from the surrounding region can settle in wards connected to the
-village when there are beds and enough food and water to keep a reserve. The
-census counts their arrivals and departures separately from births, deaths,
+regional weather, local growing conditions, available farmland and working-age
+residents. An occasional local crop failure can leave one area short while
+another has food to spare.
+Wells and cisterns supply water. Road neighbors share food and water in a
+shortage while protecting their own reserves. Some young adults leave for work,
+especially after shortages. A limited number of households from the surrounding
+region can move into a connected ward with beds and enough supplies to keep a
+reserve. A ward with surplus grain and water can also help a household move
+into a vacant ward on the same road. The census counts arrivals and departures
+separately from births, deaths,
 and moves between wards. Construction is paid for with local timber and labor.
 Small wards build rowhouses, and denser wards add tenements. The named
 founders and their descendants keep their per-turn actions and relationships.
