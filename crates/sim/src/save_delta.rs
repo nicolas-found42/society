@@ -327,6 +327,43 @@ struct TownUpdate<'a> {
     census: Option<CensusUpdate<'a>>,
 }
 
+#[derive(Debug)]
+enum EventDelta<'a> {
+    Borrowed {
+        history: &'a EventHistory,
+        from: usize,
+    },
+    Owned(Vec<Event>),
+}
+
+impl EventDelta<'_> {
+    fn apply(self, events: &mut EventHistory) {
+        match self {
+            Self::Borrowed { history, from } => {
+                events.extend(history.range(from..history.len()).map(Event::into_owned));
+            },
+            Self::Owned(values) => events.extend(values),
+        }
+    }
+}
+
+impl Serialize for EventDelta<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Borrowed { history, from } => {
+                serializer.collect_seq(history.range(*from..history.len()))
+            },
+            Self::Owned(events) => events.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EventDelta<'_> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::Owned)
+    }
+}
+
 /// One saved turn's state, restricted to the new history records.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TurnDelta<'a> {
@@ -338,7 +375,7 @@ pub struct TurnDelta<'a> {
     places: Vec<(Place, PlaceState)>,
     buildings: [PlotUpdate<'a>; Place::ALL.len()],
     town: TownUpdate<'a>,
-    events: Vec<Event>,
+    events: EventDelta<'a>,
     weather: f32,
     weather_kind: WeatherKind,
     temperature_c: i32,
@@ -396,7 +433,9 @@ impl<'a> TurnDelta<'a> {
         }) {
             return Err("turn does not follow its agent baseline");
         }
-        let new_events = capture_events(events, anchor.events)?;
+        if anchor.events > events.len() {
+            return Err("event history shrank");
+        }
         let agents = agents
             .iter()
             .enumerate()
@@ -448,7 +487,10 @@ impl<'a> TurnDelta<'a> {
                 rain_days: town.rain_days,
                 census,
             },
-            events: new_events,
+            events: EventDelta::Borrowed {
+                history: events,
+                from: anchor.events,
+            },
             weather: *weather,
             weather_kind: *weather_kind,
             temperature_c: *temperature_c,
@@ -517,7 +559,7 @@ impl<'a> TurnDelta<'a> {
         }
         world.town.rain_sum = self.town.rain_sum;
         world.town.rain_days = self.town.rain_days;
-        world.events.extend(self.events);
+        self.events.apply(&mut world.events);
         world.turn = self.turn;
         world.day = self.day;
         world.places = self.places;
@@ -532,20 +574,61 @@ impl<'a> TurnDelta<'a> {
     }
 }
 
-fn capture_events(events: &EventHistory, from: usize) -> Result<Vec<Event>, &'static str> {
-    if from > events.len() {
-        return Err("event history shrank");
-    }
-    Ok(events
-        .range(from..events.len())
-        .map(Event::into_owned)
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Belief, Memory, MemoryKind};
+
+    #[test]
+    fn borrowed_event_tails_match_owned_frames_and_both_replay_paths() {
+        let event: Event = Event {
+            turn: 0,
+            actor: "Ada".into(),
+            place: Place::Hut,
+            kind: crate::EventKind::Speech,
+            action: "speak".into(),
+            text: "Ada speaks".into(),
+            spoken: true,
+            social: Some("greet".into()),
+            intensity: Some(-0.0),
+            grounded: None,
+            divine: false,
+        };
+        let mut before = World::founding(7);
+        while before.events.len() < crate::history::BLOCK - 1 {
+            before.events.push(event.clone());
+        }
+        let anchor = SaveAnchor::capture(&before);
+        let mut after = before.clone();
+        after.turn += 1;
+        after.events.push(event.clone());
+        after.events.push(Event {
+            turn: u64::MAX,
+            grounded: Some(f32::from_bits(1)),
+            ..event
+        });
+
+        let borrowed = TurnDelta::between(&anchor, &after).unwrap();
+        assert!(
+            matches!(borrowed.events, EventDelta::Borrowed { from, .. } if from == before.events.len())
+        );
+        let bytes = serde_json::to_vec(&borrowed).unwrap();
+        let decoded: TurnDelta<'static> = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(&decoded.events, EventDelta::Owned(events) if events.len() == 2));
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+
+        let expected = serde_json::to_vec(&after.events).unwrap();
+        for update in [borrowed, decoded] {
+            let mut replayed = before.clone();
+            update.apply(&mut replayed).unwrap();
+            assert_eq!(serde_json::to_vec(&replayed.events).unwrap(), expected);
+        }
+        after.events = EventHistory::default();
+        assert_eq!(
+            TurnDelta::between(&anchor, &after).unwrap_err(),
+            "event history shrank"
+        );
+    }
 
     #[test]
     fn agent_patches_keep_signed_zeros_edits_and_newborn_lists() {
