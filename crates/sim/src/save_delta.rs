@@ -41,8 +41,8 @@ impl SaveAnchor {
                     len: a.facts.len(),
                     live: a
                         .live_fact_offsets(world.turn)
-                        .into_iter()
-                        .map(|index| (index, a.facts.invalid_at(index)))
+                        .iter()
+                        .map(|&index| (index, a.facts.invalid_at(index)))
                         .collect(),
                 })
                 .collect(),

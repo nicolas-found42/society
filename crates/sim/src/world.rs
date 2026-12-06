@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::memory::{Belief, Fact, Memory, MemoryKind, MEMORY_CAP, REFLECTION_BUDGET};
@@ -1068,11 +1070,11 @@ impl Agent {
 
     // In a normal turn only live facts can change. A cold or out-of-date
     // cache is handled here exactly as record_fact handles it.
-    pub(crate) fn live_fact_offsets(&self, turn: u64) -> Vec<usize> {
+    pub(crate) fn live_fact_offsets(&self, turn: u64) -> Cow<'_, [usize]> {
         if self.cached_facts_len == Some(self.facts.len()) && self.cached_facts_tick <= turn {
-            self.live_fact_indices.clone()
+            Cow::Borrowed(&self.live_fact_indices)
         } else {
-            self.facts.live_offsets(turn).collect()
+            Cow::Owned(self.facts.live_offsets(turn).collect())
         }
     }
 
@@ -2521,10 +2523,13 @@ mod tests {
         assert_eq!(a.facts.invalid_at(0), Some(3));
         assert_eq!(a.facts.invalid_at(1), None);
         assert_eq!(a.facts.invalid_at(2), None);
+        assert!(matches!(a.live_fact_offsets(3), Cow::Borrowed(&[1, 2])));
+        assert!(matches!(a.live_fact_offsets(2), Cow::Owned(indices) if indices == [0, 1, 2]));
 
         // Reload clears #[serde(skip)] cache; next write must still invalidate live match.
         let json = serde_json::to_string(&a).unwrap();
         let mut reloaded: Agent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(reloaded.live_fact_offsets(3), Cow::Owned(indices) if indices == [1, 2]));
         reloaded.record_fact("Bo", "Bo said: three", 4, 0.9);
         assert_eq!(reloaded.facts.invalid_at(2), Some(4));
         assert_eq!(reloaded.facts.invalid_at(1), None);
