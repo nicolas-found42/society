@@ -765,8 +765,22 @@ fn append_jsonl_rows<T: Serialize>(
     bytes.clear();
     let result = (|| {
         encode_jsonl_rows(&mut bytes, rows, stem)?;
-        rotate_if_full(path, rotate_bytes, stem).map_err(|e| e.to_string())?;
-        append_synced(path, &bytes).map_err(|e| format!("{stem} append {}: {e}", path.display()))
+        let append_error = |e| format!("{stem} append {}: {e}", path.display());
+        let head = open_append(path);
+        let full = match &head {
+            Ok((_, len)) => *len >= rotate_bytes,
+            // A full head can be renamed even if it cannot be written.
+            Err(_) => fs::metadata(path).is_ok_and(|meta| meta.len() >= rotate_bytes),
+        };
+        let (file, len) = if full {
+            drop(head);
+            rotate_segments(path, stem).map_err(|e| e.to_string())?;
+            open_append(path)
+        } else {
+            head
+        }
+        .map_err(append_error)?;
+        append_synced(file, len, &bytes).map_err(append_error)
     })();
     if bytes.capacity() > RETAINED_APPEND_CAPACITY {
         *bytes = Vec::new();
@@ -790,19 +804,16 @@ fn encode_jsonl_rows<T: Serialize>(
     Ok(())
 }
 
-fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+fn open_append(path: &Path) -> std::io::Result<(fs::File, u64)> {
     let mut options = fs::OpenOptions::new();
-    // One handle serves the tail check and the append: the previous byte can be
-    // read from the same descriptor, so an append does not open the file twice.
-    // `O_APPEND` still places the write at the end whatever the read cursor is.
+    // Measure and inspect the same file that will receive the append.
     options.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut f = match options.open(path) {
+    let file = match options.open(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
                 return Err(error);
@@ -812,24 +823,49 @@ fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         },
         result => result?,
     };
-    // A crash can leave a partial tail. Separate it before the next entry so
-    // one damaged record cannot consume the following successful write. A
-    // new or just-rotated head has no last byte, so confirm it is empty only
-    // when the seek fails.
-    match f.seek(SeekFrom::End(-1)) {
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
+
+fn append_synced(mut file: fs::File, len: u64, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // One damaged line must not consume the following successful write.
+    if tail_byte(&mut file, len)? != b'\n' {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()
+}
+
+fn tail_byte(file: &mut fs::File, len: u64) -> std::io::Result<u8> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    if len == 0 {
+        return Ok(b'\n');
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        let mut tail = [0; 2];
+        // One byte confirms the observed end. If the file grew or shrank,
+        // take the end again instead of using the stale offset.
+        match file.read_at(&mut tail, len - 1) {
+            Ok(1) => return Ok(tail[0]),
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    match file.seek(SeekFrom::End(-1)) {
         Ok(_) => {
             let mut last = [0];
-            f.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                f.write_all(b"\n")?;
-            }
+            file.read_exact(&mut last)?;
+            Ok(last[0])
         },
-        Err(_) if f.metadata()?.len() == 0 => (),
-        Err(error) => return Err(error),
+        Err(_) if file.metadata()?.len() == 0 => Ok(b'\n'),
+        Err(error) => Err(error),
     }
-    f.write_all(bytes)?;
-    f.flush()?;
-    f.sync_all()
 }
 
 /// Remove one log path, whatever a foreign writer left there. A directory can be
@@ -844,11 +880,7 @@ fn retire(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn rotate_if_full(path: &Path, rotate_bytes: u64, stem: &str) -> std::io::Result<()> {
-    let len = fs::metadata(path).map_or(0, |m| m.len());
-    if len < rotate_bytes {
-        return Ok(());
-    }
+fn rotate_segments(path: &Path, stem: &str) -> std::io::Result<()> {
     let oldest = segment_path(path, stem, RETAINED_SEGMENTS);
     let parked = slot_path(path, stem, "parked");
     // Clear foreign directories before any rename: they read as segments and
@@ -1339,6 +1371,34 @@ mod tests {
         assert!(!two.exists(), "the foreign directory must not be shifted");
         assert!(!parked.exists(), "the parked directory must be retired");
         assert!(segment_path(&head, "journal", 1).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_read_only_head_rotates_before_the_append() {
+        let dir = tmp("rotation-read-only-head");
+        let head = journal_path(&dir.join("village.soc"));
+        let previous = b"{\"turn\":1}\n";
+        fs::write(&head, previous).unwrap();
+        let original_permissions = fs::metadata(&head).unwrap().permissions();
+        let mut read_only = original_permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&head, read_only).unwrap();
+
+        if fs::OpenOptions::new().append(true).open(&head).is_err() {
+            assert!(append_jsonl(&head, &json!({"turn": 2}), 1024, "journal").is_err());
+        }
+        let result = append_jsonl(&head, &json!({"turn": 2}), previous.len() as u64, "journal");
+        let rotated = segment_path(&head, "journal", 1);
+        fs::set_permissions(
+            if rotated.exists() { &rotated } else { &head },
+            original_permissions,
+        )
+        .unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(&rotated).unwrap(), previous);
+        assert_eq!(fs::read(&head).unwrap(), b"{\"turn\":2}\n");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1904,13 +1964,37 @@ mod tests {
         let head = audit_path(&dir.join("parent/nested/village.soc"));
         let first: &[u8] = b"{\"row\":1}\n";
         let second: &[u8] = b"{\"row\":2}\n";
-        append_synced(&head, first).unwrap();
-        append_synced(&head, second).unwrap();
+        let append = |bytes| {
+            let (file, len) = open_append(&head).unwrap();
+            append_synced(file, len, bytes).unwrap();
+        };
+        append(first);
+        append(second);
         assert_eq!(fs::read(&head).unwrap(), [first, second].concat());
 
         fs::write(&head, []).unwrap();
-        append_synced(&head, second).unwrap();
+        append(second);
         assert_eq!(fs::read(&head).unwrap(), second);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evidence_append_recovers_when_observed_tail_offset_moves() {
+        let dir = tmp("changed-evidence-tail");
+        let head = dir.join("journal.jsonl");
+        for recent in [&b"{cut"[..], b"{\"old\":1}\n{another partial row", b""] {
+            fs::write(&head, b"{\"old\":1}\n").unwrap();
+            let (file, len) = open_append(&head).unwrap();
+            fs::write(&head, recent).unwrap();
+            let next = b"{\"next\":2}\n";
+            append_synced(file, len, next).unwrap();
+            let mut expected = recent.to_vec();
+            if !recent.is_empty() {
+                expected.push(b'\n');
+            }
+            expected.extend_from_slice(next);
+            assert_eq!(fs::read(&head).unwrap(), expected);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
