@@ -14,6 +14,13 @@ enum Arrival {
 }
 
 impl Arrival {
+    const BY_SIZE: [Self; 4] = [
+        Self::Worker,
+        Self::Household(0),
+        Self::Household(1),
+        Self::Household(2),
+    ];
+
     fn draw(population: u64, rng: &mut Rng) -> Self {
         // Larger towns draw a greater share of independent young workers.
         let worker_weight = population.saturating_sub(1_000).min(10_000) * 2;
@@ -46,24 +53,47 @@ impl Town {
             .fold((0, 0), |(active, population), ward| {
                 (active + 1, population + u64::from(ward.residents))
             });
-        let mut remaining = if population * WARDS_PER_ARRIVAL as u64
+        let groups = if population * WARDS_PER_ARRIVAL as u64
             > active as u64 * RESIDENTS_PER_ARRIVAL as u64
         {
             (population + rng.below(RESIDENTS_PER_ARRIVAL) as u64) / RESIDENTS_PER_ARRIVAL as u64
         } else {
             ((active + rng.below(WARDS_PER_ARRIVAL)) / WARDS_PER_ARRIVAL) as u64
         };
-        if remaining == 0 {
+        if groups == 0 {
             return;
         }
 
+        // Draw the finite regional pool before looking at any destinations.
+        // An applicant who cannot find space does not become a different group.
+        let mut offered = [0; Arrival::BY_SIZE.len()];
+        for _ in 0..groups {
+            let people = Arrival::draw(population, rng).people() as usize;
+            offered[people - 1] += 1;
+        }
+        self.place_arrivals(offered, occupied, census, rng);
+    }
+
+    fn place_arrivals(
+        &mut self,
+        mut offered: [u64; Arrival::BY_SIZE.len()],
+        occupied: &HashMap<(i32, i32), usize>,
+        census: &mut Census,
+        rng: &mut Rng,
+    ) {
+        let mut remaining = offered.iter().sum::<u64>();
         let count = self.wards.len();
         let start = rng.below(count);
         for index in (start..count).chain(0..start) {
-            let arrival = Arrival::draw(population, rng);
-            if self.receive_arrival(index, arrival, occupied, census, rng) {
-                remaining -= 1;
-                if remaining == 0 {
+            // Fit the largest intact household first. Smaller groups can fit
+            // elsewhere, and a worker can take a ward's last free bed.
+            for (available, arrival) in offered.iter_mut().zip(Arrival::BY_SIZE).rev() {
+                if *available > 0 && self.receive_arrival(index, arrival, occupied, census, rng) {
+                    *available -= 1;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return;
+                    }
                     break;
                 }
             }
@@ -392,6 +422,61 @@ mod tests {
             (19, 19)
         );
         assert!((16..=24).contains(&town.resident(48).unwrap().age));
+    }
+
+    #[test]
+    fn a_fixed_pool_fills_different_vacancies_without_replacing_unplaced_groups() {
+        let mut town = Town {
+            year: 200,
+            next_resident: 1,
+            ..Town::default()
+        };
+        let mut occupied = HashMap::new();
+        for (id, residents, road) in [
+            (1, 48, None),
+            (2, 47, Some(1)),
+            (3, 0, Some(2)),
+            (4, 44, None),
+            (5, 46, Some(3)),
+        ] {
+            let mut ward = Ward::new(id, (id > 1).then_some(1), road, Place::Hut, id as i32, 0);
+            ward.buildings.push(home(1, WardBuildingKind::Rowhouses));
+            if residents > 0 {
+                ward.add_people(allocate(&mut town.next_resident, residents, 170));
+            }
+            ward.stores.grain = 24;
+            ward.stores.water = 24;
+            occupied.insert((ward.x, ward.y), town.wards.len());
+            town.wards.push(ward);
+        }
+        let first_arrival = town.next_resident;
+        let mut census = Census::default();
+        // Two workers, no childless families, no three-person families,
+        // and one four-person family. One worker can take the unused bed in
+        // ward five after the full and disconnected wards reject everyone.
+        town.place_arrivals([2, 0, 0, 1], &occupied, &mut census, &mut Rng::new(7));
+        let populations: Vec<_> = town.wards.iter().map(|ward| ward.residents).collect();
+        assert_eq!(populations, [48, 48, 4, 44, 47]);
+        assert_eq!(census.arrivals, 6);
+        assert_eq!(town.next_resident, first_arrival + census.arrivals);
+
+        let mut census = Census::default();
+        // The last bed cannot admit a three-person family, and their rejection
+        // cannot be converted into a worker filling that bed.
+        town.place_arrivals([0, 0, 1, 0], &occupied, &mut census, &mut Rng::new(17));
+        assert_eq!(town.wards[4].residents, 47);
+        assert_eq!(town.wards[3].residents, 44);
+        assert_eq!(town.wards[2].residents, 7);
+        assert_eq!(census.arrivals, 3);
+
+        // The ward that could house the family now lacks water. Rejection
+        // leaves the population, reserve, and resident ID cursor intact.
+        town.wards[2].stores.water = 1;
+        let prior = town.clone();
+        let mut census = Census::default();
+        town.place_arrivals([0, 0, 1, 0], &occupied, &mut census, &mut Rng::new(7));
+        assert_eq!(town, prior);
+        assert_eq!(census, Census::default());
     }
 
     #[test]

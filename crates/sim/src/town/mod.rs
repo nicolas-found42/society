@@ -435,6 +435,7 @@ impl Ward {
         &mut self,
         year: u64,
         builders: u32,
+        infant_crowding: u32,
         next_resident: &mut u64,
         rng: &mut Rng,
     ) -> Census {
@@ -462,8 +463,7 @@ impl Ward {
         if births > 0 {
             self.stores.grain -= births;
             self.stores.water -= births;
-            let crowding_risk = capacity.infant_crowding_risk(self.residents);
-            let infant_risk = INFANT_MORTALITY + crowding_risk + (RATE_SCALE - security) / 10;
+            let infant_risk = INFANT_MORTALITY + infant_crowding + (RATE_SCALE - security) / 10;
             infant_deaths = losses(births, infant_risk, rng);
             let mut newborns = allocate(next_resident, births, year);
             newborns.size -= infant_deaths;
@@ -559,6 +559,20 @@ fn allocate(next_id: &mut u64, size: u32, born: u64) -> Cohort {
         size,
         born,
         legacy_lifespan: 55 + (first_id % 13) as u8,
+    }
+}
+
+fn regional_harvest(rain: u32, seed: u64, turn: u64) -> u32 {
+    // A bad growing spell begins about once in 48 years and can continue
+    // into the next harvest. Reconstruct both draws from the calendar so
+    // reloading in the middle of a spell needs no additional saved state.
+    let starts_failure = |turn| Rng::new(seed ^ turn ^ 0xC69B_2965_6547_A408).below(48) == 0;
+    if starts_failure(turn) {
+        rain * 65 / 100
+    } else if turn.checked_sub(YEAR_TURNS).is_some_and(starts_failure) {
+        rain * 75 / 100
+    } else {
+        rain
     }
 }
 
@@ -666,19 +680,23 @@ impl Town {
     }
 
     fn census(&mut self, rain: u32, turn: u64, seed: u64) -> Census {
-        self.year = 100 + turn / YEAR_TURNS;
+        let year = 100 + turn / YEAR_TURNS;
+        self.year = year;
         let mut rng = Rng::new(seed ^ turn);
         let season_seed = rng.clone().next_u64();
+        let regional_yield = regional_harvest(rain, seed, turn);
         let mut census = Census::default();
         let builders: Vec<_> = self
             .wards
             .iter_mut()
             .map(|ward| {
                 let capacity = ward.capacity();
-                let child_crowding = capacity.infant_crowding_risk(ward.residents) * 3 / 8;
-                census.deaths += ward.remove_natural_deaths(self.year, child_crowding, &mut rng);
-                let yield_percent = local_harvest(ward.x, ward.y, rain, season_seed);
-                ward.harvest(ward.workers(self.year), capacity, yield_percent)
+                let infant_crowding = capacity.infant_crowding_risk(ward.residents);
+                census.deaths +=
+                    ward.remove_natural_deaths(year, infant_crowding * 3 / 8, &mut rng);
+                let yield_percent = local_harvest(ward.x, ward.y, regional_yield, season_seed);
+                let builders = ward.harvest(ward.workers(year), capacity, yield_percent);
+                (builders, infant_crowding)
             })
             .collect();
         for i in 0..self.wards.len() {
@@ -721,12 +739,15 @@ impl Town {
         }
         let mut new_wards = Vec::new();
         let first_id = self.wards.len() + 1;
-        for (ward, labor) in self.wards.iter_mut().zip(builders) {
-            let report = ward.census(self.year, labor, &mut self.next_resident, &mut rng);
+        let next_resident = &mut self.next_resident;
+        for (ward, (labor, infant_crowding)) in self.wards.iter_mut().zip(builders) {
+            // Completed projects can house new residents, but did not serve
+            // children or provide the harvest during the preceding year.
+            let report = ward.census(year, labor, infant_crowding, next_resident, &mut rng);
             census.births += report.births;
             census.deaths += report.deaths;
             census.departures += report.departures;
-            let Some(party) = ward.settlement_party(self.year) else {
+            let Some(party) = ward.settlement_party(year) else {
                 continue;
             };
             // Crowded inner wards can send households through established
@@ -747,7 +768,7 @@ impl Town {
                 x,
                 y,
             );
-            ward.send_settlers(&mut next, self.year, party);
+            ward.send_settlers(&mut next, year, party);
             census.transferred += u64::from(MIGRANTS);
             new_wards.push(next);
         }
@@ -920,6 +941,91 @@ mod tests {
     }
 
     #[test]
+    fn a_regional_failure_uses_up_surplus_across_two_growing_seasons() {
+        let start = 243 * YEAR_TURNS;
+        assert_eq!(regional_harvest(100, 7, start), 65);
+        assert_eq!(regional_harvest(100, 7, start + YEAR_TURNS), 75);
+        assert_eq!(regional_harvest(100, 7, start + 2 * YEAR_TURNS), 100);
+
+        let mut town = Town::default();
+        for (id, x) in [(1, 0), (2, 12)] {
+            let mut ward = Ward::new(id, (id > 1).then_some(1), None, Place::Hut, x, 0);
+            ward.add_people(allocate(&mut town.next_resident, 250, 317));
+            let projects = [WardBuildingKind::Farm, WardBuildingKind::Cistern]
+                .into_iter()
+                .chain(std::iter::repeat_n(WardBuildingKind::Rowhouses, 12));
+            ward.buildings = projects
+                .enumerate()
+                .map(|(index, kind)| WardBuilding {
+                    plot: index + 1,
+                    kind,
+                    begun_year: 341,
+                    finished_year: Some(342),
+                    labor_left: 0,
+                })
+                .collect();
+            ward.stores.grain = 100;
+            town.wards.push(ward);
+        }
+        town.totals.arrivals = 500;
+        town.census(100, start, 7);
+        assert!(town
+            .wards
+            .iter()
+            .all(|w| (1..100).contains(&w.stores.grain)));
+
+        let before = town.living();
+        let report = town.census(100, start + YEAR_TURNS, 7);
+        assert_eq!(report.births, 0);
+        assert!(report.deaths > 0);
+        assert!(town.wards.iter().all(|w| w.stores.grain == 0));
+        assert_eq!(town.living() + report.deaths + report.departures, before);
+
+        town.census(100, start + 2 * YEAR_TURNS, 7);
+        assert!(town.wards.iter().all(|w| w.stores.grain > 0));
+    }
+
+    #[test]
+    fn a_cistern_finished_at_census_serves_the_following_year() {
+        let mut beginning = Town::default();
+        let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+        ward.add_people(allocate(&mut beginning.next_resident, 108, 100));
+        ward.stores.grain = 220;
+        ward.stores.water = 220;
+        ward.buildings = [WardBuildingKind::Tenement, WardBuildingKind::Cistern]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| WardBuilding {
+                plot: index + 1,
+                kind,
+                begun_year: 125,
+                finished_year: Some(126),
+                labor_left: 0,
+            })
+            .collect();
+        beginning.totals.arrivals = 108;
+        beginning.wards.push(ward);
+        let mut additional_deaths = 0;
+        for seed in 0..128 {
+            let mut early = beginning.clone();
+            let mut late = beginning.clone();
+            let cistern = &mut late.wards[0].buildings[1];
+            cistern.finished_year = None;
+            cistern.labor_left = 1;
+            assert_eq!(late.wards[0].capacity().infant_crowding_risk(108), 800);
+            let early_report = early.census(100, 27 * YEAR_TURNS, seed);
+            let late_report = late.census(100, 27 * YEAR_TURNS, seed);
+            assert_eq!(late.wards[0].buildings[1].finished_year, Some(127));
+            let exposure_next_year =
+                |town: &Town| town.wards[0].capacity().infant_crowding_risk(108);
+            assert_eq!(exposure_next_year(&late), exposure_next_year(&early));
+            assert_eq!(early_report.births, late_report.births);
+            additional_deaths += late_report.deaths - early_report.deaths;
+        }
+        assert!(additional_deaths > 0);
+    }
+
+    #[test]
     fn limited_reserves_reduce_births_before_famine() {
         let mut ample = Ward::new(1, None, None, Place::Hut, 0, 0);
         let mut next_id = 1;
@@ -929,11 +1035,14 @@ mod tests {
         let mut thin = ample.clone();
         thin.stores.grain = 18;
         assert_eq!(
-            ample.census(127, 0, &mut next_id, &mut Rng::new(7)).births,
+            ample
+                .census(127, 0, 0, &mut next_id, &mut Rng::new(7))
+                .births,
             2
         );
         assert_eq!(
-            thin.census(127, 0, &mut next_id, &mut Rng::new(7)).births,
+            thin.census(127, 0, 0, &mut next_id, &mut Rng::new(7))
+                .births,
             1
         );
         assert!(thin.fertility_credit.is_none());
@@ -948,7 +1057,7 @@ mod tests {
         for year in 125..135 {
             ward.stores.grain = 8;
             ward.stores.water = 8;
-            assert_eq!(ward.census(year, 0, &mut next_id, &mut rng).births, 0);
+            assert_eq!(ward.census(year, 0, 0, &mut next_id, &mut rng).births, 0);
             assert!(ward.fertility_credit.is_none());
         }
         ward.add_people(allocate(&mut next_id, 1, 110));
@@ -956,7 +1065,7 @@ mod tests {
         for year in 135..143 {
             ward.stores.grain = 8;
             ward.stores.water = 8;
-            births += ward.census(year, 0, &mut next_id, &mut rng).births;
+            births += ward.census(year, 0, 0, &mut next_id, &mut rng).births;
         }
         assert!(births > 0);
     }

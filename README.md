@@ -198,7 +198,8 @@ much food and water will remain after rationing. A ward needs at least two
 adults of reproductive age for births. Shortages raise mortality across all
 ages, with the greatest risk for young children and older residents. The
 risk to infants and young children also rises as tenements fill, especially
-where the water supply has little capacity to spare. Small age groups can
+where the water supply has little capacity to spare. A cistern completed at
+census starts protecting children in the next growing year. Small age groups can
 lose several people in a bad year or lose nobody. When a crowded
 ward can spare supplies and workers, settlers take children and adults from
 several age groups to an empty plot connected to the street network. They keep their
@@ -207,13 +208,17 @@ resident IDs.
 Wards settle their economy and census once per game year. Harvest depends on
 regional weather, local growing conditions, available farmland and working-age
 residents. An occasional local crop failure can leave one area short while
-another has food to spare.
+another has food to spare. A bad regional growing spell can cut harvests
+across the settlement for consecutive years, drawing down reserves and
+stalling growth.
 Wells and cisterns supply water. Road neighbors share food and water in a
 shortage while protecting their own reserves. Some young adults leave for work,
 especially after shortages. Families can move in from the surrounding region.
 A larger road-connected town draws more newcomers, including young adults
 moving independently for work. Newcomers need finished housing, a road
-connection, and enough supplies to keep a reserve. A ward with surplus grain
+connection, and enough supplies to keep a reserve. Each census offers a finite
+number of workers and families who look for a ward that can take them.
+A ward with surplus grain
 and water can also help a household move
 into a vacant ward on the same road. The census counts arrivals and departures
 separately from births, deaths,
