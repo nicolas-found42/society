@@ -13,6 +13,7 @@ use super::{Census, Cohort, Stores, Town, Ward, WardBuilding, YEAR_TURNS};
 struct WardAnchor {
     completed_plots: usize,
     cohorts: Range<usize>,
+    cohort_base: u64,
 }
 
 #[derive(Debug)]
@@ -23,14 +24,14 @@ pub(crate) struct CensusAnchor {
 
 #[derive(Debug)]
 struct CohortAnchor {
-    entries: Vec<u64>,
+    entries: Vec<u32>,
     wide: Vec<(u64, u32)>,
 }
 
 impl CohortAnchor {
-    const ID_BITS: u32 = 48;
-    const ID_MASK: u64 = (1 << Self::ID_BITS) - 1;
-    const WIDE: u64 = 1 << 63;
+    const ID_BITS: u32 = 24;
+    const ID_MASK: u32 = (1 << Self::ID_BITS) - 1;
+    const WIDE: u32 = 1 << 31;
 
     fn with_capacity(cohorts: usize) -> Self {
         Self {
@@ -39,23 +40,28 @@ impl CohortAnchor {
         }
     }
 
-    fn push(&mut self, first_id: u64, size: u32) {
-        let word = if first_id <= Self::ID_MASK && u64::from(size) < (Self::WIDE >> Self::ID_BITS) {
-            first_id | (u64::from(size) << Self::ID_BITS)
+    fn push(&mut self, base: u64, first_id: u64, size: u32) {
+        let offset = first_id.checked_sub(base).unwrap_or(u64::MAX);
+        let word = if offset <= u64::from(Self::ID_MASK) && size < (Self::WIDE >> Self::ID_BITS) {
+            offset as u32 | (size << Self::ID_BITS)
         } else {
             // Keep large IDs and sizes lossless without widening the usual
             // entry. The high bit tags an index into the side table.
-            let index = self.wide.len() as u64;
+            let index = u32::try_from(self.wide.len()).expect("wide cohort index fits in a word");
+            assert!(index < Self::WIDE, "wide cohort index fits below the tag");
             self.wide.push((first_id, size));
             Self::WIDE | index
         };
         self.entries.push(word);
     }
 
-    fn range(&self, range: Range<usize>) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.entries[range].iter().map(|&word| {
+    fn range(&self, range: Range<usize>, base: u64) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.entries[range].iter().map(move |&word| {
             if word & Self::WIDE == 0 {
-                (word & Self::ID_MASK, (word >> Self::ID_BITS) as u32)
+                (
+                    base + u64::from(word & Self::ID_MASK),
+                    word >> Self::ID_BITS,
+                )
             } else {
                 self.wide[(word & !Self::WIDE) as usize]
             }
@@ -73,12 +79,16 @@ impl CensusAnchor {
             };
             for ward in &town.wards {
                 let start = anchor.cohorts.entries.len();
+                let cohort_base = ward.cohorts.first().map_or(0, |cohort| cohort.first_id);
                 for cohort in &ward.cohorts {
-                    anchor.cohorts.push(cohort.first_id, cohort.size);
+                    anchor
+                        .cohorts
+                        .push(cohort_base, cohort.first_id, cohort.size);
                 }
                 anchor.wards.push(WardAnchor {
                     completed_plots: ward.complete_buildings(),
                     cohorts: start..anchor.cohorts.entries.len(),
+                    cohort_base,
                 });
             }
             anchor
@@ -178,16 +188,21 @@ impl<'a> WardUpdate<'a> {
         ward: &'a Ward,
     ) -> Result<Self, &'static str> {
         let mut sizes = Vec::new();
-        let mut current = ward.cohorts.iter().peekable();
-        let mut kept = 0;
-        for (i, (id, old_size)) in cohorts.range(anchor.cohorts.clone()).enumerate() {
-            if current.peek().is_some_and(|c| c.first_id < id) {
-                return Err("census inserted a cohort inside an existing ward's history");
-            }
-            let size = current.next_if(|c| c.first_id == id).map_or(0, |cohort| {
-                kept += 1;
-                cohort.size
-            });
+        let mut current = ward.cohorts.as_slice();
+        for (i, (id, old_size)) in cohorts
+            .range(anchor.cohorts.clone(), anchor.cohort_base)
+            .enumerate()
+        {
+            let size = match current {
+                [cohort, rest @ ..] if cohort.first_id == id => {
+                    current = rest;
+                    cohort.size
+                },
+                [cohort, ..] if cohort.first_id < id => {
+                    return Err("census inserted a cohort inside an existing ward's history");
+                },
+                _ => 0,
+            };
             if size != old_size {
                 sizes.push((i, size));
             }
@@ -195,7 +210,7 @@ impl<'a> WardUpdate<'a> {
         Ok(Self {
             prior_cohorts: anchor.cohorts.len(),
             cohort_sizes: sizes,
-            new_cohorts: Cow::Borrowed(&ward.cohorts[kept..]),
+            new_cohorts: Cow::Borrowed(current),
             plot_from: anchor.completed_plots,
             new_plots: Cow::Borrowed(
                 ward.buildings
@@ -251,7 +266,49 @@ pub(crate) struct CensusUpdate<'a> {
     year: u64,
     totals: Census,
     wards: Vec<WardUpdate<'a>>,
+    #[serde(serialize_with = "serialize_ward_rows")]
     new_wards: Cow<'a, [Ward]>,
+}
+
+// Make the durable append compact without changing Ward's portable serialization.
+fn serialize_ward_rows<S: Serializer>(wards: &[Ward], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(wards.iter().map(|ward| {
+        let Ward {
+            id,
+            parent,
+            road_to,
+            gate,
+            x,
+            y,
+            buildings,
+            cohorts,
+            residents,
+            stores:
+                Stores {
+                    grain,
+                    water,
+                    timber,
+                },
+            birth_credit,
+            infant_risk,
+            fertility_credit,
+        } = ward;
+        (
+            id,
+            parent,
+            road_to,
+            gate,
+            x,
+            y,
+            PlotRows(buildings),
+            CohortRows(cohorts),
+            residents,
+            (grain, water, timber),
+            birth_credit,
+            infant_risk,
+            fertility_credit,
+        )
+    }))
 }
 
 impl<'a> CensusUpdate<'a> {
@@ -304,24 +361,37 @@ mod tests {
 
     #[test]
     fn prior_cohorts_preserve_values_at_and_beyond_the_packed_limits() {
+        let base = 1_u64 << 48;
+        let max_offset = u64::from(CohortAnchor::ID_MASK);
         let original = [
-            (17, 2),
-            (CohortAnchor::ID_MASK, 32_767),
-            (CohortAnchor::ID_MASK + 1, 3),
-            (2, 32_768),
+            (base, 2),
+            (base + max_offset, 127),
+            (base + max_offset + 1, 3),
+            (base + 2, 128),
             (u64::MAX, u32::MAX),
-            (7, 3),
+            (base - 1, 3),
         ];
         let mut anchor = CohortAnchor::with_capacity(original.len());
         for (id, size) in original {
-            anchor.push(id, size);
+            anchor.push(base, id, size);
         }
-        assert_eq!(anchor.wide.len(), 3);
+        anchor.push(u64::MAX, 0, 2);
+        anchor.push(u64::MAX, u64::MAX, 2);
+        assert_eq!(anchor.wide.len(), 5);
         assert_eq!(
-            anchor.range(0..original.len()).collect::<Vec<_>>(),
+            anchor.range(0..original.len(), base).collect::<Vec<_>>(),
             original
         );
-        assert_eq!(anchor.range(1..4).collect::<Vec<_>>(), &original[1..4]);
+        assert_eq!(
+            anchor.range(1..4, base).collect::<Vec<_>>(),
+            &original[1..4]
+        );
+        assert_eq!(
+            anchor
+                .range(original.len()..original.len() + 2, u64::MAX)
+                .collect::<Vec<_>>(),
+            [(0, 2), (u64::MAX, 2)]
+        );
     }
 
     #[test]
@@ -375,5 +445,50 @@ mod tests {
         assert!(
             serde_json::from_str::<WardUpdate<'static>>("[2,[],[],1,[],5,[],3,42,null]").is_err()
         );
+    }
+
+    #[test]
+    fn new_ward_uses_positional_rows_with_the_same_fields_as_a_checkpoint() {
+        let mut ward = Ward::new(4, Some(1), Some(2), Place::Hut, -2, 3);
+        ward.add_people(Cohort {
+            first_id: u64::MAX - 2,
+            size: 2,
+            born: 199,
+            legacy_lifespan: 62,
+        });
+        ward.buildings.push(WardBuilding {
+            plot: 1,
+            kind: WardBuildingKind::Farm,
+            begun_year: 200,
+            finished_year: None,
+            labor_left: 17,
+        });
+        ward.stores.grain = 22;
+        ward.stores.water = 19;
+        ward.stores.timber = 16;
+        ward.birth_credit = 3;
+        ward.infant_risk = 42;
+        ward.fertility_credit = NonZeroU16::new(7777);
+        let update = CensusUpdate {
+            next_resident: u64::MAX,
+            year: 200,
+            totals: Census::default(),
+            wards: Vec::new(),
+            new_wards: Cow::Borrowed(std::slice::from_ref(&ward)),
+        };
+        let encoded = serde_json::to_value(&update).unwrap();
+        let row = encoded["new_wards"][0].as_array().unwrap();
+        assert_eq!(row.len(), 13);
+        assert_eq!(row[6][0], serde_json::json!([1, "farm", 200, null, 17]));
+        assert_eq!(row[7][0], serde_json::json!([u64::MAX - 2, 2, 199, 62]));
+        assert_eq!(row[9], serde_json::json!([22, 19, 16]));
+        let decoded: CensusUpdate<'static> = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded.new_wards.as_ref(), std::slice::from_ref(&ward));
+
+        let mut earlier = encoded;
+        earlier["new_wards"] = serde_json::json!([ward]);
+        assert!(earlier["new_wards"][0].is_object());
+        let decoded: CensusUpdate<'static> = serde_json::from_value(earlier).unwrap();
+        assert_eq!(decoded.new_wards.as_ref(), std::slice::from_ref(&ward));
     }
 }
