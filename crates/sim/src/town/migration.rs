@@ -1,6 +1,6 @@
 //! Families and workers moving between the town and the surrounding region.
 
-use super::{allocate, losses, Census, HashMap, Rng, Town, Ward, MAP_DIRECTIONS};
+use super::{allocate, losses, Census, Rng, Town, Ward, WardLocations, MAP_DIRECTIONS};
 
 // An annual quota for the region outside the map. More connected residents
 // support a larger labor and marriage market.
@@ -42,7 +42,7 @@ impl Arrival {
 impl Town {
     pub(super) fn welcome_arrivals(
         &mut self,
-        occupied: &HashMap<(i32, i32), usize>,
+        occupied: &WardLocations,
         census: &mut Census,
         rng: &mut Rng,
     ) {
@@ -77,7 +77,7 @@ impl Town {
     fn place_arrivals(
         &mut self,
         mut offered: [u64; Arrival::BY_SIZE.len()],
-        occupied: &HashMap<(i32, i32), usize>,
+        occupied: &WardLocations,
         census: &mut Census,
         rng: &mut Rng,
     ) {
@@ -104,7 +104,7 @@ impl Town {
         &mut self,
         index: usize,
         arrival: Arrival,
-        occupied: &HashMap<(i32, i32), usize>,
+        occupied: &WardLocations,
         census: &mut Census,
         rng: &mut Rng,
     ) -> bool {
@@ -126,8 +126,7 @@ impl Town {
             }
             let sponsor = MAP_DIRECTIONS
                 .iter()
-                .filter_map(|&(dx, dy)| occupied.get(&(ward.x + dx, ward.y + dy)))
-                .copied()
+                .filter_map(|&(dx, dy)| occupied.get(ward.x + dx, ward.y + dy))
                 .find(|&neighbor| {
                     let donor = &self.wards[neighbor];
                     (ward.road_to == Some(donor.id) || donor.road_to == Some(ward.id))
@@ -310,7 +309,7 @@ mod tests {
         donor.stores.grain = 16;
         donor.stores.water = 16;
         town.wards = vec![vacant, donor];
-        let occupied = HashMap::from([((0, 0), 0), ((1, 0), 1)]);
+        let occupied = WardLocations::new(&town.wards);
         let mut census = Census::default();
         let mut rng = Rng::new(42);
         let prior = town.clone();
@@ -406,7 +405,7 @@ mod tests {
         ward.stores.grain = 20;
         ward.stores.water = 20;
         town.wards.push(ward);
-        let occupied = HashMap::from([((0, 0), 0)]);
+        let occupied = WardLocations::new(&town.wards);
         let mut census = Census::default();
         let mut rng = Rng::new(42);
         assert!(!town.receive_arrival(0, Arrival::Worker, &occupied, &mut census, &mut rng));
@@ -432,7 +431,6 @@ mod tests {
             next_resident: 1,
             ..Town::default()
         };
-        let mut occupied = HashMap::new();
         for (id, residents, road) in [
             (1, 48, None),
             (2, 47, Some(1)),
@@ -447,9 +445,9 @@ mod tests {
             }
             ward.stores.grain = 24;
             ward.stores.water = 24;
-            occupied.insert((ward.x, ward.y), town.wards.len());
             town.wards.push(ward);
         }
+        let occupied = WardLocations::new(&town.wards);
         let first_arrival = town.next_resident;
         let mut census = Census::default();
         // Two workers, no childless families, no three-person families,
@@ -488,7 +486,6 @@ mod tests {
                 next_resident: 1,
                 ..Town::default()
             };
-            let mut occupied = HashMap::new();
             for id in 1_usize..=40 {
                 let parent = (id > 1).then_some(id - 1);
                 let road = if connected { parent } else { None };
@@ -499,9 +496,9 @@ mod tests {
                 ward.add_people(allocate(&mut town.next_resident, 900, 170));
                 ward.stores.grain = 300;
                 ward.stores.water = 300;
-                occupied.insert((id as i32, 0), id - 1);
                 town.wards.push(ward);
             }
+            let occupied = WardLocations::new(&town.wards);
             let mut census = Census::default();
             let first_arrival_id = town.next_resident;
             town.welcome_arrivals(&occupied, &mut census, &mut Rng::new(7));

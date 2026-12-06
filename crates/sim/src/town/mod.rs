@@ -1,7 +1,7 @@
 //! Wards are the city-scale simulation. Residents have stable identities; the
 //! annual census updates their age groups and assigns local labor in batches.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 mod cohorts;
 pub(crate) mod delta;
 mod demography;
+mod locations;
 mod migration;
 
 use crate::rng::Rng;
@@ -19,6 +20,7 @@ use self::demography::{
     fertility, fertility_without_infant, losses, mortality, INFANT_MORTALITY, RATE_SCALE,
     SMALL_GROUP,
 };
+use self::locations::WardLocations;
 
 const YEAR_TURNS: u64 = 12 * 12;
 const ADULT_AGE: u64 = 16;
@@ -755,17 +757,12 @@ impl Town {
                 ));
             }
         }
-        let occupied: HashMap<_, _> = self
-            .wards
-            .iter()
-            .enumerate()
-            .map(|(index, ward)| ((ward.x, ward.y), index))
-            .collect();
+        let occupied = WardLocations::new(&self.wards);
         let mut frontier = BTreeMap::new();
         for ward in &self.wards {
             for (dx, dy) in MAP_DIRECTIONS {
                 let plot = (ward.x + dx, ward.y + dy);
-                if !occupied.contains_key(&plot) {
+                if occupied.get(plot.0, plot.1).is_none() {
                     frontier.entry(plot).or_insert((ward.id, ward.gate));
                 }
             }
