@@ -26,6 +26,7 @@ const CAMP_BEDS: u32 = 24;
 const ROWHOUSE_BEDS: u32 = 24;
 const TENEMENT_BEDS: u32 = 96;
 const MAX_HOUSES: u32 = 16;
+const CISTERN_REFILL: u32 = 320;
 const INFANT_CROWDING_RISK: u32 = 400;
 const INFANT_WATER_STRESS_RISK: u32 = 600;
 const MIGRANTS: u32 = 24;
@@ -192,7 +193,11 @@ impl Capacity {
     }
 
     const fn water(self) -> u32 {
-        36 + self.cisterns * 320
+        self.water_supply(CISTERN_REFILL)
+    }
+
+    const fn water_supply(self, cistern_refill: u32) -> u32 {
+        36 + self.cisterns * cistern_refill
     }
 
     const fn add(&mut self, kind: WardBuildingKind) {
@@ -324,7 +329,13 @@ impl Ward {
             .sum()
     }
 
-    fn harvest(&mut self, workers: u32, capacity: Capacity, rain: u32) -> u32 {
+    fn harvest(
+        &mut self,
+        workers: u32,
+        capacity: Capacity,
+        crop_yield: u32,
+        cistern_refill: u32,
+    ) -> u32 {
         // Even a single household can divide its labor between the fields and water.
         let water_hands = (self.residents + 12).div_ceil(20).min(workers / 2);
         let food_hands = (self.residents + 12).div_ceil(4).min(workers - water_hands);
@@ -332,10 +343,11 @@ impl Ward {
         // Foundations include a spring and garden. Farms provide additional
         // land, and workforce and seasonal weather determine actual output.
         self.stores.grain = (self.stores.grain
-            + (food_hands * 6).min(capacity.food()) * rain / 100)
+            + (food_hands * 6).min(capacity.food()) * crop_yield / 100)
             .min(self.residents * 2 + 84);
-        self.stores.water = (self.stores.water + (water_hands * 28).min(capacity.water()))
-            .min(self.residents * 2 + 84);
+        self.stores.water = (self.stores.water
+            + (water_hands * 28).min(capacity.water_supply(cistern_refill)))
+        .min(self.residents * 2 + 84);
         self.stores.timber =
             (self.stores.timber + (forestry * 4).min(24 + capacity.timber_yards * 80)).min(160);
         workers - food_hands - water_hands - forestry
@@ -701,6 +713,9 @@ impl Town {
         self.year = year;
         let mut rng = Rng::new(seed ^ turn);
         let season_seed = rng.clone().next_u64();
+        // Stored water carries over. The seasonal weather proxy changes only
+        // incoming cistern water. A crop failure can have other causes.
+        let cistern_refill = CISTERN_REFILL * rain.min(100) / 100;
         let regional_yield = regional_harvest(rain, seed, turn);
         let mut census = Census::default();
         let builders: Vec<_> = self
@@ -712,7 +727,8 @@ impl Town {
                 census.deaths +=
                     ward.remove_natural_deaths(year, infant_crowding * 3 / 8, &mut rng);
                 let yield_percent = local_harvest(ward.x, ward.y, regional_yield, season_seed);
-                let builders = ward.harvest(ward.workers(year), capacity, yield_percent);
+                let builders =
+                    ward.harvest(ward.workers(year), capacity, yield_percent, cistern_refill);
                 (builders, infant_crowding)
             })
             .collect();
@@ -989,7 +1005,7 @@ mod tests {
         assert!(town
             .wards
             .iter()
-            .all(|w| (1..100).contains(&w.stores.grain)));
+            .all(|ward| { (1..100).contains(&ward.stores.grain) && ward.stores.water > 80 }));
 
         let before = town.living();
         let report = town.census(100, start + YEAR_TURNS, 7);
@@ -1000,6 +1016,64 @@ mod tests {
 
         town.census(100, start + 2 * YEAR_TURNS, 7);
         assert!(town.wards.iter().all(|w| w.stores.grain > 0));
+    }
+
+    #[test]
+    fn stored_water_cushions_one_dry_year_before_rationing() {
+        let mut town = Town::default();
+        // An isolated ward with enough grain and water-handling labor, so the
+        // test exercises water collection and reserves without road relief.
+        let mut ward = Ward::new(1, Some(2), None, Place::Hut, 0, 0);
+        ward.add_people(allocate(&mut town.next_resident, 330, 100));
+        ward.stores.grain = 700;
+        ward.stores.water = 70;
+        ward.buildings = [
+            WardBuildingKind::Cistern,
+            WardBuildingKind::Farm,
+            WardBuildingKind::Farm,
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(WardBuildingKind::Rowhouses, 14))
+        .enumerate()
+        .map(|(index, kind)| WardBuilding {
+            plot: index + 1,
+            kind,
+            begun_year: 151,
+            finished_year: Some(152),
+            labor_left: 0,
+        })
+        .collect();
+        town.totals.arrivals = 330;
+        town.wards.push(ward);
+        let mut normal = town.clone();
+        let mut wetter = town.clone();
+        let mut only_spring = town.clone();
+        only_spring.wards[0].buildings.remove(0);
+        let mut dry_spring = only_spring.clone();
+
+        let normal_first = normal.census(100, 54 * YEAR_TURNS, 7);
+        let dry_first = town.census(72, 54 * YEAR_TURNS, 7);
+        wetter.census(120, 54 * YEAR_TURNS, 7);
+        assert_eq!(normal.wards[0].stores.water, wetter.wards[0].stores.water);
+        let spring_normal = only_spring.census(100, 54 * YEAR_TURNS, 7);
+        let spring_dry = dry_spring.census(72, 54 * YEAR_TURNS, 7);
+        assert_eq!(spring_normal.deaths, spring_dry.deaths);
+        assert_eq!(dry_spring.wards[0].stores.water, 0);
+        assert!(spring_dry.deaths > dry_first.deaths);
+        assert_eq!(normal_first.deaths, dry_first.deaths);
+        assert_eq!(normal.living(), town.living());
+        assert!(town.wards[0].stores.water < 20);
+        assert!(normal.wards[0].stores.water > 70);
+
+        let normal_second = normal.census(100, 55 * YEAR_TURNS, 7);
+        let dry_second = town.census(72, 55 * YEAR_TURNS, 7);
+        assert!(dry_second.deaths > normal_second.deaths);
+        assert_eq!(town.wards[0].stores.water, 0);
+        assert!(town.wards[0].stores.grain >= town.wards[0].residents);
+
+        town.census(100, 56 * YEAR_TURNS, 7);
+        assert!(town.wards[0].stores.water > 0);
+        assert_eq!(town.living(), u64::from(town.wards[0].residents));
     }
 
     #[test]
@@ -1209,15 +1283,15 @@ mod tests {
         };
         let mut rng = Rng::new(7);
 
-        ward.harvest(100, capacity, 45);
+        ward.harvest(100, capacity, 45, CISTERN_REFILL);
         assert_eq!(ward.ration(200, &mut rng), (0, 0));
         assert_eq!(ward.stores.grain, 5);
-        ward.harvest(100, capacity, 45);
+        ward.harvest(100, capacity, 45, CISTERN_REFILL);
         let (deaths, shortage) = ward.ration(201, &mut rng);
         assert_eq!(shortage, 20);
         assert!(deaths > 0);
         assert_eq!(ward.stores.grain, 0);
-        ward.harvest(ward.residents, capacity, 100);
+        ward.harvest(ward.residents, capacity, 100, CISTERN_REFILL);
         assert_eq!(ward.ration(202, &mut rng), (0, 0));
         assert!(ward.stores.grain > 0);
     }

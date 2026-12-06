@@ -218,8 +218,10 @@ residents. An occasional local crop failure can leave one area short while
 another has food to spare. A bad regional growing spell can cut harvests
 across the settlement for consecutive years, drawing down reserves and
 stalling growth.
-Wells and cisterns supply water. Road neighbors share food and water in a
-shortage while protecting their own reserves. Some young adults leave for work,
+Springs and cisterns supply the wards. In dry growing years the cisterns collect
+less water, and wards can draw down what they stored in prior years. Road
+neighbors share food and water in a shortage while protecting their own
+reserves. Some young adults leave for work,
 especially after shortages. Families can move in from the surrounding region.
 A larger road-connected town draws more newcomers, including young adults
 moving independently for work. Newcomers need finished housing, a road

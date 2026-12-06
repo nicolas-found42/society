@@ -249,7 +249,7 @@ impl Ward {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::town::{Stores, WardBuilding, WardBuildingKind};
+    use crate::town::{Stores, WardBuilding, WardBuildingKind, CISTERN_REFILL};
     use crate::Place;
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!((ward.birth_credit, ward.fertility_credit), (0, None));
         assert_eq!((ward.workers(201), town.next_resident), (2, 28));
 
-        let labor = ward.harvest(ward.workers(201), ward.capacity(), 100);
+        let labor = ward.harvest(ward.workers(201), ward.capacity(), 100, CISTERN_REFILL);
         let (deaths, shortage) = ward.ration(201, &mut rng);
         assert_eq!((labor, deaths, shortage), (0, 0, 0));
         assert_eq!(ward.residents, 3);
