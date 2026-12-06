@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::round2;
+
 /// A memory the agent carries. `salience` is written once, when the memory
 /// is formed; age decay happens in code.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,10 +40,6 @@ pub enum MemoryKind {
     Tradition,
     /// Life milestone: birth of a child, masterwork crafted, survival of winter.
     Milestone,
-}
-
-fn round2(x: f32) -> f32 {
-    (x * 100.0).round() / 100.0
 }
 
 impl Memory {

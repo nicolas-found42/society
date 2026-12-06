@@ -6,6 +6,12 @@ use crate::check;
 use crate::memory::{Memory, MemoryKind};
 use crate::world::{Agent, Event, EventKind, Place, Promise, Season, World};
 
+/// How much of a line's trust weight survives when the listener believes
+/// none of the speaker's word. At [`crate::world::NEUTRAL_CREDIBILITY`] the
+/// weight is exactly 1.0, so an untested speaker moves trust by the act's own
+/// delta; a villager caught lying is heard at half strength afterwards.
+const CREDIBILITY_WEIGHT_FLOOR: f32 = 0.5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verb {
@@ -1226,7 +1232,13 @@ fn apply_resolved(
             for l in listeners {
                 if let Some(x) = w.agent_mut(&l) {
                     if credible {
-                        x.adjust_trust(actor, delta);
+                        // What a listener thinks of the speaker's word weighs
+                        // the move, so a villager caught lying is heard at
+                        // half strength afterwards.
+                        x.adjust_trust(
+                            actor,
+                            delta * (CREDIBILITY_WEIGHT_FLOOR + x.credibility_of(actor)),
+                        );
                         x.record_fact(actor, heard.clone(), turn, 0.9);
                         x.remember(Memory::new(
                             turn,
@@ -1236,8 +1248,10 @@ fn apply_resolved(
                         ));
                     } else {
                         // The claim and its failure are written to the
-                        // listener's memory (ticket #13).
+                        // listener's memory (ticket #13), and the speaker's
+                        // word is worth less to this listener from now on.
                         let why = failing.unwrap_or("a claim did not hold");
+                        x.adjust_credibility(actor, -0.25);
                         x.remember(
                             Memory::new(
                                 turn,

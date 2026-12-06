@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::memory::{Belief, Fact, Memory, MemoryKind, MEMORY_CAP, REFLECTION_BUDGET};
 use crate::rng::Rng;
+use crate::round2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -349,6 +350,11 @@ impl PlaceState {
 /// included, and earns its opinions from what it witnesses.
 pub const NEUTRAL_TRUST: f32 = 2.0;
 
+/// The benefit of the doubt a villager starts with: the midpoint of 0..1, so
+/// a line from an untested speaker moves trust exactly as much as the act
+/// says it should.
+pub const NEUTRAL_CREDIBILITY: f32 = 0.5;
+
 /// A birth drains the public store. A village that has not solved its food
 /// problem cannot grow its way out of it.
 pub const BIRTH_COST: u32 = 6;
@@ -611,6 +617,10 @@ pub struct RelationDetail {
     pub respect: f32,
     pub grudge: f32,
     pub kinship: Kinship,
+    /// How far this villager believes the other's word, 0..1. Seeded at
+    /// [`NEUTRAL_CREDIBILITY`] and moved only by a check verdict.
+    #[serde(default = "default_credibility")]
+    pub credibility: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -723,6 +733,14 @@ const fn default_health() -> u8 {
 const fn default_hope() -> f32 {
     2.5
 }
+const fn default_credibility() -> f32 {
+    NEUTRAL_CREDIBILITY
+}
+
+/// Move `value` a fraction of the way toward `baseline`, quantised.
+fn relax(value: f32, baseline: f32, rate: f32) -> f32 {
+    round2((baseline - value).mul_add(rate, value))
+}
 
 impl Agent {
     /// The single way a villager comes into existence. The founding cast and
@@ -764,6 +782,7 @@ impl Agent {
                     respect: NEUTRAL_TRUST,
                     grudge: 0.0,
                     kinship,
+                    credibility: NEUTRAL_CREDIBILITY,
                 }
             })
             .collect();
@@ -831,8 +850,41 @@ impl Agent {
             .map_or(NEUTRAL_TRUST, |(_, v)| *v)
     }
 
+    #[must_use]
+    pub fn credibility_of(&self, other: &str) -> f32 {
+        self.relation_with(other)
+            .map_or(NEUTRAL_CREDIBILITY, |r| r.credibility)
+    }
+
+    pub fn adjust_credibility(&mut self, other: &str, delta: f32) {
+        let r = self.relation_mut(other);
+        r.credibility = round2((r.credibility + delta).clamp(0.0, 1.0));
+    }
+
+    /// The pair's record, created neutral for a name this villager has never
+    /// held a relation with. One constructor for the shape, so a new field on
+    /// a relation cannot be seeded in one path and forgotten in another.
+    fn relation_mut(&mut self, other: &str) -> &mut RelationDetail {
+        let index = self
+            .relations
+            .iter()
+            .position(|r| r.other == other)
+            .unwrap_or_else(|| {
+                self.relations.push(RelationDetail {
+                    other: other.to_owned(),
+                    affinity: NEUTRAL_TRUST,
+                    respect: NEUTRAL_TRUST,
+                    grudge: 0.0,
+                    kinship: Kinship::Acquaintance,
+                    credibility: NEUTRAL_CREDIBILITY,
+                });
+                self.relations.len() - 1
+            });
+        &mut self.relations[index]
+    }
+
     pub fn set_trust(&mut self, other: &str, v: f32) {
-        let v = ((v.clamp(0.0, 4.0)) * 100.0).round() / 100.0;
+        let v = round2(v.clamp(0.0, 4.0));
         if let Some(slot) = self.trust.iter_mut().find(|(n, _)| n == other) {
             slot.1 = v;
         } else {
@@ -855,30 +907,21 @@ impl Agent {
     }
 
     fn sync_relation_from_trust(&mut self, other: &str, trust_val: f32) {
-        if let Some(rel) = self.relations.iter_mut().find(|r| r.other == other) {
-            rel.affinity = f32::midpoint(rel.affinity, trust_val).clamp(0.0, 4.0);
-            if !matches!(
-                rel.kinship,
-                Kinship::Parent | Kinship::Child | Kinship::Sibling | Kinship::Partner
-            ) {
-                rel.kinship = if trust_val >= 3.4 && rel.grudge < 0.5 {
-                    Kinship::Confidant
-                } else if trust_val >= 2.7 {
-                    Kinship::Friend
-                } else if trust_val <= 1.0 || rel.grudge >= 1.5 {
-                    Kinship::Rival
-                } else {
-                    Kinship::Acquaintance
-                };
-            }
-        } else {
-            self.relations.push(RelationDetail {
-                other: other.to_owned(),
-                affinity: trust_val,
-                respect: NEUTRAL_TRUST,
-                grudge: 0.0,
-                kinship: Kinship::Acquaintance,
-            });
+        let rel = self.relation_mut(other);
+        rel.affinity = f32::midpoint(rel.affinity, trust_val).clamp(0.0, 4.0);
+        if !matches!(
+            rel.kinship,
+            Kinship::Parent | Kinship::Child | Kinship::Sibling | Kinship::Partner
+        ) {
+            rel.kinship = if trust_val >= 3.4 && rel.grudge < 0.5 {
+                Kinship::Confidant
+            } else if trust_val >= 2.7 {
+                Kinship::Friend
+            } else if trust_val <= 1.0 || rel.grudge >= 1.5 {
+                Kinship::Rival
+            } else {
+                Kinship::Acquaintance
+            };
         }
     }
 
@@ -1051,6 +1094,63 @@ impl Agent {
                 Role::Forager => "search the woods and field margins for wild stores".into(),
             }
         };
+    }
+
+    /// What a villager feels cools toward its baseline when nothing renews
+    /// it: a grudge needs keeping, esteem needs earning again, hope is a
+    /// weather rather than a possession, and a caught liar's word climbs
+    /// slowly back to the benefit of the doubt. Without this every quantity
+    /// in the social model only ratchets upward — 600 measured turns left 97
+    /// of 148 ordered pairs at "confidant", mean trust 3.3, hope 4.0 and
+    /// standing 4.0, so day 600 read like day 12 with older names.
+    fn cool(&mut self) {
+        self.hope = relax(self.hope, default_hope(), 0.05);
+        self.standing = relax(self.standing, STARTING_STANDING, 0.05);
+        for r in &mut self.relations {
+            // Slower than trust: a grudge is nursed, not merely felt.
+            r.grudge *= 0.98;
+            r.credibility = relax(r.credibility, NEUTRAL_CREDIBILITY, 0.05);
+        }
+        let pairs: Vec<(String, f32)> = self.trust.clone();
+        for (other, v) in pairs {
+            // Only warmth cools. A pair already below neutral has a reason to
+            // be there — a slight, a theft, a broken word — and the day clock
+            // is not an apology; mending that is the work of the acts
+            // themselves. Cooling both ends erased every rival in the village
+            // in 600 measured turns.
+            if v > NEUTRAL_TRUST {
+                self.set_trust(&other, relax(v, NEUTRAL_TRUST, 0.03));
+            }
+        }
+    }
+
+    /// The level this villager's stress settles toward: what the body is
+    /// asking for this turn. A hard week should tell on the mind without one
+    /// missed meal rewriting a villager, so settlement moves a tenth of the
+    /// way here rather than assigning it. Before this the village's only
+    /// stressor was a death: 600 measured turns left every villager at 0.0
+    /// stress and the village's morale pinned at 3.95.
+    fn strain(&self, season: Season) -> f32 {
+        let mut strain = 0.0_f32;
+        if self.hunger >= 2 {
+            strain += 1.2;
+        }
+        if self.hunger >= 3 {
+            strain += 0.8;
+        }
+        if self.thirst >= 2 {
+            strain += 0.8;
+        }
+        if self.warmth == 0 {
+            strain += 0.6;
+        }
+        if self.ailment.is_some() {
+            strain += 0.8;
+        }
+        if season == Season::Winter && self.warmth == 0 {
+            strain += 0.3;
+        }
+        strain.clamp(0.0, 4.0)
     }
 
     /// Adopt an observer-set resolve: the only way `explicit_goal` is born.
@@ -1594,34 +1694,7 @@ impl World {
                     died.push((a.name.clone(), a.place));
                 }
             }
-            // A hard day tells on the mind, and a good one takes the edge
-            // off. Each complaint the body has this turn names the level
-            // stress settles toward, and the mind moves a tenth of the way
-            // there, so a bad week shows in the mood ladder while one
-            // missed meal does not rewrite a villager. Before this the only
-            // stressor in the village was a death: 600 measured turns left
-            // every villager at 0.0 stress and the village's morale pinned
-            // at 3.95.
-            let mut strain = 0.0_f32;
-            if a.hunger >= 2 {
-                strain += 1.2;
-            }
-            if a.hunger >= 3 {
-                strain += 0.8;
-            }
-            if a.thirst >= 2 {
-                strain += 0.8;
-            }
-            if a.warmth == 0 {
-                strain += 0.6;
-            }
-            if a.ailment.is_some() {
-                strain += 0.8;
-            }
-            if season == Season::Winter && a.warmth == 0 {
-                strain += 0.3;
-            }
-            a.stress = (strain - a.stress).mul_add(0.1, a.stress).clamp(0.0, 4.0);
+            a.stress = relax(a.stress, a.strain(season), 0.1);
             a.refresh_mood_and_goal(season);
         }
         for (name, place) in died {
@@ -1729,34 +1802,8 @@ impl World {
             self.day += 1;
             self.weather = self.rng.next_f32().mul_add(0.9, 0.6);
             self.set_weather(self.weather);
-            self.cool();
-        }
-    }
-
-    /// What a village feels cools toward its baseline when nothing renews
-    /// it: a grudge needs keeping, esteem needs earning again, and hope is a
-    /// weather rather than a possession. Without this every quantity in the
-    /// social model only ratchets upward — 600 measured turns left 97 of 148
-    /// ordered pairs at "confidant", mean trust 3.3, hope 4.0 and standing
-    /// 4.0, so day 600 read like day 12 with older names.
-    fn cool(&mut self) {
-        for a in self.agents.iter_mut().filter(|a| a.alive) {
-            a.hope = (default_hope() - a.hope).mul_add(0.05, a.hope);
-            a.standing = (STARTING_STANDING - a.standing).mul_add(0.05, a.standing);
-            for r in &mut a.relations {
-                // Slower than trust: a grudge is nursed, not merely felt.
-                r.grudge *= 0.98;
-            }
-            let pairs: Vec<(String, f32)> = a.trust.clone();
-            for (other, v) in pairs {
-                // Only warmth cools. A pair already below neutral has a
-                // reason to be there — a slight, a theft, a broken word — and
-                // the day clock is not an apology; mending that is the work
-                // of the acts themselves. Cooling both ends erased every
-                // rival in the village in 600 measured turns.
-                if v > NEUTRAL_TRUST {
-                    a.set_trust(&other, (NEUTRAL_TRUST - v).mul_add(0.03, v));
-                }
+            for a in self.agents.iter_mut().filter(|a| a.alive) {
+                a.cool();
             }
         }
     }

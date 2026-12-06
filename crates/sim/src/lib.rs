@@ -28,6 +28,12 @@ mod speaker;
 pub mod turn;
 mod world;
 
+/// Two decimals, so a score that reaches JSON is a number a reader can hold in
+/// their head rather than `0.8999999761581421`.
+pub(crate) fn round2(x: f32) -> f32 {
+    (x * 100.0).round() / 100.0
+}
+
 pub use action::{
     action_phrase, affordances, apply, apply_decision, shortlist, Intent, Outcome, SocialAct, Verb,
     NOVELTY_WINDOW,
@@ -58,7 +64,8 @@ pub use turn::{
 pub use world::{
     mix_personas, Agent, Ailment, Event, EventKind, Kinship, Mood, Place, PlaceState, Promise,
     RelationDetail, Role, Season, Skills, TimeOfDay, WeatherKind, World, ADJACENCY, BIRTH_COST,
-    BIRTH_MIN_AGE, BIRTH_TRUST, CHILD_FOOD, NEUTRAL_TRUST, PLACES, POPULATION_CAP,
+    BIRTH_MIN_AGE, BIRTH_TRUST, CHILD_FOOD, NEUTRAL_CREDIBILITY, NEUTRAL_TRUST, PLACES,
+    POPULATION_CAP,
 };
 
 #[cfg(test)]

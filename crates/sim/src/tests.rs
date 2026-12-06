@@ -1,6 +1,6 @@
 use crate::action::{affordances, apply, Intent, SocialAct};
 use crate::memory::{Memory, MemoryKind};
-use crate::world::{EventKind, Place, World};
+use crate::world::{EventKind, Place, World, NEUTRAL_CREDIBILITY};
 
 #[test]
 fn founding_cast_is_complete() {
@@ -505,6 +505,64 @@ fn the_morale_bias_survives_a_save_round_trip() {
     assert!(
         back.village_morale >= morale_before,
         "a reloaded blessing still lifts at settle"
+    );
+}
+
+#[test]
+fn a_caught_lie_costs_a_speaker_their_hearing() {
+    // The check already stops a discredited line from moving trust. What
+    // survives the turn is what the listener now thinks of the speaker: the
+    // same credible line lands softer on ears that have heard a lie.
+    let mut lied = World::founding(7);
+    let mut clean = World::founding(7);
+    let names: Vec<String> = lied.living().map(|a| a.name.clone()).collect();
+    let (speaker, listener) = (names[0].clone(), names[1].clone());
+    for w in [&mut lied, &mut clean] {
+        let place = w.agent(&speaker).unwrap().place;
+        w.agent_mut(&listener).unwrap().place = place;
+    }
+    let decision = policy::Decision {
+        action: "speak".into(),
+        verb: Verb::Speak,
+        place: None,
+        act: SocialAct::Gratitude,
+        addressee: Some(listener.clone()),
+        motive: policy::Motive::Duty,
+        job: None,
+        confidence: 0.6,
+        dilemma: None,
+        factors: vec![],
+        rejected: vec![],
+    };
+    let line = "You kept the field from the frost, and I remember it.";
+    crate::action::apply_decision(
+        &mut lied,
+        &speaker,
+        &decision,
+        line,
+        SocialAct::Gratitude,
+        check::DISCREDITED,
+        2.2,
+        Some("the count of food (2)"),
+    );
+    assert!(lied.agent(&listener).unwrap().credibility_of(&speaker) < NEUTRAL_CREDIBILITY);
+    for w in [&mut lied, &mut clean] {
+        crate::action::apply_decision(
+            w,
+            &speaker,
+            &decision,
+            line,
+            SocialAct::Gratitude,
+            check::GROUNDED,
+            2.2,
+            None,
+        );
+    }
+    let heard = lied.agent(&listener).unwrap().trust_of(&speaker);
+    let earned = clean.agent(&listener).unwrap().trust_of(&speaker);
+    assert!(
+        heard < earned,
+        "a line from a caught liar lands softer: {heard} vs {earned}"
     );
 }
 
@@ -1737,7 +1795,6 @@ fn the_soak_holds_the_invariants() {
         let mut w = World::founding(seed);
         let mut saw_birth = false;
         let mut turn_ms: Vec<u128> = Vec::with_capacity(200);
-        let start = std::time::Instant::now();
         for _ in 0..200 {
             let t0 = std::time::Instant::now();
             let rec = turn::step(&mut w).expect("no unexpected halt in the soak");
@@ -1780,7 +1837,6 @@ fn the_soak_holds_the_invariants() {
         turn_ms.sort_unstable();
         let median = turn_ms[turn_ms.len() / 2];
         assert!(median < 50, "seed {seed}: median turn took {median} ms");
-        let _ = start;
     }
     // The discredited rate sits inside its band: only lies can fail, and the
     // lie rate is capped.
