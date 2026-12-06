@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, RichText};
-use society_server::{AppState, TurnRecord};
+use society_server::{AppState, TurnLog};
 use society_sim::turn::AgentTurn;
 use society_sim::{Agent, Building, BuildingKind, Event, EventKind, Place, PlaceState, World};
 
@@ -71,7 +71,7 @@ struct App {
     ring_layout: Option<RingLayout>,
     motion: BTreeMap<String, Motion>,
     frame_pacing: FramePacing,
-    turns: Vec<TurnRecord>,
+    turns: TurnLog,
     selected: Option<String>,
     selected_place: Option<String>,
     inspector: Option<Inspector>,
@@ -1335,7 +1335,7 @@ impl App {
             ring_layout: None,
             motion: BTreeMap::new(),
             frame_pacing: FramePacing::default(),
-            turns: Vec::new(),
+            turns: TurnLog::new(),
             selected: if select_none {
                 None
             } else {
@@ -1402,7 +1402,7 @@ impl App {
 
     fn poll(&mut self) {
         // Revisions cover same-turn interventions, failed saves, and resets too.
-        // Do not clone hundreds of records or recompute the report at 120 Hz.
+        // Copy only shared turn handles when the observed revision advances.
         let state = self.state.clone();
         let revision = state
             .observer_revision
@@ -1430,7 +1430,7 @@ impl App {
                                 }
                             }
                             self.feed_heights.remove(&old.turn);
-                            if let Some(record) = self.turns.last() {
+                            if let Some(record) = self.turns.back() {
                                 self.feed_heights.remove(&record.turn);
                             }
                         }
@@ -3805,6 +3805,7 @@ const fn event_style(kind: EventKind) -> (&'static str, Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use society_server::TurnRecord;
 
     fn observer(world: World, rt: &tokio::runtime::Runtime) -> App {
         let save_path =
@@ -3814,7 +3815,7 @@ mod tests {
             AppState {
                 observer_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 world: Arc::new(tokio::sync::Mutex::new(world)),
-                run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                run: Arc::new(tokio::sync::Mutex::new(TurnLog::new())),
                 telemetry: Arc::new(society_server::telemetry::Telemetry::open(&save_path, true)),
                 save_path,
                 save_writer: Arc::default(),
@@ -3909,12 +3910,14 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut app = observer(World::founding(7), &rt);
         app.turns = (1..=240)
-            .map(|turn| TurnRecord {
-                turn,
-                day: 0,
-                agents: vec![silent_turn(Some("A remembered quiet turn"))],
-                births: Vec::new(),
-                summary: society_sim::turn::TurnSummary::default(),
+            .map(|turn| {
+                Arc::new(TurnRecord {
+                    turn,
+                    day: 0,
+                    agents: vec![silent_turn(Some("A remembered quiet turn"))],
+                    births: Vec::new(),
+                    summary: society_sim::turn::TurnSummary::default(),
+                })
             })
             .collect();
         let initial = render(&mut app, Tab::Feed, [1120.0, 760.0]);
@@ -4047,7 +4050,7 @@ mod tests {
         let records_for_events = world;
         let last = records.last().unwrap().clone();
         records.resize(society_server::TURN_LOG_CAP, last);
-        *app.state.run.blocking_lock() = records;
+        *app.state.run.blocking_lock() = records.into_iter().map(Arc::new).collect();
         {
             let mut world = app.state.world.blocking_lock();
             world.events = records_for_events
@@ -4407,7 +4410,8 @@ mod tests {
             }
             app.poll();
             assert_eq!(
-                serde_json::to_value(&app.turns).unwrap(),
+                serde_json::to_value(app.turns.iter().map(Arc::as_ref).collect::<Vec<_>>())
+                    .unwrap(),
                 serde_json::to_value(&expected_records).unwrap()
             );
             assert_eq!(
@@ -4669,13 +4673,13 @@ mod tests {
     fn feed_filters_hide_unmatched_eventless_turns() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut app = observer(World::founding(7), &rt);
-        app.turns.push(TurnRecord {
+        app.turns.push_back(Arc::new(TurnRecord {
             turn: 999,
             day: 1,
             agents: vec![silent_turn(Some("Unique rejection reason"))],
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
-        });
+        }));
         app.feed_search = "no such villager".into();
         let text = render(&mut app, Tab::Feed, [900.0, 600.0]);
         assert!(text.contains("No events match these filters."));
@@ -4697,7 +4701,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let w = World::founding(7);
         let mut app = observer(w, &rt);
-        app.turns.push(TurnRecord {
+        app.turns.push_back(Arc::new(TurnRecord {
             turn: 3,
             day: 1,
             agents: vec![AgentTurn {
@@ -4723,7 +4727,7 @@ mod tests {
             }],
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
-        });
+        }));
         render(&mut app, Tab::Feed, [1120.0, 1200.0])
     }
 
@@ -4810,7 +4814,7 @@ mod tests {
         assert!(insp.contains("Decision factors"), "{insp}");
         assert!(insp.contains("no decision recorded this session"), "{insp}");
 
-        app.turns.push(TurnRecord {
+        let recorded = Arc::new(TurnRecord {
             turn: 1,
             day: 0,
             agents: vec![{
@@ -4822,7 +4826,15 @@ mod tests {
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
         });
+        app.state
+            .run
+            .blocking_lock()
+            .push_back(Arc::clone(&recorded));
+        app.state
+            .observer_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         app.poll();
+        assert!(Arc::ptr_eq(app.turns.back().unwrap(), &recorded));
         let insp = render(&mut app, Tab::Inspector, [1120.0, 1200.0]);
         assert!(insp.contains("profession_ready: 3.00"), "{insp}");
         assert!(insp.contains("mood_pull: 1.00"), "{insp}");

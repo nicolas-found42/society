@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use society_sim::{turn, Event, Place, World};
 
@@ -25,7 +25,7 @@ pub struct AppState {
     pub world: Arc<tokio::sync::Mutex<World>>,
     /// In-memory observer cache generation, including same-turn mutations.
     pub observer_revision: Arc<std::sync::atomic::AtomicU64>,
-    pub run: Arc<tokio::sync::Mutex<Vec<turn::TurnRecord>>>,
+    pub run: Arc<tokio::sync::Mutex<crate::TurnLog>>,
     /// Where this village lives on disk. The only path the server knows.
     pub save_path: std::path::PathBuf,
     pub save_writer: Arc<std::sync::Mutex<crate::persistence::SaveWriter>>,
@@ -112,7 +112,11 @@ impl AppState {
 
     /// Append turn records, keeping the in-memory log bounded.
     pub async fn record(&self, recs: impl IntoIterator<Item = turn::TurnRecord>) {
-        crate::push_bounded(&mut *self.run.lock().await, recs);
+        self.record_shared(recs.into_iter().map(Arc::new)).await;
+    }
+
+    async fn record_shared(&self, recs: impl IntoIterator<Item = Arc<turn::TurnRecord>>) {
+        crate::retain_turns(&mut *self.run.lock().await, recs);
         self.observer_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -666,7 +670,10 @@ async fn agent_detail(State(s): State<AppState>, Path(name): Path<String>) -> Re
     // what the inspector's factors panel shows, and the observable answer to
     // "why did she do that".
     let run = s.run.lock().await;
-    let extra = [("factors", last_factors(&run, &a.name))];
+    let extra = [(
+        "factors",
+        find_factors(run.iter().rev().map(Arc::as_ref), &a.name),
+    )];
     let bytes = serde_json::to_vec(&crate::observer::AgentView::complete(a).with_extra(&extra))
         .expect("the agent serializes");
     json_response(bytes)
@@ -676,8 +683,14 @@ async fn agent_detail(State(s): State<AppState>, Path(name): Path<String>) -> Re
 /// when she has not spoken a decision into the retained log yet.
 #[must_use]
 pub fn last_factors(run: &[turn::TurnRecord], name: &str) -> Value {
-    run.iter()
-        .rev()
+    find_factors(run.iter().rev(), name)
+}
+
+fn find_factors<'a>(
+    mut newest_first: impl Iterator<Item = &'a turn::TurnRecord>,
+    name: &str,
+) -> Value {
+    newest_first
         .find_map(|r| r.agents.iter().find(|at| at.name == name))
         .map_or(Value::Null, |at| json!(at.factors))
 }
@@ -700,7 +713,7 @@ struct EventPageRows<'a> {
     range: std::ops::Range<usize>,
 }
 
-impl serde::Serialize for EventPageRows<'_> {
+impl Serialize for EventPageRows<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Preserve the numeric representation of the previous JSON Value
         // response without retaining all those values in memory together.
@@ -799,7 +812,7 @@ async fn log_tail(State(s): State<AppState>, Query(q): Query<LogQuery>) -> Json<
             let at = (0..rows.len())
                 .find(|i| mine[*i] && rows[*i].turn > record.turn)
                 .unwrap_or(rows.len());
-            rows.insert(at, record.clone());
+            rows.insert(at, record.as_ref().clone());
             envelopes.insert(at, Value::Null);
             mine.insert(at, true);
         }
@@ -927,6 +940,59 @@ struct TurnRequest {
     turns: Option<usize>,
 }
 
+struct TurnReply<'a> {
+    fields: serde_json::Map<String, Value>,
+    records: &'a [Arc<turn::TurnRecord>],
+}
+
+impl<'a> TurnReply<'a> {
+    fn new(records: &'a [Arc<turn::TurnRecord>], turn: u64, telemetry: &Value) -> Self {
+        let Value::Object(fields) = json!({
+            "turns": records.len(),
+            "turn": turn,
+            "saved": !records.is_empty(),
+            "telemetry": telemetry,
+            "records": null,
+        }) else {
+            unreachable!("the turn reply has named fields");
+        };
+        Self { fields, records }
+    }
+}
+
+impl Serialize for TurnReply<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
+        for (key, value) in &self.fields {
+            if key == "records" {
+                map.serialize_entry(key, &TurnReplyRecords(self.records))?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct TurnReplyRecords<'a>(&'a [Arc<turn::TurnRecord>]);
+
+impl Serialize for TurnReplyRecords<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeSeq as _};
+
+        // The prior JSON response went through Value, including its float
+        // representation and map order. Retain only one such tree at a time.
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for record in self.0 {
+            let row = serde_json::to_value(record.as_ref()).map_err(S::Error::custom)?;
+            seq.serialize_element(&row)?;
+        }
+        seq.end()
+    }
+}
+
 #[allow(
     clippy::significant_drop_tightening,
     reason = "the world lock is held for the whole request on purpose"
@@ -967,7 +1033,7 @@ async fn run_turns(
                 // unwritten world is a reset waiting to happen.
                 let (save, row) = s.commit_turn_evidence(&world, &rec, "api", started).await;
                 let record_turn = rec.turn;
-                records.push(rec);
+                records.push(Arc::new(rec));
                 if let (true, Some(started)) = (save.is_ok() && index + 1 == n, request) {
                     final_audit = Some(PendingTurnAudit {
                         state: &s,
@@ -995,7 +1061,7 @@ async fn run_turns(
     let world_turn = world.turn;
     let mut telemetry = s.telemetry.status();
     if !records.is_empty() {
-        s.record(records.iter().cloned()).await;
+        s.record_shared(records.iter().cloned()).await;
     }
     let batched = final_audit.is_some();
     if let Some(audit) = final_audit {
@@ -1018,17 +1084,9 @@ async fn run_turns(
         )
             .into_response();
     }
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({
-            "turns": committed,
-            "turn": world_turn,
-            "saved": !records.is_empty(),
-            "telemetry": telemetry,
-            "records": records,
-        })),
-    )
-        .into_response();
+    let reply = TurnReply::new(&records, world_turn, &telemetry);
+    let mut response =
+        json_response(serde_json::to_vec(&reply).expect("the turn reply serializes"));
     if batched {
         response.extensions_mut().insert(TurnRequestAudited);
     } else {
@@ -1570,18 +1628,46 @@ mod tests {
             births: Vec::new(),
             summary: turn::TurnSummary::default(),
         };
-        let mut run = Vec::new();
+        let mut run = crate::TurnLog::new();
         for t in 0..(crate::TURN_LOG_CAP as u64 * 2) {
-            crate::push_bounded(&mut run, std::iter::once(rec(t)));
+            crate::retain_turns(&mut run, std::iter::once(Arc::new(rec(t))));
         }
         assert_eq!(run.len(), crate::TURN_LOG_CAP);
-        assert_eq!(run.first().unwrap().turn, crate::TURN_LOG_CAP as u64);
-        assert_eq!(run.last().unwrap().turn, crate::TURN_LOG_CAP as u64 * 2 - 1);
+        assert_eq!(run.front().unwrap().turn, crate::TURN_LOG_CAP as u64);
+        assert_eq!(run.back().unwrap().turn, crate::TURN_LOG_CAP as u64 * 2 - 1);
 
         // A batch larger than the cap keeps only its tail.
-        crate::push_bounded(&mut run, (0..crate::TURN_LOG_CAP as u64 + 5).map(rec));
+        crate::retain_turns(
+            &mut run,
+            (0..crate::TURN_LOG_CAP as u64 + 5).map(|t| Arc::new(rec(t))),
+        );
         assert_eq!(run.len(), crate::TURN_LOG_CAP);
-        assert_eq!(run.last().unwrap().turn, crate::TURN_LOG_CAP as u64 + 4);
+        assert_eq!(run.back().unwrap().turn, crate::TURN_LOG_CAP as u64 + 4);
+    }
+
+    #[test]
+    fn streamed_turn_reply_keeps_the_previous_json_bytes() {
+        let mut world = World::founding(7);
+        let mut first = turn::step(&mut world).unwrap();
+        first.agents[0].factors = vec![("cost".into(), -0.0), ("reward".into(), 0.7)];
+        first.agents[0].confidence = Some(f32::NAN);
+        let second = turn::step(&mut world).unwrap();
+        let records = [Arc::new(first), Arc::new(second)];
+        for count in [0, 1, records.len()] {
+            let records = &records[..count];
+            let legacy = json!({
+                "turns": count,
+                "turn": 2,
+                "saved": !records.is_empty(),
+                "telemetry": {"status": "ready"},
+                "records": records.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            });
+            let reply = TurnReply::new(records, 2, &json!({"status": "ready"}));
+            assert_eq!(
+                serde_json::to_vec(&reply).unwrap(),
+                serde_json::to_vec(&legacy).unwrap()
+            );
+        }
     }
     #[test]
     fn observer_api_exposes_the_living_village_and_the_whole_memory_of_one_villager() {
@@ -1718,7 +1804,7 @@ mod tests {
         let state = AppState {
             observer_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             world: Arc::new(tokio::sync::Mutex::new(World::founding(7))),
-            run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            run: Arc::new(tokio::sync::Mutex::new(crate::TurnLog::new())),
             telemetry: Arc::new(crate::telemetry::Telemetry::open(&save, true)),
             save_path: save.clone(),
             save_writer: Arc::default(),

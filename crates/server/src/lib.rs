@@ -19,6 +19,7 @@ pub use devserver::{AppState, DEFAULT_PORT};
 pub use observer::social_fabric;
 pub use society_sim::turn::{AgentTurn, BirthRecord, TurnRecord, TurnSummary};
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,6 +29,8 @@ use society_sim::World;
 /// Turns kept in memory for `/log` and the feed. A village left running for
 /// days must not grow memory without limit.
 pub const TURN_LOG_CAP: usize = 240;
+/// The live server and desktop snapshots share immutable decisions.
+pub type TurnLog = VecDeque<Arc<TurnRecord>>;
 
 /// High-level snapshot of village vitals for UI headers and headless monitors.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -78,6 +81,15 @@ pub fn push_bounded(run: &mut Vec<TurnRecord>, recs: impl IntoIterator<Item = Tu
     }
 }
 
+pub(crate) fn retain_turns(run: &mut TurnLog, recs: impl IntoIterator<Item = Arc<TurnRecord>>) {
+    for record in recs {
+        while run.len() >= TURN_LOG_CAP {
+            run.pop_front();
+        }
+        run.push_back(record);
+    }
+}
+
 /// Boot at the resolved save path. `--reset` clears the save first, then founds
 /// a new world and records the discontinuity in it.
 ///
@@ -114,7 +126,7 @@ pub fn boot(
     let state = AppState {
         observer_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         world: Arc::new(tokio::sync::Mutex::new(world)),
-        run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        run: Arc::new(tokio::sync::Mutex::new(TurnLog::new())),
         telemetry: Arc::new(telemetry::Telemetry::open(save_path, fresh)),
         save_path: save_path.to_path_buf(),
         save_writer: Arc::new(std::sync::Mutex::new(writer)),
