@@ -162,11 +162,10 @@ pub(super) fn load(mut reader: BufReader<File>, path: &Path) -> Result<(World, C
         decode(&mut reader, bytes, crc, path)?
     } else {
         let checked = Checked::new((&mut reader).take(bytes));
-        let blocks = checkpoint_blocks::Decoder::new(checked);
-        let mut input = BufReader::with_capacity(BUFFER, blocks);
+        // The decoder already retains a decompressed block for byte reads.
+        let mut input = checkpoint_blocks::Decoder::new(checked);
         let envelope = serde_json::from_reader(&mut input).map_err(|e| invalid(e.to_string()))?;
-        let checked = input.into_inner().inner;
-        validate_checksum(checked, crc, path)?;
+        validate_checksum(input.inner, crc, path)?;
         envelope
     };
     if envelope.version != SAVE_VERSION {

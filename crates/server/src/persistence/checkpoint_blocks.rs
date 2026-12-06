@@ -100,10 +100,9 @@ impl<R: Read> Decoder<R> {
         }
         Ok(true)
     }
-}
 
-impl<R: Read> Read for Decoder<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+    #[inline(never)]
+    fn read_chunk(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || (self.offset == self.decoded.len() && !self.read_block()?) {
             return Ok(0);
         }
@@ -111,6 +110,22 @@ impl<R: Read> Read for Decoder<R> {
         out[..count].copy_from_slice(&self.decoded[self.offset..self.offset + count]);
         self.offset += count;
         Ok(count)
+    }
+}
+
+impl<R: Read> Read for Decoder<R> {
+    #[inline]
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        // Streaming JSON asks for one byte at a time. Read directly from
+        // the current decompressed block until the next block is needed.
+        if let [byte] = out {
+            if let Some(&value) = self.decoded.get(self.offset) {
+                *byte = value;
+                self.offset += 1;
+                return Ok(1);
+            }
+        }
+        self.read_chunk(out)
     }
 }
 
@@ -147,5 +162,37 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn checkpoint_decoding_mix_of_single_byte_and_bulk_reads_keeps_block_boundaries() {
+        let mut encoded = Encoder::new(Vec::new());
+        encoded.write_all(&vec![b'a'; BLOCK_SIZE]).unwrap();
+        let mut bytes = encoded.inner;
+        let raw = b"raw!";
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(raw);
+        let mut encoded = Encoder::new(bytes);
+        encoded.write_all(&vec![b'b'; BLOCK_SIZE]).unwrap();
+
+        let mut input = Decoder::new(encoded.inner.as_slice());
+        let mut bulk = vec![0; BLOCK_SIZE + 1];
+        assert_eq!(input.read(&mut []).unwrap(), 0);
+        assert_eq!(input.read(&mut bulk).unwrap(), BLOCK_SIZE);
+        assert!(bulk[..BLOCK_SIZE].iter().all(|&byte| byte == b'a'));
+        let mut one = [0];
+        for &expected in raw {
+            assert_eq!(input.read(&mut one).unwrap(), 1);
+            assert_eq!(one, [expected]);
+        }
+        for _ in 0..BLOCK_SIZE - 1 {
+            assert_eq!(input.read(&mut one).unwrap(), 1);
+            assert_eq!(one, [b'b']);
+        }
+        assert_eq!(input.read(&mut bulk).unwrap(), 1);
+        assert_eq!(bulk[0], b'b');
+        assert_eq!(input.read(&mut one).unwrap(), 0);
+        assert_eq!(input.read(&mut bulk).unwrap(), 0);
     }
 }
