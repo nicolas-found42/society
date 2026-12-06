@@ -42,59 +42,103 @@ const PACKED_SYMBOL_LIMIT: usize = 1 << 12;
 
 #[derive(Clone, Debug)]
 pub(crate) enum SharedSymbols {
-    // Adjacent pairs occupy three bytes. An odd final symbol occupies two.
-    Packed(Box<[u8]>),
+    Packed { bytes: Box<[u8]>, width: u8 },
     Words(Box<[u16]>),
 }
 
 impl SharedSymbols {
-    const fn bytes_for(count: usize, values: usize) -> usize {
-        if values > PACKED_SYMBOL_LIMIT {
-            count * size_of::<u16>()
+    const fn width(values: usize) -> usize {
+        // Fewer than eight bits would need a separate row count to distinguish
+        // padding from a final symbol. Full words cover the widest catalogs.
+        let highest_symbol = values.saturating_sub(1);
+        if highest_symbol < 1 << 8 {
+            8
+        } else if highest_symbol >= 1 << 15 {
+            16
         } else {
-            (count * 3).div_ceil(2)
+            highest_symbol.ilog2() as usize + 1
         }
     }
 
+    const fn bytes_for(count: usize, values: usize) -> usize {
+        (count * Self::width(values)).div_ceil(8)
+    }
+
     fn new(symbols: Vec<u16>, values: usize) -> Self {
-        if values > PACKED_SYMBOL_LIMIT {
+        let width = Self::width(values);
+        if width == 16 {
             return Self::Words(symbols.into_boxed_slice());
         }
-        let mut bytes = Vec::with_capacity((symbols.len() * 3).div_ceil(2));
-        let (pairs, tail) = symbols.as_chunks::<2>();
-        for &[first, second] in pairs {
-            bytes.extend_from_slice(&[
-                first as u8,
-                ((first >> 8) | (second << 4)) as u8,
-                (second >> 4) as u8,
-            ]);
+        let mut bytes = Vec::with_capacity(Self::bytes_for(symbols.len(), values));
+        if width == 12 {
+            let (pairs, tail) = symbols.as_chunks::<2>();
+            for &[first, second] in pairs {
+                bytes.extend_from_slice(&[
+                    first as u8,
+                    ((first >> 8) | (second << 4)) as u8,
+                    (second >> 4) as u8,
+                ]);
+            }
+            if let [last] = tail {
+                bytes.extend_from_slice(&last.to_le_bytes());
+            }
+        } else {
+            let mut carried = 0_u32;
+            let mut pending = 0;
+            for symbol in symbols {
+                carried |= u32::from(symbol) << pending;
+                bytes.push(carried as u8);
+                carried >>= 8;
+                pending += width - 8;
+                if pending >= 8 {
+                    bytes.push(carried as u8);
+                    carried >>= 8;
+                    pending -= 8;
+                }
+            }
+            if pending > 0 {
+                bytes.push(carried as u8);
+            }
         }
-        if let [last] = tail {
-            bytes.extend_from_slice(&last.to_le_bytes());
+        Self::Packed {
+            bytes: bytes.into_boxed_slice(),
+            width: width as u8,
         }
-        Self::Packed(bytes.into_boxed_slice())
     }
 
     const fn len(&self) -> usize {
         match self {
-            Self::Packed(bytes) => bytes.len() * 2 / 3,
+            Self::Packed { bytes, width } => bytes.len() * 8 / (*width as usize),
             Self::Words(symbols) => symbols.len(),
         }
     }
 
     const fn byte_len(&self) -> usize {
         match self {
-            Self::Packed(bytes) => bytes.len(),
+            Self::Packed { bytes, .. } => bytes.len(),
             Self::Words(symbols) => size_of_val(&**symbols),
         }
     }
 
     fn get(&self, index: usize) -> usize {
         match self {
-            Self::Packed(bytes) => {
+            Self::Packed { bytes, width: 8 } => usize::from(bytes[index]),
+            Self::Packed { bytes, width: 12 } => {
                 let start = index + index / 2;
                 let pair = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
                 usize::from(pair >> (4 * (index & 1))) & (PACKED_SYMBOL_LIMIT - 1)
+            },
+            Self::Packed { bytes, width } => {
+                let bit = index * usize::from(*width);
+                let start = bit / 8;
+                let shift = bit % 8;
+                let low = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+                let high = if shift + usize::from(*width) > 16 {
+                    usize::from(bytes[start + 2]) << 16
+                } else {
+                    0
+                };
+                ((usize::from(low) | high) >> shift) & ((1 << *width) - 1)
             },
             Self::Words(symbols) => usize::from(symbols[index]),
         }
@@ -618,23 +662,29 @@ mod tests {
     }
 
     #[test]
-    fn shared_symbol_width_preserves_the_limit_and_odd_tail() {
-        for values in [vec![], vec![0xfff], vec![0, 0xfff, 0x765, 0xabc, 0xfff]] {
-            let table = SharedSymbols::new(values.clone(), PACKED_SYMBOL_LIMIT);
-            assert!(matches!(&table, SharedSymbols::Packed(bytes)
-                if bytes.len() == (values.len() * 3).div_ceil(2)));
-            assert_eq!(table.len(), values.len());
-            assert!((0..table.len())
-                .map(|id| table.get(id))
-                .eq(values.into_iter().map(usize::from)));
+    fn shared_symbol_widths_preserve_every_byte_boundary_and_tail() {
+        for width in 8_u8..=16 {
+            let limit = 1_usize << width;
+            for count in 0_usize..=65 {
+                let values: Vec<_> = (0..count)
+                    .map(|index| match index % 3 {
+                        0 => (limit - 1) as u16,
+                        1 => 0,
+                        _ => ((index * 4051) % limit) as u16,
+                    })
+                    .collect();
+                let table = SharedSymbols::new(values.clone(), limit);
+                assert!(match &table {
+                    SharedSymbols::Packed { width: stored, .. } => *stored == width && width < 16,
+                    SharedSymbols::Words(_) => width == 16,
+                });
+                assert_eq!(table.byte_len(), (count * usize::from(width)).div_ceil(8));
+                assert_eq!(table.len(), count);
+                assert!((0..count)
+                    .map(|index| table.get(index))
+                    .eq(values.into_iter().map(usize::from)));
+            }
         }
-
-        let wide = vec![0, 4095, 4096, u16::MAX, 17];
-        let table = SharedSymbols::new(wide.clone(), usize::from(u16::MAX) + 1);
-        assert!(matches!(table, SharedSymbols::Words(_)));
-        assert!((0..table.len())
-            .map(|id| table.get(id))
-            .eq(wide.into_iter().map(usize::from)));
     }
 
     #[test]
@@ -663,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_dictionary_uses_full_words_above_the_packed_limit() {
+    fn shared_dictionary_uses_thirteen_bits_above_the_twelve_bit_limit() {
         let values: Vec<_> = (0..=PACKED_SYMBOL_LIMIT)
             .map(|id| HistoryText::from(format!("word {id}")))
             .collect();
@@ -676,7 +726,7 @@ mod tests {
         assert!(matches!(
             &group,
             TextGroup::Shared {
-                symbols: SharedSymbols::Words(_),
+                symbols: SharedSymbols::Packed { width: 13, .. },
                 ..
             }
         ));
@@ -811,14 +861,14 @@ mod tests {
         assert!(matches!(
             &groups[0],
             TextGroup::Shared {
-                symbols: SharedSymbols::Packed(_),
+                symbols: SharedSymbols::Packed { width: 12, .. },
                 ..
             }
         ));
         assert!(matches!(
             &groups[1],
             TextGroup::Shared {
-                symbols: SharedSymbols::Words(_),
+                symbols: SharedSymbols::Packed { width: 13, .. },
                 ..
             }
         ));
