@@ -244,6 +244,9 @@ pub fn router(state: AppState) -> Router {
         .route("/social", get(social_snapshot))
         .route("/agent/{name}", get(agent_detail))
         .route("/places/{id}", get(place_detail))
+        .route("/wards", get(ward_list))
+        .route("/wards/{id}", get(ward_detail))
+        .route("/residents/{id}", get(resident_detail))
         .route("/events", get(events))
         .route("/log", get(log_tail))
         .route("/diagnostics", get(diagnostics_tail))
@@ -307,6 +310,8 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
     let world = s.world.lock().await;
     let halted = world.halted.clone();
     let turn = world.turn;
+    let population = world.population();
+    let completed_buildings = world.completed_buildings();
     drop(world);
     let depth =
         crate::diagnostics::journal_growth(&s.save_path, crate::diagnostics::MAX_QUERY_ENTRIES);
@@ -318,6 +323,9 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
         "engine": "code",
         "halted": halted,
         "population_cap": society_sim::POPULATION_CAP,
+        "core_population_cap": society_sim::POPULATION_CAP,
+        "population": population,
+        "completed_buildings": completed_buildings,
         "birth_cost": society_sim::BIRTH_COST,
         "build": crate::diagnostics::build_version(),
         "telemetry": s.telemetry.status(),
@@ -336,6 +344,63 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
         "last_save_error": s.last_save_error().await,
         "turn": turn,
     }))
+}
+
+#[derive(Deserialize)]
+struct WardPage {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn ward_list(State(s): State<AppState>, Query(q): Query<WardPage>) -> Json<Value> {
+    let w = s.world.lock().await;
+    let wards = w.town.wards();
+    let offset = q.offset.unwrap_or(0).min(wards.len());
+    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+    let end = (offset + limit).min(wards.len());
+    let page: Vec<_> = wards[offset..end]
+        .iter()
+        .map(society_sim::Ward::summary)
+        .collect();
+    let total = wards.len();
+    drop(w);
+    Json(json!({ "total": total, "next_offset": (end < total).then_some(end), "wards": page }))
+}
+
+async fn ward_detail(
+    State(s): State<AppState>,
+    Path(id): Path<usize>,
+) -> (StatusCode, Json<Value>) {
+    let w = s.world.lock().await;
+    let Some(ward) = id
+        .checked_sub(1)
+        .and_then(|index| w.town.wards().get(index))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown ward", "ward": id})),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({"ward": ward.summary(), "buildings": ward.buildings})),
+    )
+}
+
+async fn resident_detail(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> (StatusCode, Json<Value>) {
+    let w = s.world.lock().await;
+    w.town.resident(id).map_or_else(
+        || {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "no living resident with this id", "resident": id})),
+            )
+        },
+        |resident| (StatusCode::OK, Json(json!(resident))),
+    )
 }
 
 async fn state_snapshot(State(s): State<AppState>) -> Response {
@@ -391,6 +456,7 @@ async fn place_detail(State(s): State<AppState>, Path(id): Path<String>) -> Resp
             .map(crate::observer::AgentView::living)
             .collect(),
         crate::observer::recent_place_dialogue(&w, *place, 10),
+        w.buildings.at(*place),
     );
     let bytes = serde_json::to_vec(&view).expect("the place serializes");
     json_response(bytes)
@@ -1768,6 +1834,120 @@ mod tests {
         let (status, body) = halt(State(s.clone()), Json(serde_json::json!({}))).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body:?}");
         assert_eq!(body.0["ok"], false);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn construction_survives_a_save_and_is_visible_per_district() {
+        let (s, root) = test_state("construction-reload");
+        let mut original = World::founding(7);
+        while original.turn < 200
+            && (original.completed_buildings() == 0
+                || original
+                    .buildings
+                    .iter()
+                    .all(society_sim::Building::is_complete))
+        {
+            turn::step(&mut original).unwrap();
+        }
+        let site = original
+            .buildings
+            .iter()
+            .find(|b| !b.is_complete())
+            .unwrap();
+        assert!(original.completed_buildings() > 0);
+        let district = site.district;
+        crate::persistence::save(&original, &s.save_path).unwrap();
+        let mut reloaded = crate::persistence::load(&s.save_path).unwrap().unwrap();
+        assert_eq!(reloaded.buildings, original.buildings);
+        *s.world.lock().await = reloaded.clone();
+
+        let state = state_snapshot(State(s.clone())).await;
+        let state: Value = serde_json::from_slice(
+            &axum::body::to_bytes(state.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["completed_buildings"], original.completed_buildings());
+        let place = place_detail(State(s.clone()), Path(district.id().into())).await;
+        let place: Value = serde_json::from_slice(
+            &axum::body::to_bytes(place.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let district_state = state["places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == district.id())
+            .unwrap();
+        assert_eq!(place["buildings"], district_state["buildings"]);
+        assert!(place["buildings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["completed_turn"].is_null()));
+
+        for _ in 0..12 {
+            let before = turn::step(&mut original).unwrap();
+            let after = turn::step(&mut reloaded).unwrap();
+            assert_eq!(
+                serde_json::to_value(&before).unwrap(),
+                serde_json::to_value(&after).unwrap()
+            );
+            assert_eq!(original.buildings, reloaded.buildings);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ward_pages_and_resident_lookup_share_the_census() {
+        let (s, root) = test_state("population-views");
+        {
+            let mut world = s.world.lock().await;
+            while world.town.wards().is_empty() && world.turn < 3_000 {
+                turn::step(&mut world).unwrap();
+            }
+        }
+        let listing = ward_list(
+            State(s.clone()),
+            Query(WardPage {
+                offset: Some(0),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(listing["total"], 1);
+        assert_eq!(listing["wards"][0]["residents"], 24);
+        assert!(listing["next_offset"].is_null());
+        let (_, ward) = ward_detail(State(s.clone()), Path(1)).await;
+        assert_eq!(ward.0["ward"], listing["wards"][0]);
+        let (status, resident) = resident_detail(State(s.clone()), Path(1)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resident.0["id"], 1);
+        assert_eq!(resident.0["ward"], 1);
+        assert_eq!(resident.0["age"], 39);
+        let empty = ward_list(
+            State(s.clone()),
+            Query(WardPage {
+                offset: Some(usize::MAX),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(empty["wards"], json!([]));
+        assert_eq!(
+            resident_detail(State(s.clone()), Path(0)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ward_detail(State(s), Path(0)).await.0,
+            StatusCode::NOT_FOUND
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

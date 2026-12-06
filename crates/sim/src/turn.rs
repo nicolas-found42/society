@@ -179,7 +179,7 @@ pub fn step(w: &mut World) -> Result<TurnRecord, String> {
         return Err(reason);
     }
     let names: Vec<String> = w.living().map(|a| a.name.clone()).collect();
-    if names.is_empty() {
+    if names.is_empty() && w.town.living() == 0 {
         w.halt("every villager is dead");
         return Err("every villager is dead".into());
     }

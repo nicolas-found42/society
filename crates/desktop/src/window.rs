@@ -10,7 +10,7 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use society_server::{AppState, TurnRecord};
 use society_sim::turn::AgentTurn;
-use society_sim::{Agent, Event, EventKind, Place, PlaceState, World};
+use society_sim::{Agent, Building, BuildingKind, Event, EventKind, Place, PlaceState, World};
 
 const MAP_W: f32 = 420.0;
 const MAP_H: f32 = 360.0;
@@ -158,14 +158,18 @@ struct Snapshot {
     agents: Vec<AgentView>,
     places: Vec<PlaceView>,
     events: Vec<Event>,
+    completed_buildings: usize,
+    population: u64,
+    census_year: u64,
+    wards: Arc<[society_sim::WardSummary]>,
     report: VillageReport,
 }
 
-/// Keep the full simulation records so new fields cannot silently disappear
-/// between the engine and the observer again.
+/// Keep the current agent record; archived facts load in the inspector.
 #[derive(Clone)]
 struct AgentView {
     agent: Agent,
+    fact_count: usize,
     death: Option<DeathView>,
     legal_actions: Vec<String>,
 }
@@ -188,6 +192,8 @@ struct PlaceView {
     place: Place,
     state: PlaceState,
     present: Vec<String>,
+    completed_buildings: usize,
+    site: Option<Building>,
 }
 
 #[derive(Clone)]
@@ -1021,8 +1027,21 @@ impl VillageReport {
 }
 
 impl Snapshot {
-    fn from_world(w: &World) -> Self {
+    fn from_world(w: &World, previous: Option<&Self>) -> Self {
         let report = VillageReport::analyze(w);
+        let census_year = w.town.census_year();
+        let wards = previous
+            .filter(|old| old.turn <= w.turn && old.census_year == census_year)
+            .map_or_else(
+                || {
+                    w.town
+                        .wards()
+                        .iter()
+                        .map(society_sim::Ward::summary)
+                        .collect()
+                },
+                |old| Arc::clone(&old.wards),
+            );
         Self {
             turn: w.turn,
             day: w.day,
@@ -1037,7 +1056,8 @@ impl Snapshot {
                 .agents
                 .iter()
                 .map(|a| AgentView {
-                    agent: a.clone(),
+                    agent: a.observer_copy(),
+                    fact_count: a.facts.len(),
                     legal_actions: if a.alive {
                         society_sim::affordances(w, a)
                     } else {
@@ -1045,13 +1065,24 @@ impl Snapshot {
                     },
                     death: (!a.alive)
                         .then(|| {
-                            w.events
-                                .iter()
-                                .rev()
-                                .find(|e| e.kind == EventKind::Death && e.actor == a.name)
-                                .map(|e| DeathView {
-                                    turn: e.turn,
-                                    cause: death_cause(&e.text),
+                            previous
+                                .filter(|old| old.turn <= w.turn)
+                                .and_then(|old| {
+                                    old.agents.iter().find(|old_agent| {
+                                        old_agent.name == a.name
+                                            && old_agent.born_turn == a.born_turn
+                                    })
+                                })
+                                .and_then(|old_agent| old_agent.death.clone())
+                                .or_else(|| {
+                                    w.events
+                                        .iter()
+                                        .rev()
+                                        .find(|e| e.kind == EventKind::Death && e.actor == a.name)
+                                        .map(|e| DeathView {
+                                            turn: e.turn,
+                                            cause: death_cause(&e.text),
+                                        })
                                 })
                         })
                         .flatten(),
@@ -1063,6 +1094,13 @@ impl Snapshot {
                 .map(|(place, state)| PlaceView {
                     place: *place,
                     state: state.clone(),
+                    completed_buildings: w.buildings.completed_at(*place),
+                    site: w
+                        .buildings
+                        .at(*place)
+                        .last()
+                        .filter(|b| !b.is_complete())
+                        .cloned(),
                     present: w
                         .living()
                         .filter(|a| a.place == *place)
@@ -1082,6 +1120,10 @@ impl Snapshot {
                 .into_iter()
                 .rev()
                 .collect(),
+            completed_buildings: w.completed_buildings(),
+            population: w.population(),
+            census_year,
+            wards,
             report,
         }
     }
@@ -1362,7 +1404,7 @@ impl App {
         if self.observed_revision != Some(revision) {
             if let Ok(w) = state.world.try_lock() {
                 if let Ok(run) = state.run.try_lock() {
-                    let next = Snapshot::from_world(&w);
+                    let next = Snapshot::from_world(&w, self.snapshot.as_ref());
                     if let Some(old) = &self.snapshot {
                         if next.turn <= old.turn {
                             self.feed_heights.clear();
@@ -1729,6 +1771,8 @@ impl App {
                 if let Some(s) = &self.snapshot {
                     ui.label(RichText::new(format!("Day {} · Turn {}", s.day, s.turn)).strong());
                     ui.separator();
+                    ui.label(format!("{} residents", s.population));
+                    ui.separator();
                     ui.label(
                         RichText::new(format!("{} · {}", s.season, s.time_of_day))
                             .color(season_accent(&s.season)),
@@ -2058,15 +2102,119 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Click a villager to inspect. Scroll down for village stockpiles.",
+                        "Click a villager to inspect. Scroll down for buildings and stockpiles.",
                     )
                     .weak()
                     .small(),
                 );
                 ui.add_space(8.0);
                 self.draw_ring(ui, ring_height);
+                self.draw_buildings(ui);
+                self.draw_wards(ui);
                 self.draw_stockpiles(ui);
                 self.draw_world_cards(ui);
+            });
+    }
+
+    fn draw_buildings(&self, ui: &mut egui::Ui) {
+        let Some(s) = &self.snapshot else {
+            return;
+        };
+        ui.heading(format!("Buildings · {} completed", s.completed_buildings));
+        for district in &s.places {
+            let kind = BuildingKind::for_district(district.place);
+            let completed = district.completed_buildings;
+            let site = district.site.as_ref();
+            let label = format!(
+                "{} · {} · {completed} completed",
+                district.place.title(),
+                kind.label()
+            );
+            let label = if let Some(site) = site {
+                format!(
+                    "{label} · under construction {}/{}",
+                    site.work_done,
+                    kind.work_required()
+                )
+            } else {
+                label
+            };
+            if completed == 0 && site.is_none() {
+                ui.label(label);
+                continue;
+            }
+            egui::CollapsingHeader::new(label)
+                .id_salt(("construction", district.place.id()))
+                .show(ui, |ui| {
+                    let Ok(w) = self.state.world.try_lock() else {
+                        ui.label("Waiting for the current turn to finish.");
+                        return;
+                    };
+                    let plots = w.buildings.at(district.place);
+                    egui::ScrollArea::vertical().max_height(240.0).show_rows(
+                        ui,
+                        ui.text_style_height(&egui::TextStyle::Body),
+                        plots.len(),
+                        |ui, range| {
+                            for building in &plots[range] {
+                                if let Some(turn) = building.completed_turn {
+                                    ui.label(format!(
+                                        "{} {} · completed on turn {turn}",
+                                        kind.label(),
+                                        building.plot
+                                    ));
+                                } else {
+                                    ui.label(format!(
+                                        "{} {} · {}/{} timber",
+                                        kind.label(),
+                                        building.plot,
+                                        building.work_done,
+                                        kind.work_required()
+                                    ));
+                                }
+                            }
+                        },
+                    );
+                });
+        }
+        ui.add_space(8.0);
+    }
+
+    fn draw_wards(&self, ui: &mut egui::Ui) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if snapshot.wards.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(format!("Wards · {}", snapshot.wards.len()))
+            .id_salt("town_wards")
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ward_roll")
+                    .max_height(240.0)
+                    .show_rows(
+                        ui,
+                        ui.text_style_height(&egui::TextStyle::Body),
+                        snapshot.wards.len(),
+                        |ui, range| {
+                            for ward in &snapshot.wards[range] {
+                                ui.label(format!(
+                                    "Ward {} ({}, {}) · {}/{} residents · {} buildings",
+                                    ward.id,
+                                    ward.x,
+                                    ward.y,
+                                    ward.residents,
+                                    ward.housing,
+                                    ward.completed_buildings,
+                                ))
+                                .on_hover_text(format!(
+                                    "Grain {} · Water {} · Timber {}",
+                                    ward.grain, ward.water, ward.timber
+                                ));
+                            }
+                        },
+                    );
             });
     }
 
@@ -2235,9 +2383,14 @@ impl App {
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!(
-                        "{}{}\n{} food · {} water · {}/5",
+                        "{}{}{}\n{} food · {} water · {}/5",
                         humanize(p.place.id()),
                         if p.state.hearth_lit { " · lit" } else { "" },
+                        if p.completed_buildings == 0 && p.site.is_none() {
+                            String::new()
+                        } else {
+                            format!(" · {} built", p.completed_buildings)
+                        },
                         p.state.food,
                         p.state.water,
                         p.state.condition
@@ -2935,6 +3088,67 @@ impl App {
             });
     }
 
+    fn draw_fact_page(&self, ui: &mut egui::Ui, name: &str) {
+        const PAGE_SIZE: usize = 24;
+
+        let Ok(world) = self.state.world.try_lock() else {
+            ui.label("Waiting for the current turn to finish.");
+            return;
+        };
+        let Some(agent) = world.agent(name) else {
+            return;
+        };
+        let facts = &agent.facts;
+        if facts.is_empty() {
+            ui.label("No facts recorded.");
+            return;
+        }
+        let page_id = ui.scope_id().with(("facts_page", name));
+        let page = ui
+            .data(|d| d.get_temp::<usize>(page_id).unwrap_or_default())
+            .min((facts.len() - 1) / PAGE_SIZE);
+        let from = page * PAGE_SIZE;
+        let to = (from + PAGE_SIZE).min(facts.len());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(page > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(page_id, page - 1));
+            }
+            if ui
+                .add_enabled(to < facts.len(), egui::Button::new("Next"))
+                .clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(page_id, page + 1));
+            }
+            ui.label(format!("{}–{} of {}", from + 1, to, facts.len()));
+        });
+        for fact in &facts[from..to] {
+            ui.label(format!(
+                "#{} · {}: {} · confidence {:.2}",
+                fact.id, fact.subject, fact.text, fact.confidence
+            ));
+            ui.label(
+                RichText::new(format!(
+                    "Since turn {} · {} · invalidated {} · expired {}",
+                    fact.valid_at,
+                    if fact.live(world.turn) {
+                        "current"
+                    } else {
+                        "historical"
+                    },
+                    fact.invalid_at
+                        .map_or_else(|| "none".into(), |t| t.to_string()),
+                    fact.expired_at
+                        .map_or_else(|| "none".into(), |t| t.to_string()),
+                ))
+                .weak()
+                .small(),
+            );
+        }
+    }
+
     fn draw_inspector(&self, ui: &mut egui::Ui) {
         let Some(insp) = &self.inspector else {
             ui.label("Select a villager from the roster or the map.");
@@ -3220,37 +3434,9 @@ impl App {
                         }
                     },
                 );
-                egui::CollapsingHeader::new(format!("Known facts ({})", a.facts.len())).show(
-                    ui,
-                    |ui| {
-                        if a.facts.is_empty() {
-                            ui.label("No facts recorded.");
-                        }
-                        for fact in &a.facts {
-                            ui.label(format!(
-                                "#{} · {}: {} · confidence {:.2}",
-                                fact.id, fact.subject, fact.text, fact.confidence
-                            ));
-                            ui.label(
-                                RichText::new(format!(
-                                    "Since turn {} · {} · invalidated {} · expired {}",
-                                    fact.valid_at,
-                                    if fact.live(s.turn) {
-                                        "current"
-                                    } else {
-                                        "historical"
-                                    },
-                                    fact.invalid_at
-                                        .map_or_else(|| "none".into(), |t| t.to_string()),
-                                    fact.expired_at
-                                        .map_or_else(|| "none".into(), |t| t.to_string())
-                                ))
-                                .weak()
-                                .small(),
-                            );
-                        }
-                    },
-                );
+                egui::CollapsingHeader::new(format!("Known facts ({})", a.fact_count))
+                    .id_salt(("known_facts", &a.name))
+                    .show(ui, |ui| self.draw_fact_page(ui, &a.name));
                 egui::CollapsingHeader::new("Decision factors (last turn)")
                     .default_open(self.expand_factors)
                     .show(ui, |ui| {
@@ -3459,13 +3645,16 @@ fn inventory_text(food: u32, water: u32, wood: u32, herbs: u32, tools: u32, coin
 
 const fn matches_feed_filter(kind: EventKind, filter: FeedFilter) -> bool {
     use EventKind::{
-        Accusation, Betrayal, Birth, Bond, Confusion, Craft, Death, Divine, Harvest, Heal, Move,
-        Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
+        Accusation, Betrayal, Birth, Bond, Confusion, Construction, Craft, Death, Divine, Harvest,
+        Heal, Move, Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
     };
     match filter {
         FeedFilter::All => true,
         FeedFilter::Social => matches!(kind, Speech | Promise | Bond | Heal | Birth | Rest),
-        FeedFilter::Economy => matches!(kind, Harvest | Transfer | Craft | Repair | Trade | Move),
+        FeedFilter::Economy => matches!(
+            kind,
+            Harvest | Transfer | Construction | Craft | Repair | Trade | Move
+        ),
         FeedFilter::Crisis => matches!(kind, Betrayal | Accusation | Death | Confusion),
         FeedFilter::Sacred => matches!(kind, Divine | Prayer | System),
     }
@@ -3566,8 +3755,8 @@ const fn memory_kind(kind: society_sim::MemoryKind) -> &'static str {
 
 const fn event_style(kind: EventKind) -> (&'static str, Color32) {
     use EventKind::{
-        Accusation, Betrayal, Birth, Bond, Confusion, Craft, Death, Divine, Harvest, Heal, Move,
-        Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
+        Accusation, Betrayal, Birth, Bond, Confusion, Construction, Craft, Death, Divine, Harvest,
+        Heal, Move, Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
     };
     let label = match kind {
         Speech => "Speech",
@@ -3582,6 +3771,7 @@ const fn event_style(kind: EventKind) -> (&'static str, Color32) {
         Birth => "Birth",
         Divine => "Divine",
         Craft => "Crafting",
+        Construction => "Construction",
         Heal => "Healing",
         Prayer => "Prayer",
         Repair => "Repair",
@@ -3593,7 +3783,9 @@ const fn event_style(kind: EventKind) -> (&'static str, Color32) {
     let color = match kind {
         Death | Betrayal | Accusation | Confusion => Color32::from_rgb(230, 140, 120),
         Birth | Heal | Bond => Color32::from_rgb(150, 205, 165),
-        Harvest | Transfer | Craft | Repair | Trade => Color32::from_rgb(215, 190, 130),
+        Harvest | Transfer | Construction | Craft | Repair | Trade => {
+            Color32::from_rgb(215, 190, 130)
+        },
         Divine | Prayer => Color32::from_rgb(190, 165, 230),
         _ => Color32::from_gray(200),
     };
@@ -3671,6 +3863,34 @@ mod tests {
             texts(&clipped.shape, &mut text);
         }
         text
+    }
+
+    #[test]
+    fn world_and_economy_feed_show_villager_construction() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut world = World::founding(7);
+        while world.turn < 100 && world.completed_buildings() == 0 {
+            society_sim::step(&mut world).unwrap();
+        }
+        assert!(world.completed_buildings() > 0);
+        let completed = format!("Buildings · {} completed", world.completed_buildings());
+        let event = world
+            .events
+            .iter()
+            .find(|e| e.action == "construction_complete")
+            .unwrap();
+        let narration = event.text.clone();
+        assert!(matches_feed_filter(event.kind, FeedFilter::Economy));
+        let mut app = observer(world, &rt);
+        app.poll();
+        for width in [760.0, 1440.0] {
+            let map = render(&mut app, Tab::World, [width, 1050.0]);
+            assert!(map.contains(&completed), "{map}");
+        }
+        app.feed_filter = FeedFilter::Economy;
+        app.feed_search = "construction_complete".into();
+        let feed = render(&mut app, Tab::Feed, [1440.0, 1050.0]);
+        assert!(feed.contains(&narration), "{feed}");
     }
 
     #[test]

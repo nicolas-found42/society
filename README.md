@@ -2,9 +2,9 @@
 
 **A village that lives on its own, in code.**
 
-Nine villagers with memory, hunger, grudges and promises live in a ring of seven
-places, decide for themselves what to do and what to say, and are watched doing
-it. There is no language model in the loop: every decision, every spoken line and
+Nine founders with memory, hunger, grudges and promises start around seven
+landmarks. They tend their stores, build, and eventually support a growing town
+whose wards house and employ their own residents. There is no language model in the loop: every decision, every spoken line and
 every check is a rule in the simulation, and the same seed replays the same
 village, every time.
 
@@ -82,8 +82,8 @@ frames per second against a 120 fps target.
 
 Four views, each a different question:
 
-**World** — the ring of seven places, who is where, what each place holds, and
-what is moving. This is the one to watch.
+**World** — the founding landmarks, who is there, what each district has built,
+and the census and supplies of each new ward.
 
 **Council & Economy** — the parish as an institution: the reeve's seat and the
 decrees in force, the market with its scarcity index and prices, households and
@@ -159,9 +159,43 @@ survival need beat it regardless of score.
 **Start over** — explicitly, because a seed alone must never overwrite a village:
 `cargo run -p society --release -- --reset`.
 
+## Watch the settlement grow
+
+Villagers build when they have timber, energy and enough to eat. Local projects
+produce space for stores, jobs and services. Once the village has a cottage and
+a food surplus, an arriving group can settle the first ward. From then on,
+ward population changes through births, infant mortality, hardship and aging. When a crowded ward can
+spare settlers and supplies, settlers take their existing resident IDs to
+an empty plot connected to the street network.
+
+Wards settle their economy and census once per game year. Harvest depends on
+the growing season's weather, available farmland and working-age residents.
+Wells and cisterns supply water. Road neighbors can share spare food and water
+in a shortage. New residents need food, water and finished housing or places in
+the initial camp. Construction is paid for with local timber and labor.
+Small wards build rowhouses, and denser wards add tenements. The named
+founders and their descendants keep their per-turn actions and relationships.
+Ward residents have stable IDs and ages, and their lives are simulated in
+groups with a shared ward and birth year.
+
+To reach both targets headlessly and save the first qualifying turn in a
+separate file, run this from a fresh save path:
+
+```bash
+SOCIETY_SAVE_PATH=data/growth.json cargo run -p society --release -- \
+  --headless --seed 7 --grow-until 1000001 10001 --turn-limit 150000
+```
+
+The batch uses the same engine as `POST /turn`, with one durable save at success.
+The save includes the world's event history. Batch mode omits the per-turn server
+journal and leaves the existing save intact if the turn limit is reached.
+Reopen that path in the window or with `--headless --paused` to examine the result.
+The `population` and `completed_buildings` fields in `/state` include the whole
+settlement. Its `agents` list is the individually simulated core roster.
+
 ## How a turn works
 
-One turn is one pass over the living villagers, then one settlement:
+One turn advances the core villagers and settles the world. Wards update when their census comes due:
 
 ```mermaid
 flowchart TD
@@ -249,6 +283,9 @@ is showing.
 | GET | `/social` | the social and kinship matrix |
 | GET | `/agent/{name}` | one villager with their whole memory and last-decision factors |
 | GET | `/places/{id}` | one place: stores, owner, condition, hearth, fertility |
+| GET | `/wards?offset=N&limit=M` | a page of ward census and supply summaries |
+| GET | `/wards/{id}` | one ward, its address and its completed and unfinished projects |
+| GET | `/residents/{id}` | the age, birth year and current ward of a living ward resident |
 | GET | `/events?since=N&limit=M` | the append-only event log |
 | GET | `/log?since_turn=T` | durable turn records with correlation envelopes |
 | GET | `/diagnostics?limit=N` | boots, turns, resets, injects, halts, save errors |

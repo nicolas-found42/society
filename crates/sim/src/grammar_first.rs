@@ -2,6 +2,35 @@
 //! vocabulary and the coverage floor.
 pub(crate) static FIRST: &[((&str, &str), &[&str])] = &[
     (
+        ("build", "cold"),
+        &["I set another beam", "The boards go here"],
+    ),
+    (
+        ("build", "wary"),
+        &["I think this beam will hold", "Let me fit that board again"],
+    ),
+    (
+        ("build", "plain"),
+        &[
+            "I am fitting timber at the site",
+            "I will set the next beam",
+        ],
+    ),
+    (
+        ("build", "warm"),
+        &[
+            "I like seeing these walls rise",
+            "Here is another beam for our village",
+        ],
+    ),
+    (
+        ("build", "urgent"),
+        &[
+            "I need to set this beam",
+            "Let me get these boards in place",
+        ],
+    ),
+    (
         ("take", "cold"),
         &[
             "I take {count} and answer nothing",

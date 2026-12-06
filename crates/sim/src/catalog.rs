@@ -68,7 +68,7 @@ pub const SPEECH_MENU: [SocialAct; 8] = [
 
 /// The table, in id order. Keep the `id` spellings identical to
 /// [`crate::action::Intent::parse`]; the ids are the wire format.
-pub const ACTIONS: [ActionMeta; 19] = [
+pub const ACTIONS: [ActionMeta; 20] = [
     ActionMeta {
         id: "accuse",
         category: Category::Social,
@@ -77,6 +77,15 @@ pub const ACTIONS: [ActionMeta; 19] = [
         need: Need::None,
         role_affinity: Some(Role::Watchman),
         energy_cost: 0,
+    },
+    ActionMeta {
+        id: "build",
+        category: Category::Work,
+        phrase: "work on a building",
+        implied_act: SocialAct::None,
+        need: Need::None,
+        role_affinity: Some(Role::Artisan),
+        energy_cost: 2,
     },
     ActionMeta {
         id: "chop",
@@ -312,6 +321,7 @@ mod tests {
             "promise",
             "draw_water",
             "chop",
+            "build",
             "gather_herbs",
             "craft",
             "tend",

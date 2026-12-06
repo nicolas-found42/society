@@ -15,6 +15,7 @@
 )]
 
 mod action;
+mod building;
 mod catalog;
 mod check;
 mod grammar;
@@ -25,6 +26,7 @@ mod policy;
 mod profession;
 mod rng;
 mod speaker;
+mod town;
 pub mod turn;
 mod world;
 
@@ -38,6 +40,7 @@ pub use action::{
     action_phrase, affordances, apply, apply_decision, shortlist, Intent, Outcome, SocialAct, Verb,
     NOVELTY_WINDOW,
 };
+pub use building::{Building, BuildingKind, Settlement};
 pub use catalog::{meta_for, ActionMeta, Category, Need, ACTIONS, GO_META, SPEECH_MENU};
 pub use check::{grounded, settle, Claim, Pred, Verdict, DISCREDITED, GROUNDED};
 pub use grammar::{count_rules, missing_cells, FIRST_FLOOR, REGISTER_KEYS, SECOND_FLOOR};
@@ -56,6 +59,9 @@ pub use rng::Rng;
 pub use speaker::{
     speak, Line, LEDGER_WINDOW, LIE_BASE_RATE, LIE_GRUDGE_MULT, LIE_HOPE, LIE_HOPE_MULT,
     LIE_HUNGER_MULT, LIE_PROMISE_MULT, LIE_RATE_CAP, LIE_THREAT_MULT, WORD_BUDGET,
+};
+pub use town::{
+    Census, Resident, ResidentRange, Town, Ward, WardBuilding, WardBuildingKind, WardSummary,
 };
 pub use turn::{
     derived_intensity, register_label_for_mood, step, AgentTurn, BirthRecord, TurnRecord,

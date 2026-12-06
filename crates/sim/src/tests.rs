@@ -1043,6 +1043,8 @@ fn pair_world(seed: u64) -> World {
         day: 0,
         agents,
         places,
+        buildings: crate::Settlement::default(),
+        town: crate::Town::default(),
         events: Vec::new(),
         weather: 1.0,
         weather_kind: crate::world::WeatherKind::Clear,

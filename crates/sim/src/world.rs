@@ -753,6 +753,58 @@ fn relax(value: f32, baseline: f32, rate: f32) -> f32 {
 }
 
 impl Agent {
+    /// Copy the current agent for the desktop observer without the archived
+    /// facts. The inspector reads fact pages directly from the live world.
+    #[must_use]
+    pub fn observer_copy(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            persona: self.persona.clone(),
+            place: self.place,
+            food: self.food,
+            hunger: self.hunger,
+            starving_turns: self.starving_turns,
+            standing: self.standing,
+            alive: self.alive,
+            trust: self.trust.clone(),
+            memories: self.memories.clone(),
+            promise: self.promise.clone(),
+            born_turn: self.born_turn,
+            generation: self.generation,
+            parents: self.parents.clone(),
+            water: self.water,
+            wood: self.wood,
+            herbs: self.herbs,
+            tools: self.tools,
+            coin: self.coin,
+            thirst: self.thirst,
+            energy: self.energy,
+            warmth: self.warmth,
+            health: self.health,
+            ailment: self.ailment,
+            role: self.role,
+            skills: self.skills.clone(),
+            mood: self.mood,
+            stress: self.stress,
+            hope: self.hope,
+            devotion: self.devotion,
+            current_goal: self.current_goal.clone(),
+            explicit_goal: self.explicit_goal.clone(),
+            motive: self.motive.clone(),
+            opinion: self.opinion,
+            partner: self.partner.clone(),
+            relations: self.relations.clone(),
+            beliefs: self.beliefs.clone(),
+            facts: Vec::new(),
+            reflection_poignancy: self.reflection_poignancy,
+            evicted_memories: self.evicted_memories,
+            line_ledger: self.line_ledger.clone(),
+            live_fact_indices: Vec::new(),
+            cached_facts_len: Some(0),
+            cached_facts_tick: 0,
+        }
+    }
+
     /// The single way a villager comes into existence. The founding cast and
     /// every child go through here, so trust seeding, lineage, food and hunger
     /// are one rule rather than two that can drift apart.
@@ -1293,6 +1345,7 @@ pub enum EventKind {
     Heal,
     Prayer,
     Repair,
+    Construction,
     Trade,
     Bond,
     Confusion,
@@ -1338,6 +1391,10 @@ pub struct World {
     pub day: u64,
     pub agents: Vec<Agent>,
     pub places: Vec<(Place, PlaceState)>,
+    #[serde(default)]
+    pub buildings: crate::Settlement,
+    #[serde(default)]
+    pub town: crate::Town,
     pub events: Vec<Event>,
     /// Weather multiplier for harvest this day.
     pub weather: f32,
@@ -1519,6 +1576,8 @@ impl World {
             day: 0,
             agents,
             places,
+            buildings: crate::Settlement::default(),
+            town: crate::Town::default(),
             events: Vec::new(),
             weather: 1.0,
             weather_kind: WeatherKind::Clear,
@@ -1625,10 +1684,10 @@ impl World {
                 harvested += (weather * if p == Place::Field { 2.0 } else { 1.0 }).round() as u32;
             }
         }
-        {
-            let st = self.place_state_mut(Place::Granary);
-            st.food = (st.food + harvested).min(18);
-        };
+        harvested += self.district_buildings(Place::Field).min(2);
+        let granary_capacity = 18 + self.district_buildings(Place::Granary).min(6) * 2;
+        let st = self.place_state_mut(Place::Granary);
+        st.food = (st.food + harvested).min(granary_capacity);
         // Natural regeneration of water at the Well, timber/herbs in the Woods, and hearth upkeep.
         {
             let rain_bonus = if matches!(
@@ -1639,8 +1698,10 @@ impl World {
             } else {
                 1
             };
+            let cisterns = self.district_buildings(Place::Well);
             let well = self.place_state_mut(Place::Well);
-            well.water = (well.water + rain_bonus).min(20);
+            well.water =
+                (well.water + rain_bonus + u32::from(cisterns > 0)).min(20 + cisterns.min(5) * 2);
         };
         // Winter cold cracks the buildings (ticket #25): every third winter
         // turn one place wears down one step to a floor of 1, so a place never
@@ -1654,8 +1715,9 @@ impl World {
             st.condition = st.condition.saturating_sub(1).max(1);
         }
         if turn.is_multiple_of(3) {
+            let sawmills = self.district_buildings(Place::Woods).min(2);
             let woods = self.place_state_mut(Place::Woods);
-            woods.wood = (woods.wood + 1).min(16);
+            woods.wood = (woods.wood + 1 + sawmills).min(16);
             if season != Season::Winter {
                 woods.herbs = (woods.herbs + 1).min(10);
             }
@@ -1670,6 +1732,8 @@ impl World {
             }
         }
         let hut_lit = self.place_state(Place::Hut).hearth_lit;
+        let cottage_shelter = self.district_buildings(Place::Hut) > 0;
+        let infirmary = self.district_buildings(Place::Shrine) > 0;
         let mut died = Vec::new();
         // Villagers eat when they can, and get hungry on every second turn.
         // The ratio matters: at one measure per villager per turn, eight
@@ -1695,7 +1759,7 @@ impl World {
             }
 
             // Warmth & ailment dynamics.
-            if a.place == Place::Hut && hut_lit {
+            if a.place == Place::Hut && (hut_lit || cottage_shelter) {
                 a.warmth = (a.warmth + 1).min(4);
             } else if season == Season::Winter && turn.is_multiple_of(3) {
                 a.warmth = a.warmth.saturating_sub(1);
@@ -1708,7 +1772,12 @@ impl World {
                 a.ailment = None;
                 a.health = (a.health + 2).min(10);
             }
-            if a.hunger == 0 && a.thirst == 0 && a.ailment.is_none() && a.health < 10 {
+            let recovering_at_shrine =
+                infirmary && a.place == Place::Shrine && a.hunger < 2 && a.thirst < 2;
+            if ((a.hunger == 0 && a.thirst == 0) || recovering_at_shrine)
+                && a.ailment.is_none()
+                && a.health < 10
+            {
                 a.health = (a.health + 1).min(10);
             }
             a.energy = (a.energy + 1).min(10);
@@ -1872,6 +1941,7 @@ impl World {
             }
         }
 
+        self.settle_town(turn);
         self.turn += 1;
         if self.turn.is_multiple_of(12) {
             self.day += 1;

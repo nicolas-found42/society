@@ -22,7 +22,7 @@ use std::cell::Cell;
 use serde::ser::{SerializeStruct, Serializer};
 use serde::Serialize;
 use serde_json::Value;
-use society_sim::{Agent, Place, PlaceState, Role, World};
+use society_sim::{Agent, Building, Place, PlaceState, Role, World};
 
 thread_local! {
     /// The size of the last payload written on this thread. A buffer that
@@ -47,6 +47,12 @@ pub struct Snapshot<'a> {
     places: Vec<PlaceView<'a, &'a str>>,
     social: SocialFabric<'a>,
     event_count: usize,
+    completed_buildings: usize,
+    population: u64,
+    core_population: usize,
+    ward_population: u64,
+    ward_count: usize,
+    census: society_sim::Census,
 }
 
 /// The village, as the observer API serves it.
@@ -82,11 +88,18 @@ pub fn snapshot(w: &World) -> Snapshot<'_> {
                         .map(|a| a.name.as_str())
                         .collect(),
                     recent_place_dialogue(w, *place, 4),
+                    w.buildings.at(*place),
                 )
             })
             .collect(),
         social: social_fabric(w),
         event_count: w.events.len(),
+        completed_buildings: w.completed_buildings(),
+        population: w.population(),
+        core_population: living.len(),
+        ward_population: w.town.living(),
+        ward_count: w.town.wards().len(),
+        census: w.town.totals(),
     }
 }
 
@@ -192,24 +205,27 @@ pub struct PlaceView<'a, P> {
     adjacent: Vec<&'static str>,
     present: Vec<P>,
     recent_dialogue: Vec<String>,
+    buildings: &'a [Building],
 }
 
 /// A place and its record, as the observer API shows it. `present` is
 /// whatever the caller wants at the place: the names of the villagers there,
 /// or their full records.
 #[must_use]
-pub fn place_view<P>(
-    state: &PlaceState,
+pub fn place_view<'a, P>(
+    state: &'a PlaceState,
     place: Place,
     present: Vec<P>,
     recent_dialogue: Vec<String>,
-) -> PlaceView<'_, P> {
+    buildings: &'a [Building],
+) -> PlaceView<'a, P> {
     PlaceView {
         state,
         id: place.id(),
         adjacent: place.adjacent().iter().map(|q| q.id()).collect(),
         present,
         recent_dialogue,
+        buildings,
     }
 }
 
