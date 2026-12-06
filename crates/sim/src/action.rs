@@ -514,6 +514,29 @@ impl SocialAct {
         }
     }
 
+    /// How the act moves the *target's* respect for the speaker. Esteem is a
+    /// narrower feeling than trust: a threat and an accusation cost it,
+    /// counsel and forgiveness earn it, and a gift buys none of it. Before
+    /// this table, respect was written once at birth and read only by the
+    /// inspector, where it stood at 2.00 for every pair in two measured
+    /// villages.
+    #[must_use]
+    pub const fn respect_delta(self) -> f32 {
+        match self {
+            Self::None
+            | Self::Gift
+            | Self::Gossip
+            | Self::Plea
+            | Self::TradeOffer
+            | Self::Promise => 0.0,
+            Self::Accusation => -0.3,
+            Self::Threat => -0.5,
+            Self::Gratitude | Self::Blessing => 0.15,
+            Self::Counsel => 0.3,
+            Self::Forgiveness => 0.4,
+        }
+    }
+
     #[must_use]
     pub const fn salience(self) -> f32 {
         match self {
@@ -567,6 +590,8 @@ fn keep_promise(w: &mut World, turn: u64, actor: &str, recipient: &str) -> bool 
     }
     if let Some(t) = w.agent_mut(recipient) {
         t.adjust_trust(actor, 0.4);
+        // Keeping a word earns an esteem no skill can.
+        t.adjust_respect(actor, 0.4);
         t.remember(Memory::new(
             turn,
             format!("{actor} kept their word to you."),
@@ -1127,6 +1152,8 @@ fn apply_resolved(
                 t.stress = (t.stress - 0.5).max(0.0);
                 if target != actor {
                     t.adjust_trust(actor, 0.65);
+                    // Healing is skill as much as kindness, so it earns esteem.
+                    t.adjust_respect(actor, 0.3);
                 }
             }
             // Same gate as give: the healed villager must be the promisee.
@@ -1262,6 +1289,14 @@ fn apply_resolved(
                             .with_valence(-0.4),
                         );
                     }
+                }
+            }
+            // The person the act was aimed at feels its weight as esteem,
+            // not just as trust: being threatened or accused costs the
+            // speaker respect, counsel and forgiveness earn it.
+            if let Some(t) = target {
+                if let Some(x) = w.agent_mut(t) {
+                    x.adjust_respect(actor, social.respect_delta());
                 }
             }
         }

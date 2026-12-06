@@ -509,6 +509,54 @@ fn the_morale_bias_survives_a_save_round_trip() {
 }
 
 #[test]
+fn a_threat_costs_the_speaker_esteem() {
+    // Respect is the inspector's third axis. A credible threat does not buy
+    // it, and the person threatened is the one whose opinion moves.
+    let mut w = World::founding(18);
+    let names: Vec<String> = w.living().map(|a| a.name.clone()).collect();
+    let (speaker, target) = (names[0].clone(), names[1].clone());
+    let place = w.agent(&speaker).unwrap().place;
+    w.agent_mut(&target).unwrap().place = place;
+    let before = w
+        .agent(&target)
+        .unwrap()
+        .relation_with(&speaker)
+        .map_or(0.0, |r| r.respect);
+    let decision = policy::Decision {
+        action: "speak".into(),
+        verb: Verb::Speak,
+        place: None,
+        act: SocialAct::Threat,
+        addressee: Some(target.clone()),
+        motive: policy::Motive::Duty,
+        job: None,
+        confidence: 0.6,
+        dilemma: None,
+        factors: vec![],
+        rejected: vec![],
+    };
+    crate::action::apply_decision(
+        &mut w,
+        &speaker,
+        &decision,
+        "Keep the grain back and you will wish you had not.",
+        SocialAct::Threat,
+        check::GROUNDED,
+        turn::derived_intensity(SocialAct::Threat, "plain"),
+        None,
+    );
+    let after = w
+        .agent(&target)
+        .unwrap()
+        .relation_with(&speaker)
+        .map_or(0.0, |r| r.respect);
+    assert!(
+        after < before,
+        "a threat costs respect: {before} -> {after}"
+    );
+}
+
+#[test]
 fn a_caught_lie_costs_a_speaker_their_hearing() {
     // The check already stops a discredited line from moving trust. What
     // survives the turn is what the listener now thinks of the speaker: the
@@ -797,6 +845,11 @@ fn healing_the_promisee_keeps_the_word() {
     w.agent_mut(&who).unwrap().herbs = 1;
     w.agent_mut(&to).unwrap().ailment = Some(crate::world::Ailment::Chill);
     let before = w.agent(&to).unwrap().trust_of(&who);
+    let respect_before = w
+        .agent(&to)
+        .unwrap()
+        .relation_with(&who)
+        .map_or(0.0, |r| r.respect);
     let intent = Intent::parse("heal", w.agent(&who).unwrap().place).expect("heal");
     let out = apply(&mut w, &who, &intent, "", SocialAct::Counsel);
     assert!(out.accepted);
@@ -812,6 +865,11 @@ fn healing_the_promisee_keeps_the_word() {
         .iter()
         .any(|m| m.text.contains("kept their word")));
     assert!(kept_to.trust_of(&who) > before);
+    // Keeping the word is the one act that earns esteem without skill.
+    assert!(
+        kept_to.relation_with(&who).map_or(0.0, |r| r.respect) > respect_before,
+        "a kept word lifts respect"
+    );
 }
 
 #[test]

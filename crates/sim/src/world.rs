@@ -861,6 +861,11 @@ impl Agent {
         r.credibility = round2((r.credibility + delta).clamp(0.0, 1.0));
     }
 
+    pub fn adjust_respect(&mut self, other: &str, delta: f32) {
+        let r = self.relation_mut(other);
+        r.respect = round2((r.respect + delta).clamp(0.0, 4.0));
+    }
+
     /// The pair's record, created neutral for a name this villager has never
     /// held a relation with. One constructor for the shape, so a new field on
     /// a relation cannot be seeded in one path and forgotten in another.
@@ -1110,6 +1115,7 @@ impl Agent {
             // Slower than trust: a grudge is nursed, not merely felt.
             r.grudge *= 0.98;
             r.credibility = relax(r.credibility, NEUTRAL_CREDIBILITY, 0.05);
+            r.respect = relax(r.respect, NEUTRAL_TRUST, 0.05);
         }
         let pairs: Vec<(String, f32)> = self.trust.clone();
         for (other, v) in pairs {
