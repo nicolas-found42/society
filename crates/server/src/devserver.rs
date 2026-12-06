@@ -929,11 +929,12 @@ async fn run_turns(
         let started = s.start_step_after_lock(&world, "api", lock_audit.take());
         match turn::step(&mut world) {
             Ok(rec) => {
-                records.push(rec.clone());
                 // The turn function is pure, so the shell owns the save and the
                 // journal. Per turn, the way the engine always did it: an
                 // unwritten world is a reset waiting to happen.
                 let (save, row) = s.commit_turn_evidence(&world, &rec, "api", started).await;
+                let record_turn = rec.turn;
+                records.push(rec);
                 if let (true, Some(started)) = (save.is_ok() && index + 1 == n, request) {
                     final_audit = Some(PendingTurnAudit {
                         state: &s,
@@ -946,7 +947,7 @@ async fn run_turns(
                     s.audit(action, turn, detail);
                 }
                 if let Err(e) = save {
-                    error = Some(format!("turn {} committed but not saved: {e}", rec.turn));
+                    error = Some(format!("turn {record_turn} committed but not saved: {e}"));
                     break;
                 }
             },

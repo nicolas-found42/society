@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 
 use crate::telemetry::Context;
 
-static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Share the append buffer under the same lock that orders reads and writes.
+static FILE_LOCK: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+const RETAINED_APPEND_CAPACITY: usize = 64 * 1024;
 /// Head plus four rotated segments; no age guarantee.
 ///
 /// Rotation renames the oldest slot aside, shifts the rest up by renaming, and
@@ -78,6 +80,20 @@ pub struct JournalEntry {
     /// fed back into the engine, which stays on turn/day.
     pub wall_time: u64,
     pub record: TurnRecord,
+}
+
+/// The same journal envelope used while writing a borrowed turn.
+#[derive(Serialize)]
+struct JournalWrite<'a> {
+    context: Context,
+    journal_version: u32,
+    build: &'a str,
+    save_version: u32,
+    seed: u64,
+    turn: u64,
+    day: u64,
+    wall_time: u64,
+    record: &'a TurnRecord,
 }
 
 /// One durable observer/shell event. `detail` is a small JSON object whose
@@ -194,16 +210,16 @@ pub fn append_turn_context(
     save_version: u32,
     context: Context,
 ) -> Result<(), String> {
-    let entry = JournalEntry {
+    let entry = JournalWrite {
         context,
         journal_version: JOURNAL_VERSION,
-        build: build.to_owned(),
+        build,
         save_version,
         seed,
         turn: record.turn,
         day: record.day,
         wall_time: wall_now(),
-        record: record.clone(),
+        record,
     };
     append_jsonl(
         &journal_path(save_path),
@@ -697,20 +713,35 @@ fn append_jsonl_rows<T: Serialize>(
     rotate_bytes: u64,
     stem: &str,
 ) -> Result<(), String> {
-    let _guard = FILE_LOCK
+    let mut bytes = FILE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut bytes = Vec::new();
+    bytes.clear();
+    let result = (|| {
+        encode_jsonl_rows(&mut bytes, rows, stem)?;
+        rotate_if_full(path, rotate_bytes, stem).map_err(|e| e.to_string())?;
+        append_synced(path, &bytes).map_err(|e| format!("{stem} append {}: {e}", path.display()))
+    })();
+    if bytes.capacity() > RETAINED_APPEND_CAPACITY {
+        *bytes = Vec::new();
+    }
+    result
+}
+
+fn encode_jsonl_rows<T: Serialize>(
+    bytes: &mut Vec<u8>,
+    rows: &[T],
+    stem: &str,
+) -> Result<(), String> {
     for row in rows {
         let prior_len = bytes.len();
-        serde_json::to_writer(&mut bytes, row).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut *bytes, row).map_err(|e| e.to_string())?;
         if (bytes.len() - prior_len) as u64 >= MAX_LINE_BYTES {
             return Err(format!("{stem} entry exceeds evidence limit"));
         }
         bytes.push(b'\n');
     }
-    rotate_if_full(path, rotate_bytes, stem).map_err(|e| e.to_string())?;
-    append_synced(path, &bytes).map_err(|e| format!("{stem} append {}: {e}", path.display()))
+    Ok(())
 }
 
 fn append_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1131,6 +1162,89 @@ mod tests {
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
         }
+    }
+
+    #[test]
+    fn borrowed_journal_writer_preserves_the_owned_wire_bytes() {
+        let dir = tmp("borrowed-entry-bytes");
+        let save = dir.join("v.json");
+        let mut world = society_sim::World::founding(7);
+        let mut record = society_sim::step(&mut world).unwrap();
+        record.agents[0].intensity = Some(-0.0);
+        record.agents[0].confidence = Some(f32::from_bits(1));
+        let context = Context {
+            session_id: "test-session".into(),
+            operation_id: Some("test-operation".into()),
+            ..Context::default()
+        };
+        append_turn_context(&save, 7, &record, "test-build", 2, context.clone()).unwrap();
+        let written = fs::read(journal_path(&save)).unwrap();
+        let read: JournalEntry = serde_json::from_slice(&written).unwrap();
+        let mut expected = serde_json::to_vec(&JournalEntry {
+            context,
+            journal_version: JOURNAL_VERSION,
+            build: "test-build".into(),
+            save_version: 2,
+            seed: 7,
+            turn: record.turn,
+            day: record.day,
+            wall_time: read.wall_time,
+            record,
+        })
+        .unwrap();
+        expected.push(b'\n');
+        assert_eq!(written, expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn append_buffer_stays_bounded_and_recovers_after_a_failed_batch() {
+        let dir = tmp("failed-append-buffer");
+        let save = dir.join("v.json");
+        let context = Context::default();
+        append_audit(
+            &save,
+            "valid_large_row",
+            0,
+            json!("x".repeat(RETAINED_APPEND_CAPACITY + 128)),
+        )
+        .unwrap();
+        assert!(FILE_LOCK.lock().unwrap().capacity() <= RETAINED_APPEND_CAPACITY);
+        let before = fs::read(audit_path(&save)).unwrap();
+        let error = append_audit_batch(
+            &save,
+            [
+                ("first_row_of_failed_batch", 1, json!({})),
+                (
+                    "oversized_row",
+                    1,
+                    json!("x".repeat(usize::try_from(MAX_LINE_BYTES).unwrap())),
+                ),
+            ],
+            &context,
+        )
+        .unwrap_err();
+        assert_eq!(error, "diagnostics entry exceeds evidence limit");
+        assert!(FILE_LOCK.lock().unwrap().capacity() <= RETAINED_APPEND_CAPACITY);
+        assert_eq!(fs::read(audit_path(&save)).unwrap(), before);
+
+        append_turn(&save, 7, &rec(1), "test", 2).unwrap();
+        append_audit(&save, "after_failure", 2, json!({"saved": true})).unwrap();
+        let audit = scan_audit(&save, 10);
+        assert_eq!(audit.corrupt_lines, 0);
+        assert_eq!(
+            audit
+                .entries
+                .iter()
+                .map(|row| row.action.as_str())
+                .collect::<Vec<_>>(),
+            ["valid_large_row", "after_failure"]
+        );
+        let journal = scan_journal(&save, 0, 10);
+        assert_eq!(journal.corrupt_lines, 0);
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].record.turn, 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A save name that is not UTF-8 must still name its own segments; matching
