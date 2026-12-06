@@ -773,7 +773,7 @@ impl Agent {
     ) -> Self {
         let name = name.into();
         let opinion = {
-            let h = name.bytes().fold(0u64, |acc, b| {
+            let h = name.bytes().fold(0_u64, |acc, b| {
                 acc.wrapping_mul(31).wrapping_add(u64::from(b))
             });
             (h % 1000) as f32 / 1000.0
@@ -1847,8 +1847,8 @@ impl World {
         // Bounded confidence (Deffuant): co-located agents within epsilon
         // converge, so villages polarise into opinion camps instead of
         // averaging to consensus. Deterministic: agents in index order.
-        const EPS: f32 = 0.2;
-        const MU: f32 = 0.1;
+        let eps = 0.2_f32;
+        let mu = 0.1_f32;
         for place in Place::ALL {
             let here: Vec<usize> = self
                 .agents
@@ -1863,10 +1863,10 @@ impl World {
                     // borrow checker: read both opinions first
                     let oa = self.agents[a].opinion;
                     let ob = self.agents[b].opinion;
-                    if (oa - ob).abs() < EPS {
-                        let avg = (oa + ob) * 0.5;
-                        self.agents[a].opinion = round2(oa + MU * (avg - oa));
-                        self.agents[b].opinion = round2(ob + MU * (avg - ob));
+                    if (oa - ob).abs() < eps {
+                        let avg = f32::midpoint(oa, ob);
+                        self.agents[a].opinion = round2(mu.mul_add(avg - oa, oa));
+                        self.agents[b].opinion = round2(mu.mul_add(avg - ob, ob));
                     }
                 }
             }
