@@ -36,12 +36,60 @@ pub(crate) fn positional_checkpoint_history() -> bool {
     POSITIONAL_CHECKPOINT_HISTORY.get()
 }
 
+const PACKED_SYMBOL_LIMIT: usize = 1 << 12;
+
+#[derive(Clone, Debug)]
+pub(crate) enum SharedSymbols {
+    // Adjacent pairs occupy three bytes. An odd final symbol occupies two.
+    Packed(Box<[u8]>),
+    Words(Box<[u16]>),
+}
+
+impl SharedSymbols {
+    fn new(symbols: Vec<u16>, values: usize) -> Self {
+        if values > PACKED_SYMBOL_LIMIT {
+            return Self::Words(symbols.into_boxed_slice());
+        }
+        let mut bytes = Vec::with_capacity((symbols.len() * 3).div_ceil(2));
+        let (pairs, tail) = symbols.as_chunks::<2>();
+        for &[first, second] in pairs {
+            bytes.extend_from_slice(&[
+                first as u8,
+                ((first >> 8) | (second << 4)) as u8,
+                (second >> 4) as u8,
+            ]);
+        }
+        if let [last] = tail {
+            bytes.extend_from_slice(&last.to_le_bytes());
+        }
+        Self::Packed(bytes.into_boxed_slice())
+    }
+
+    const fn len(&self) -> usize {
+        match self {
+            Self::Packed(bytes) => bytes.len() * 2 / 3,
+            Self::Words(symbols) => symbols.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Packed(bytes) => {
+                let start = index + index / 2;
+                let pair = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+                usize::from(pair >> (4 * (index & 1))) & (PACKED_SYMBOL_LIMIT - 1)
+            },
+            Self::Words(symbols) => usize::from(symbols[index]),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum TextGroup {
     Direct(Box<[Box<[HistoryText]>]>),
     Shared {
         starts: [u16; TEXT_GROUP_BLOCKS],
-        symbols: Box<[u16]>,
+        symbols: SharedSymbols,
         values: Box<[HistoryText]>,
     },
 }
@@ -78,7 +126,7 @@ impl TextGroup {
         }
         Some(Self::Shared {
             starts,
-            symbols: symbols.into_boxed_slice(),
+            symbols: SharedSymbols::new(symbols, values.len()),
             values: values.into_boxed_slice(),
         })
     }
@@ -96,7 +144,9 @@ impl TextGroup {
                     .get(index + 1)
                     .map_or(symbols.len(), |&end| usize::from(end));
                 BlockTextView::Shared {
-                    symbols: &symbols[start..end],
+                    symbols,
+                    start,
+                    len: end - start,
                     values,
                 }
             },
@@ -108,7 +158,9 @@ impl TextGroup {
 pub(crate) enum BlockTextView<'a> {
     Direct(&'a [HistoryText]),
     Shared {
-        symbols: &'a [u16],
+        symbols: &'a SharedSymbols,
+        start: usize,
+        len: usize,
         values: &'a [HistoryText],
     },
 }
@@ -118,7 +170,15 @@ impl<'a> BlockTextView<'a> {
         let id = usize::from(id);
         match self {
             Self::Direct(values) => &values[id],
-            Self::Shared { symbols, values } => &values[usize::from(symbols[id])],
+            Self::Shared {
+                symbols,
+                start,
+                len,
+                values,
+            } => {
+                assert!(id < len, "text symbol is outside its block");
+                &values[symbols.get(start + id)]
+            },
         }
     }
 
@@ -126,7 +186,7 @@ impl<'a> BlockTextView<'a> {
     pub(crate) const fn len(self) -> usize {
         match self {
             Self::Direct(values) => values.len(),
-            Self::Shared { symbols, .. } => symbols.len(),
+            Self::Shared { len, .. } => len,
         }
     }
 }
@@ -426,6 +486,81 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!positional_checkpoint_history());
+    }
+
+    #[test]
+    fn shared_symbol_width_preserves_the_limit_and_odd_tail() {
+        for values in [vec![], vec![0xfff], vec![0, 0xfff, 0x765, 0xabc, 0xfff]] {
+            let table = SharedSymbols::new(values.clone(), PACKED_SYMBOL_LIMIT);
+            assert!(matches!(&table, SharedSymbols::Packed(bytes)
+                if bytes.len() == (values.len() * 3).div_ceil(2)));
+            assert_eq!(table.len(), values.len());
+            assert!((0..table.len())
+                .map(|id| table.get(id))
+                .eq(values.into_iter().map(usize::from)));
+        }
+
+        let wide = vec![0, 4095, 4096, u16::MAX, 17];
+        let table = SharedSymbols::new(wide.clone(), usize::from(u16::MAX) + 1);
+        assert!(matches!(table, SharedSymbols::Words(_)));
+        assert!((0..table.len())
+            .map(|id| table.get(id))
+            .eq(wide.into_iter().map(usize::from)));
+    }
+
+    #[test]
+    fn packed_text_symbols_never_cross_a_block_boundary() {
+        let values = ["one", "dó", "three"].map(HistoryText::from);
+        let blocks: Vec<Box<[_]>> = (0..TEXT_GROUP_BLOCKS)
+            .map(|block| {
+                let count = if block == TEXT_GROUP_BLOCKS - 1 { 2 } else { 3 };
+                (0..count)
+                    .map(|index| values[(block + index) % values.len()].clone())
+                    .collect()
+            })
+            .collect();
+        let group = TextGroup::share(&blocks).unwrap();
+        for (index, expected) in blocks.iter().enumerate() {
+            let view = group.block(index);
+            assert_eq!(view.len(), expected.len());
+            for (local, value) in expected.iter().enumerate() {
+                assert_eq!(
+                    view.get(local as u16).allocation_id(),
+                    value.allocation_id()
+                );
+            }
+            assert!(std::panic::catch_unwind(|| view.get(expected.len() as u16)).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_dictionary_uses_full_words_above_the_packed_limit() {
+        let values: Vec<_> = (0..=PACKED_SYMBOL_LIMIT)
+            .map(|id| HistoryText::from(format!("word {id}")))
+            .collect();
+        let spread = values.len().div_ceil(TEXT_GROUP_BLOCKS);
+        let blocks: Vec<Box<[_]>> = values
+            .chunks(spread)
+            .map(|unique| unique.iter().chain(&values[..129]).cloned().collect())
+            .collect();
+        let group = TextGroup::share(&blocks).unwrap();
+        assert!(matches!(
+            &group,
+            TextGroup::Shared {
+                symbols: SharedSymbols::Words(_),
+                ..
+            }
+        ));
+        for (index, expected) in blocks.iter().enumerate() {
+            let view = group.block(index);
+            assert_eq!(view.len(), expected.len());
+            for (local, value) in expected.iter().enumerate() {
+                assert_eq!(
+                    view.get(local as u16).allocation_id(),
+                    value.allocation_id()
+                );
+            }
+        }
     }
 
     #[test]
