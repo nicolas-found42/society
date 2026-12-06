@@ -380,10 +380,12 @@ fn positive_and_negative_social_events_compose_through_settlement() {
         acted.village_morale > silent.village_morale,
         "blessings lift the settled level vs an identical silent turn"
     );
-    // One threat on top: still above silence, below the pure blessing peak.
-    let peak = acted.village_morale;
-    let mut peak_world = acted.clone();
-    peak_world.settle();
+    // One threat on top: still above silence, below the same village left
+    // alone for the same two settles. The control matters: settlement moves
+    // stress toward its level, so two consecutive settles of one village are
+    // not comparable.
+    let mut control = acted.clone();
+    control.settle();
     crate::action::apply_decision(
         &mut acted,
         &speaker,
@@ -396,8 +398,10 @@ fn positive_and_negative_social_events_compose_through_settlement() {
     );
     acted.settle();
     assert!(
-        acted.village_morale < peak,
-        "the threat drags the settled level back down"
+        acted.village_morale < control.village_morale,
+        "the threat drags the settled level back down: acted {} control {}",
+        acted.village_morale,
+        control.village_morale
     );
     let mut silent2 = silent.clone();
     silent2.settle();
@@ -405,7 +409,6 @@ fn positive_and_negative_social_events_compose_through_settlement() {
         acted.village_morale > silent2.village_morale,
         "one threat does not erase two blessings"
     );
-    let _ = peak_world;
 }
 
 #[test]
@@ -503,6 +506,45 @@ fn the_morale_bias_survives_a_save_round_trip() {
         back.village_morale >= morale_before,
         "a reloaded blessing still lifts at settle"
     );
+}
+
+#[test]
+fn want_tells_on_the_mind_and_eases_when_it_is_met() {
+    // The mood ladder needs a stressor that is not a death: hunger, thirst,
+    // cold and sickness set the level stress settles toward.
+    let mut w = World::founding(31);
+    let who = w.agents[0].name.clone();
+    for _ in 0..12 {
+        {
+            let a = w.agent_mut(&who).unwrap();
+            a.food = 0;
+            a.hunger = 2;
+            a.thirst = 3;
+            a.water = 0;
+            a.warmth = 0;
+            a.ailment = None;
+            a.starving_turns = 0;
+            a.health = 10;
+        }
+        w.settle();
+    }
+    let strained = w.agent(&who).unwrap().stress;
+    assert!(strained > 1.5, "stress after a hungry week: {strained}");
+
+    for _ in 0..40 {
+        {
+            let a = w.agent_mut(&who).unwrap();
+            a.food = 4;
+            a.hunger = 0;
+            a.thirst = 0;
+            a.water = 2;
+            a.warmth = 3;
+            a.ailment = None;
+        }
+        w.settle();
+    }
+    let eased = w.agent(&who).unwrap().stress;
+    assert!(eased < 0.2, "stress after a fed week: {eased}");
 }
 
 #[test]
@@ -1637,9 +1679,13 @@ fn the_soak_holds_the_invariants() {
                 for m in &a.memories {
                     assert!(m.permanent || m.salience >= 0.0);
                 }
+                // The cap governs the ordinary ring; scars are permanent and
+                // never evicted, so a village that lost many carries many.
+                let held = a.memories.iter().filter(|m| !m.permanent).count();
                 assert!(
-                    a.memories.len() <= crate::memory::MEMORY_CAP + 2,
-                    "memory cap"
+                    held <= crate::memory::MEMORY_CAP,
+                    "memory cap: seed {seed} {} holds {held} ordinary",
+                    a.name
                 );
                 for (_, t) in &a.trust {
                     assert!((0.0..=4.0).contains(t), "trust bounded");

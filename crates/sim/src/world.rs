@@ -1594,6 +1594,34 @@ impl World {
                     died.push((a.name.clone(), a.place));
                 }
             }
+            // A hard day tells on the mind, and a good one takes the edge
+            // off. Each complaint the body has this turn names the level
+            // stress settles toward, and the mind moves a tenth of the way
+            // there, so a bad week shows in the mood ladder while one
+            // missed meal does not rewrite a villager. Before this the only
+            // stressor in the village was a death: 600 measured turns left
+            // every villager at 0.0 stress and the village's morale pinned
+            // at 3.95.
+            let mut strain = 0.0_f32;
+            if a.hunger >= 2 {
+                strain += 1.2;
+            }
+            if a.hunger >= 3 {
+                strain += 0.8;
+            }
+            if a.thirst >= 2 {
+                strain += 0.8;
+            }
+            if a.warmth == 0 {
+                strain += 0.6;
+            }
+            if a.ailment.is_some() {
+                strain += 0.8;
+            }
+            if season == Season::Winter && a.warmth == 0 {
+                strain += 0.3;
+            }
+            a.stress = (strain - a.stress).mul_add(0.1, a.stress).clamp(0.0, 4.0);
             a.refresh_mood_and_goal(season);
         }
         for (name, place) in died {
