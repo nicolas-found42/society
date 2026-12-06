@@ -8,7 +8,7 @@ use std::ops::Range;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::history::{BlockText, BLOCK};
-use crate::{Event, EventKind, History, HistoryText, Place};
+use crate::{Event, EventKind, HistoryText, Place};
 
 const NO_TEXT: u16 = u16::MAX;
 const TURN_BLOCK: usize = BLOCK / 4;
@@ -55,6 +55,76 @@ struct PackedEvent {
 
 const _: () = assert!(size_of::<PackedEvent>() == 12);
 
+type EventLabels = [u16; 3];
+
+#[derive(Clone, Copy, Debug)]
+struct CompactEvent {
+    labels: u16,
+    text: u16,
+    metadata: u32,
+}
+
+const _: () = assert!(size_of::<CompactEvent>() == 8);
+
+// The table must cost less than the bytes saved by the shorter rows.
+const MAX_LABEL_SETS: usize =
+    ((size_of::<PackedEvent>() - size_of::<CompactEvent>()) * BLOCK - 1) / size_of::<EventLabels>();
+
+#[derive(Clone, Debug)]
+enum EventBlock {
+    Compact {
+        rows: Box<[CompactEvent]>,
+        labels: Box<[EventLabels]>,
+    },
+    Full(Box<[PackedEvent]>),
+}
+
+impl EventBlock {
+    fn seal(events: Vec<PackedEvent>) -> Self {
+        debug_assert_eq!(events.len(), BLOCK);
+        let mut indices = HashMap::new();
+        let mut labels = Vec::new();
+        let mut rows = Vec::with_capacity(BLOCK);
+        for event in &events {
+            let key = [event.actor, event.action, event.social];
+            let id = *indices.entry(key).or_insert_with(|| {
+                let id = u16::try_from(labels.len()).expect("label sets are bounded by block size");
+                labels.push(key);
+                id
+            });
+            if labels.len() > MAX_LABEL_SETS {
+                return Self::Full(events.into_boxed_slice());
+            }
+            rows.push(CompactEvent {
+                labels: id,
+                text: event.text,
+                metadata: event.metadata,
+            });
+        }
+        Self::Compact {
+            rows: rows.into_boxed_slice(),
+            labels: labels.into_boxed_slice(),
+        }
+    }
+
+    fn at(&self, offset: usize) -> PackedEvent {
+        match self {
+            Self::Compact { rows, labels } => {
+                let row = rows[offset];
+                let [actor, action, social] = labels[usize::from(row.labels)];
+                PackedEvent {
+                    actor,
+                    action,
+                    text: row.text,
+                    social,
+                    metadata: row.metadata,
+                }
+            },
+            Self::Full(rows) => rows[offset],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TurnBlock {
     first: u64,
@@ -99,7 +169,8 @@ impl EventRatings {
 /// Append-only history with the same offsets and JSON sequence as its events.
 #[derive(Clone, Debug, Default)]
 pub struct EventHistory {
-    events: History<PackedEvent>,
+    sealed: Vec<EventBlock>,
+    active: Vec<PackedEvent>,
     turn_blocks: Vec<TurnBlock>,
     text: BlockText,
     ratings: EventRatings,
@@ -109,17 +180,21 @@ pub struct EventHistory {
 impl EventHistory {
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.events.len()
+        self.sealed.len() * BLOCK + self.active.len()
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.len() == 0
     }
 
     pub fn push(&mut self, event: Event) {
-        let index = self.events.len();
+        let index = self.len();
         if index.is_multiple_of(BLOCK) {
+            if !self.active.is_empty() {
+                self.sealed
+                    .push(EventBlock::seal(std::mem::take(&mut self.active)));
+            }
             self.text.seal();
             self.ratings.seal();
         }
@@ -140,7 +215,7 @@ impl EventHistory {
                 flags |= flag;
             }
         }
-        self.events.push(PackedEvent {
+        self.active.push(PackedEvent {
             actor: symbol(event.actor),
             action: symbol(event.action),
             text: symbol(event.text),
@@ -151,6 +226,13 @@ impl EventHistory {
                 | ((event.place as u32) << PLACE_SHIFT)
                 | (u32::from(flags) << FLAGS_SHIFT),
         });
+    }
+
+    fn row_at(&self, index: usize) -> PackedEvent {
+        let offset = index % BLOCK;
+        self.sealed
+            .get(index / BLOCK)
+            .map_or_else(|| self.active[offset], |block| block.at(offset))
     }
 
     fn record_turn(&mut self, index: usize, turn: u64) -> u16 {
@@ -216,9 +298,9 @@ impl EventHistory {
 
     #[must_use]
     pub fn last(&self) -> Option<Event<&HistoryText>> {
-        self.events
-            .last()
-            .map(|&event| self.view(self.len() - 1, event))
+        self.len()
+            .checked_sub(1)
+            .map(|index| self.view(index, self.row_at(index)))
     }
 
     pub fn iter(
@@ -236,11 +318,8 @@ impl EventHistory {
         &self,
         range: Range<usize>,
     ) -> impl ExactSizeIterator<Item = Event<&HistoryText>> + DoubleEndedIterator + Clone {
-        let start = range.start;
-        self.events
-            .range(range)
-            .enumerate()
-            .map(move |(i, &event)| self.view(start + i, event))
+        assert!(range.end <= self.len(), "event range ends past its length");
+        range.map(|index| self.view(index, self.row_at(index)))
     }
 }
 
@@ -484,10 +563,8 @@ mod tests {
         let expected = serde_json::to_vec(&original).unwrap();
         let packed: EventHistory = serde_json::from_slice(&expected).unwrap();
         assert_eq!(serde_json::to_vec(&packed).unwrap(), expected);
-        let markers: Vec<_> = packed
-            .events
-            .range(1..7)
-            .map(|packed| (packed.metadata as u16) & TURN_MASK)
+        let markers: Vec<_> = (1..7)
+            .map(|index| (packed.row_at(index).metadata as u16) & TURN_MASK)
             .collect();
         assert_eq!(
             markers,
@@ -505,5 +582,57 @@ mod tests {
             .rev()
             .map(|event| event.turn)
             .eq([u64::MAX, u64::MAX - 1, u64::MAX]));
+    }
+
+    #[test]
+    fn shared_labels_and_full_width_blocks_keep_the_same_history() {
+        let template: Event = Event {
+            turn: 0,
+            actor: "Ada".into(),
+            place: Place::Hut,
+            kind: EventKind::Speech,
+            action: "speak".into(),
+            text: "Ada speaks".into(),
+            spoken: true,
+            social: Some("".into()),
+            intensity: Some(-0.0),
+            grounded: None,
+            divine: false,
+        };
+        let original = (0..=BLOCK * 2)
+            .map(|index| Event {
+                turn: index as u64,
+                actor: if (BLOCK..BLOCK * 2).contains(&index) {
+                    format!("Speaker {index}").into()
+                } else {
+                    template.actor.clone()
+                },
+                social: index.is_multiple_of(2).then(|| "".into()),
+                ..template.clone()
+            })
+            .collect::<Vec<_>>();
+        let plain_json = serde_json::to_vec(&original).unwrap();
+        let history: EventHistory =
+            crate::intern_history_during(|| serde_json::from_slice(&plain_json)).unwrap();
+        let [compact, full] = history.sealed.as_slice() else {
+            panic!("the two complete blocks must be sealed");
+        };
+        assert!(matches!(compact, EventBlock::Compact { labels, .. } if labels.len() == 2));
+        assert!(matches!(full, EventBlock::Full(rows) if rows.len() == BLOCK));
+        assert_eq!(history.active.len(), 1);
+        assert_eq!(serde_json::to_vec(&history.clone()).unwrap(), plain_json);
+        let mut crossing = history.range(BLOCK - 1..BLOCK * 2 + 1);
+        assert_eq!(crossing.next().unwrap().turn, (BLOCK - 1) as u64);
+        assert_eq!(crossing.next_back().unwrap().social.unwrap().as_str(), "");
+        assert_eq!(
+            crossing.next_back().unwrap().actor.as_str(),
+            format!("Speaker {}", BLOCK * 2 - 1)
+        );
+        assert_eq!(crossing.next().unwrap().turn, BLOCK as u64);
+        assert_eq!(crossing.len(), BLOCK - 2);
+        assert_eq!(
+            history.last().unwrap().intensity.unwrap().to_bits(),
+            (-0.0_f32).to_bits()
+        );
     }
 }
