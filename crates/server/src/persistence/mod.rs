@@ -15,7 +15,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use society_sim::save_delta::{SaveAnchor, TurnDelta};
+use society_sim::save_delta::{SaveAnchor, TurnDelta, TurnSaveBaseline};
 use society_sim::{Event, EventKind, Place, World};
 
 mod checkpoint_blocks;
@@ -233,6 +233,7 @@ fn read_save(path: &Path) -> Result<Option<(World, SaveWriter)>, SaveError> {
                 cursor: Some(cursor),
                 incremental: true,
                 frame_buffers: compact::FrameBuffers::default(),
+                baseline: None,
             },
         )));
     }
@@ -297,13 +298,15 @@ pub struct SaveWriter {
     cursor: Option<compact::Cursor>,
     incremental: bool,
     frame_buffers: compact::FrameBuffers,
+    baseline: Option<TurnSaveBaseline>,
 }
 
 impl SaveWriter {
-    pub(crate) fn capture(&self, world: &World) -> Option<SaveAnchor> {
-        self.cursor
-            .filter(|cursor| cursor.turn == world.turn)
-            .map(|_| SaveAnchor::capture(world))
+    pub(crate) fn capture(&mut self, world: &World) -> Option<SaveAnchor> {
+        self.cursor.filter(|cursor| cursor.turn == world.turn)?;
+        self.baseline
+            .get_or_insert_with(|| TurnSaveBaseline::capture(world));
+        Some(SaveAnchor::capture(world))
     }
 
     pub(crate) fn reset(&mut self) {
@@ -316,6 +319,7 @@ impl SaveWriter {
         self.incremental |= world.events.len() >= 32_768 || world.town.wards().len() >= 512;
         if self.incremental {
             self.cursor = Some(compact::checkpoint(world, path, self.cursor)?);
+            self.baseline = None;
         } else {
             save(world, path)?;
         }
@@ -333,14 +337,18 @@ impl SaveWriter {
             .zip(anchor)
             .filter(|(cursor, anchor)| cursor.turn == anchor.turn())
         {
-            let delta =
-                TurnDelta::between(anchor, world).map_err(|reason| SaveError::Unwritable {
+            let delta = TurnDelta::with_baseline(anchor, world, self.baseline.as_ref()).map_err(
+                |reason| SaveError::Unwritable {
                     path: path.to_path_buf(),
                     reason: reason.into(),
-                })?;
+                },
+            )?;
             let append = compact::append(path, cursor, world.turn, &delta, &mut self.frame_buffers);
             self.frame_buffers.release_large();
             if let Some(next) = append? {
+                if let Some(baseline) = &mut self.baseline {
+                    baseline.advance(&delta);
+                }
                 self.cursor = Some(next);
                 return Ok(());
             }
@@ -658,6 +666,35 @@ mod tests {
         writer.turn(&loaded, &path, Some(&anchor)).unwrap();
         assert_eq!(load(&path).unwrap().unwrap().turn, 2);
         assert!(fs::metadata(&path).unwrap().len() > end);
+    }
+
+    #[test]
+    fn a_failed_append_keeps_the_agent_baseline_for_retry() {
+        let dir = TempDir::new();
+        let path = dir.join("retry.save");
+        let mut world = World::founding(7);
+        let mut writer = SaveWriter {
+            incremental: true,
+            ..SaveWriter::default()
+        };
+        writer.checkpoint(&world, &path).unwrap();
+        let end = fs::metadata(&path).unwrap().len();
+        let anchor = writer.capture(&world).unwrap();
+        world.agents[0].trust[0].1 = -0.0;
+        world.agents[0]
+            .line_ledger
+            .push((world.turn, "retry this line".into()));
+        world.turn += 1;
+        // A conflicting extended file fails the cursor check before the write.
+        let outside = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        outside.set_len(end + 1).unwrap();
+        assert!(writer.turn(&world, &path, Some(&anchor)).is_err());
+        outside.set_len(end).unwrap();
+        writer.turn(&world, &path, Some(&anchor)).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&world).unwrap(),
+            serde_json::to_vec(&load(&path).unwrap().unwrap()).unwrap()
+        );
     }
 
     #[test]

@@ -781,6 +781,14 @@ impl Agent {
     /// facts. The inspector reads fact pages directly from the live world.
     #[must_use]
     pub fn observer_copy(&self) -> Self {
+        self.copy_without_facts(true)
+    }
+
+    pub(crate) fn save_copy(&self) -> Self {
+        self.copy_without_facts(false)
+    }
+
+    fn copy_without_facts(&self, include_lists: bool) -> Self {
         Self {
             name: self.name.clone(),
             persona: self.persona.clone(),
@@ -790,8 +798,16 @@ impl Agent {
             starving_turns: self.starving_turns,
             standing: self.standing,
             alive: self.alive,
-            trust: self.trust.clone(),
-            memories: self.memories.clone(),
+            trust: if include_lists {
+                self.trust.clone()
+            } else {
+                Vec::new()
+            },
+            memories: if include_lists {
+                self.memories.clone()
+            } else {
+                Vec::new()
+            },
             promise: self.promise.clone(),
             born_turn: self.born_turn,
             generation: self.generation,
@@ -817,12 +833,24 @@ impl Agent {
             motive: self.motive.clone(),
             opinion: self.opinion,
             partner: self.partner.clone(),
-            relations: self.relations.clone(),
-            beliefs: self.beliefs.clone(),
+            relations: if include_lists {
+                self.relations.clone()
+            } else {
+                Vec::new()
+            },
+            beliefs: if include_lists {
+                self.beliefs.clone()
+            } else {
+                Vec::new()
+            },
             facts: crate::FactHistory::default(),
             reflection_poignancy: self.reflection_poignancy,
             evicted_memories: self.evicted_memories,
-            line_ledger: self.line_ledger.clone(),
+            line_ledger: if include_lists {
+                self.line_ledger.clone()
+            } else {
+                Vec::new()
+            },
             live_fact_indices: Vec::new(),
             cached_facts_len: Some(0),
             cached_facts_tick: 0,

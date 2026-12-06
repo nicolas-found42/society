@@ -15,6 +15,7 @@
 )]
 
 mod action;
+mod agent_lists;
 mod building;
 mod catalog;
 mod check;

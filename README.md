@@ -69,14 +69,17 @@ Small villages use the portable JSON format. Once a world has at least 32,768
 events or 512 wards, its next live save switches to a single file with a
 compressed checkpoint and checksummed turn updates appended. Compression uses
 bounded blocks for checkpoints, and updates are compressed when doing so
-reduces the stored size. Each update is synced before the turn
-is reported saved, and a restart restores the exact saved state. The first
+reduces the stored size. Villager memories, relationships, beliefs, trust and
+recent lines carry over between updates. A turn saves edits to those lists.
+Each update is synced before the turn is reported saved, and a restart
+restores the exact saved state. The first
 conversion and observer interventions write a fresh checkpoint. An incomplete
 update at the end of the file is discarded on recovery.
 
 Existing JSON and compact saves open automatically. Use a build that understands
-the migration census when continuing a village with recorded departures. To
-read a large save with a JSON tool, export a copy while the village is paused:
+the migration census and villager list edits when continuing a save containing
+those records. To read a large save with a JSON tool, export a copy while
+the village is paused:
 
 ```bash
 SOCIETY_SAVE_PATH=data/society.json cargo run -p society --release --   --headless --export-save data/society-export.json
