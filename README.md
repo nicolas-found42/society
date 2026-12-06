@@ -197,8 +197,9 @@ can settle the first ward.
 Ward births reflect the number and ages of adults, available beds, and how
 much food and water will remain after rationing. The age-based rate peaks in
 the early thirties. A ward needs at least two residents of reproductive age.
-In small wards, births can cluster or skip a year, and caring for an infant
-reduces the number of pairs that can have another birth that year. Shortages
+A surviving one-year-old represents a pair still caring for its previous
+child, so a recent wave of births spaces out the next one in wards of every
+size. Small wards can still have a cluster of births or skip a year. Shortages
 raise mortality across all ages, with the greatest risk for young children and
 older residents. The risk to infants and young children also rises as tenements
 fill, especially where the water supply has little capacity to spare. A cistern completed at

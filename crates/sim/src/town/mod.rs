@@ -13,7 +13,10 @@ mod migration;
 use crate::rng::Rng;
 use crate::{Event, EventKind, Place, World};
 
-use self::demography::{fertility, losses, mortality, INFANT_MORTALITY, RATE_SCALE, SMALL_GROUP};
+use self::demography::{
+    fertility, fertility_without_infant, losses, mortality, INFANT_MORTALITY, RATE_SCALE,
+    SMALL_GROUP,
+};
 
 const YEAR_TURNS: u64 = 12 * 12;
 const ADULT_AGE: u64 = 16;
@@ -417,7 +420,7 @@ impl Ward {
     }
 
     fn potential_births(&mut self, year: u64, security: u32, rng: &mut Rng) -> u32 {
-        let (adults, infants, expected) =
+        let (adults, infants, age_weighted_rate) =
             self.cohorts
                 .iter()
                 .fold((0, 0, 0), |(adults, infants, expected), cohort| {
@@ -430,18 +433,20 @@ impl Ward {
                     )
                 });
         let pairs = adults / 2;
-        let expected = (u64::from(expected) * u64::from(security) / u64::from(RATE_SCALE)) as u32;
+        // An unpaired adult does not create another birth opportunity. The
+        // ages of potential pairs are represented by the ward's average rate.
+        let average_pair_rate = 2 * (age_weighted_rate / adults.max(1));
+        let rate = fertility_without_infant(average_pair_rate) * security / RATE_SCALE;
+        let opportunities = pairs.saturating_sub(infants);
         let (births, remainder) = if pairs <= SMALL_GROUP {
             // Sample small wards individually so births can cluster or skip a year.
-            // A surviving infant takes up one pair's capacity in this census.
-            let opportunities = pairs.saturating_sub(infants);
-            (losses(opportunities, expected / pairs.max(1), rng), 0)
+            (losses(opportunities, rate, rng), 0)
         } else {
             let credit = self.fertility_credit.map_or_else(
                 || (self.birth_credit % 9) * RATE_SCALE / 9,
                 |carry| u32::from(carry.get()),
             );
-            let potential = expected + credit;
+            let potential = opportunities * rate + credit;
             (potential / RATE_SCALE, potential % RATE_SCALE)
         };
         // Older saves carry the same fraction on a nine-point scale.
@@ -1042,10 +1047,11 @@ mod tests {
         let mut ample = Ward::new(1, None, None, Place::Hut, 0, 0);
         let mut next_id = 1;
         ample.add_people(allocate(&mut next_id, 20, 100));
-        ample.stores.grain = 25;
-        ample.stores.water = 25;
+        ample.add_people(allocate(&mut next_id, 2, 131));
+        ample.stores.grain = 28;
+        ample.stores.water = 28;
         let mut thin = ample.clone();
-        thin.stores.grain = 22;
+        thin.stores.grain = 25;
         assert_eq!(
             ample
                 .census(132, 0, 0, &mut next_id, &mut Rng::new(7))
@@ -1075,13 +1081,38 @@ mod tests {
                 .sum::<u32>()
         };
 
-        assert!((510..660).contains(&count(&pair, 132, RATE_SCALE)));
-        assert!((240..350).contains(&count(&pair, 132, RATE_SCALE / 2)));
+        assert!((680..815).contains(&count(&pair, 132, RATE_SCALE)));
+        assert!((310..440).contains(&count(&pair, 132, RATE_SCALE / 2)));
         assert_eq!(count(&with_infant, 132, RATE_SCALE), 0);
         assert_eq!(
             count(&with_infant, 133, RATE_SCALE),
             count(&pair, 133, RATE_SCALE)
         );
+    }
+
+    #[test]
+    fn a_surviving_infant_takes_one_birth_opportunity_at_both_sampling_scales() {
+        let count = |pairs, infants, security| {
+            let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+            let mut next_id = 1;
+            ward.add_people(allocate(&mut next_id, pairs * 2, 100));
+            if infants > 0 {
+                ward.add_people(allocate(&mut next_id, infants, 131));
+            }
+            let mut rng = Rng::new(501);
+            (0..10_000)
+                .map(|_| ward.potential_births(132, security, &mut rng))
+                .sum::<u32>()
+        };
+
+        for pairs in [8, 9, 40] {
+            assert_eq!(count(pairs, pairs, RATE_SCALE), 0);
+            assert_eq!(count(pairs, 0, 0), 0);
+            let births_per_available_pair = count(pairs, pairs - 2, RATE_SCALE) / 2;
+            assert!((3_600..3_880).contains(&births_per_available_pair));
+            let at_half_reserves = count(pairs, pairs - 2, RATE_SCALE / 2) / 2;
+            assert!((1_760..1_980).contains(&at_half_reserves));
+        }
     }
 
     #[test]

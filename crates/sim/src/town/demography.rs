@@ -7,6 +7,13 @@ pub(super) const RATE_SCALE: u32 = 10_000;
 pub(super) const INFANT_MORTALITY: u32 = 1_800;
 pub(super) const SMALL_GROUP: u32 = 8;
 
+/// Convert the observed average across all pairs to the chance for a pair
+/// without a child born at the previous census. About three quarters of
+/// newborns survive to the next census in a well-supplied ward.
+pub(super) const fn fertility_without_infant(average_pair_rate: u32) -> u32 {
+    average_pair_rate * RATE_SCALE / (RATE_SCALE - average_pair_rate * 3 / 4)
+}
+
 pub(super) const fn fertility(age: u64) -> u32 {
     // Cohorts represent both sexes, so the rates already account for the
     // fraction able to bear children. Partnership and spacing are averaged.
@@ -96,5 +103,15 @@ mod tests {
         assert!(fertility(22) < fertility(27) && fertility(37) < peak);
         let lifetime_births = 2 * (0..100).map(fertility).sum::<u32>();
         assert!((44_000..46_000).contains(&lifetime_births));
+    }
+
+    #[test]
+    fn translating_age_rates_preserves_the_average_at_ordinary_infant_survival() {
+        for age in 16..50 {
+            let average = 2 * fertility(age);
+            let available = RATE_SCALE - average * 3 / 4;
+            let calibrated = fertility_without_infant(average) * available / RATE_SCALE;
+            assert!(average.abs_diff(calibrated) <= 1);
+        }
     }
 }
