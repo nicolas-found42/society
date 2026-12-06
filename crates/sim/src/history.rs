@@ -1,12 +1,53 @@
 //! Append-heavy history with stable indices and bounded spare capacity. Disk
 //! and observer views keep the same flat sequence.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Index, IndexMut, Range};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::HistoryText;
+
 pub(crate) const BLOCK: usize = 1024;
+
+/// Text shared by rows in a single history block. Full blocks drop their
+/// spare capacity and only the active block needs a reverse lookup.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlockText {
+    sealed: Vec<Box<[HistoryText]>>,
+    active: Vec<HistoryText>,
+    symbols: HashMap<usize, u16>,
+}
+
+impl BlockText {
+    pub(crate) fn seal(&mut self) {
+        if !self.active.is_empty() {
+            self.sealed
+                .push(std::mem::take(&mut self.active).into_boxed_slice());
+            self.symbols.clear();
+        }
+    }
+
+    pub(crate) fn symbol(&mut self, value: HistoryText) -> u16 {
+        // Owning the handle in the block keeps its address valid as a key.
+        *self
+            .symbols
+            .entry(value.allocation_id())
+            .or_insert_with(|| {
+                let id =
+                    u16::try_from(self.active.len()).expect("history block bounds its text count");
+                self.active.push(value);
+                id
+            })
+    }
+
+    pub(crate) fn at(&self, index: usize) -> &[HistoryText] {
+        self.sealed
+            .get(index / BLOCK)
+            .map_or(self.active.as_slice(), AsRef::as_ref)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct History<T> {

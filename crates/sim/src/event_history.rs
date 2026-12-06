@@ -1,13 +1,13 @@
 //! Keep compact event records and one copy of each text handle within a
 //! history block. The save and observer still see the full ordered events.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::history::BLOCK;
+use crate::history::{BlockText, BLOCK};
 use crate::{Event, EventKind, History, HistoryText, Place};
 
 const NO_TEXT: u16 = u16::MAX;
@@ -17,12 +17,6 @@ const DIVINE: u8 = 2;
 const INTENSITY: u8 = 4;
 const GROUNDED: u8 = 8;
 const _: () = assert!(4 * BLOCK < NO_TEXT as usize);
-
-#[derive(Clone, Debug)]
-struct BlockText {
-    first_turn: u64,
-    values: Vec<HistoryText>,
-}
 
 #[derive(Clone, Copy, Debug)]
 struct PackedEvent {
@@ -42,9 +36,9 @@ struct PackedEvent {
 #[derive(Clone, Debug, Default)]
 pub struct EventHistory {
     events: History<PackedEvent>,
-    blocks: Vec<BlockText>,
+    first_turns: Vec<u64>,
+    text: BlockText,
     wide_turns: BTreeMap<usize, u64>,
-    active_text: HashMap<usize, u16>,
 }
 
 impl EventHistory {
@@ -61,37 +55,18 @@ impl EventHistory {
     pub fn push(&mut self, event: Event) {
         let index = self.events.len();
         if index.is_multiple_of(BLOCK) {
-            self.active_text.clear();
-            self.blocks.push(BlockText {
-                first_turn: event.turn,
-                values: Vec::new(),
-            });
+            self.text.seal();
+            self.first_turns.push(event.turn);
         }
-        let block = &mut self.blocks[index / BLOCK];
         let turn = event
             .turn
-            .checked_sub(block.first_turn)
+            .checked_sub(self.first_turns[index / BLOCK])
             .and_then(|offset| u32::try_from(offset).ok())
             .unwrap_or(WIDE_TURN);
         if turn == WIDE_TURN {
             self.wide_turns.insert(index, event.turn);
         }
-        let mut symbol = |value: HistoryText| {
-            // A handle remains owned by the block for as long as its address
-            // is in the lookup table. Equal addresses share the same text.
-            *self
-                .active_text
-                .entry(value.allocation_id())
-                .or_insert_with(|| {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        reason = "the block size bounds text ids"
-                    )]
-                    let id = block.values.len() as u16;
-                    block.values.push(value);
-                    id
-                })
-        };
+        let mut symbol = |value| self.text.symbol(value);
         let mut flags = 0;
         for (present, flag) in [
             (event.spoken, SPOKEN),
@@ -118,13 +93,13 @@ impl EventHistory {
     }
 
     fn view(&self, index: usize, event: PackedEvent) -> Event<&HistoryText> {
-        let block = &self.blocks[index / BLOCK];
-        let text = |id: u16| &block.values[usize::from(id)];
+        let values = self.text.at(index);
+        let text = |id: u16| &values[usize::from(id)];
         Event {
             turn: if event.turn == WIDE_TURN {
                 self.wide_turns[&index]
             } else {
-                block.first_turn + u64::from(event.turn)
+                self.first_turns[index / BLOCK] + u64::from(event.turn)
             },
             actor: text(event.actor),
             place: event.place,
@@ -254,7 +229,7 @@ mod tests {
         let packed: EventHistory =
             crate::intern_history_during(|| serde_json::from_slice(&bytes)).unwrap();
         assert_eq!(serde_json::to_vec(&packed).unwrap(), bytes);
-        assert_eq!(packed.blocks[0].values.len(), 4);
+        assert_eq!(packed.text.at(0).len(), 4);
         assert_eq!(packed.wide_turns.len(), 2);
         assert_eq!(
             packed

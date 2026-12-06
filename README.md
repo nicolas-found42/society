@@ -72,6 +72,8 @@ bounded blocks for checkpoints, and updates are compressed when doing so
 reduces the stored size. Villager memories, relationships, beliefs, trust and
 recent lines carry over between updates. A turn saves edits to those lists.
 Annual updates also store ward changes as compact positional records.
+In memory, fact history shares text within blocks and derives generated IDs
+from their position, with explicit storage for custom IDs and full-width dates.
 Each update is synced before the turn is reported saved, and a restart
 restores the exact saved state. The first
 conversion and observer interventions write a fresh checkpoint. An incomplete

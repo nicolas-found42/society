@@ -1,6 +1,6 @@
 //! The on-disk fact sequence is also the observer's public view. In memory,
-//! most facts have short timestamps and no expiry, so store their fields
-//! compactly and keep unusual timestamps in a sparse extension table.
+//! most facts have sequential IDs and short timestamps. Only blocks with
+//! custom IDs and rows with unusual dates need additional storage.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -8,42 +8,43 @@ use std::ops::Range;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::history::{BlockText, BLOCK};
 use crate::{Fact, History, HistoryText};
 
 const EXTENDED: u32 = u32::MAX;
+const _: () = assert!(2 * BLOCK <= u16::MAX as usize);
 
 #[derive(Clone, Copy, Debug)]
 struct Dates {
-    id: u64,
-    valid_at: u64,
-    invalid_at: Option<u64>,
-    expired_at: Option<u64>,
+    valid: u64,
+    invalid: Option<u64>,
+    expired: Option<u64>,
 }
 
 impl Dates {
-    fn inline(self) -> Option<(u32, u32, u32)> {
-        if self.expired_at.is_some() {
+    fn inline(self) -> Option<(u32, u32)> {
+        if self.expired.is_some() {
             return None;
         }
-        let id = u32::try_from(self.id).ok().filter(|&id| id != EXTENDED)?;
-        let valid_at = u32::try_from(self.valid_at).ok()?;
-        let invalid_at = match self.invalid_at {
+        let valid_at = u32::try_from(self.valid)
+            .ok()
+            .filter(|&tick| tick != EXTENDED)?;
+        let invalid_at = match self.invalid {
             Some(tick) => u32::try_from(tick).ok().filter(|&tick| tick != EXTENDED)?,
             None => EXTENDED,
         };
-        Some((id, valid_at, invalid_at))
+        Some((valid_at, invalid_at))
     }
 
     const fn live(self, tick: u64) -> bool {
-        !matches!(self.invalid_at, Some(invalid) if invalid <= tick) && self.expired_at.is_none()
+        !matches!(self.invalid, Some(invalid) if invalid <= tick) && self.expired.is_none()
     }
 }
 
 #[derive(Clone, Debug)]
 struct PackedFact {
-    subject: HistoryText,
-    text: HistoryText,
-    id: u32,
+    subject: u16,
+    text: u16,
     valid_at: u32,
     invalid_at: u32,
     confidence: f32,
@@ -53,7 +54,13 @@ struct PackedFact {
 #[derive(Clone, Debug, Default)]
 pub struct FactHistory {
     facts: History<PackedFact>,
+    text: BlockText,
+    custom_ids: BTreeMap<usize, Vec<u64>>,
     extended: BTreeMap<usize, Dates>,
+}
+
+const fn ordinal_id(index: usize) -> u64 {
+    index as u64 + 1
 }
 
 impl FactHistory {
@@ -68,35 +75,50 @@ impl FactHistory {
     }
 
     fn dates(&self, index: usize, fact: &PackedFact) -> Dates {
-        if fact.id == EXTENDED {
+        if fact.valid_at == EXTENDED {
             self.extended[&index]
         } else {
             Dates {
-                id: u64::from(fact.id),
-                valid_at: u64::from(fact.valid_at),
-                invalid_at: (fact.invalid_at != EXTENDED).then_some(u64::from(fact.invalid_at)),
-                expired_at: None,
+                valid: u64::from(fact.valid_at),
+                invalid: (fact.invalid_at != EXTENDED).then_some(u64::from(fact.invalid_at)),
+                expired: None,
             }
         }
     }
 
     pub fn push(&mut self, fact: Fact) {
+        let index = self.facts.len();
+        if index.is_multiple_of(BLOCK) {
+            self.text.seal();
+        }
+        self.record_id(index, fact.id);
         let dates = Dates {
-            id: fact.id,
-            valid_at: fact.valid_at,
-            invalid_at: fact.invalid_at,
-            expired_at: fact.expired_at,
+            valid: fact.valid_at,
+            invalid: fact.invalid_at,
+            expired: fact.expired_at,
         };
-        let (id, valid_at, invalid_at) =
-            Self::encode_dates(&mut self.extended, self.facts.len(), dates, false);
+        let (valid_at, invalid_at) = Self::encode_dates(&mut self.extended, index, dates, false);
         self.facts.push(PackedFact {
-            subject: fact.subject,
-            text: fact.text,
-            id,
+            subject: self.text.symbol(fact.subject),
+            text: self.text.symbol(fact.text),
             valid_at,
             invalid_at,
             confidence: fact.confidence,
         });
+    }
+
+    fn record_id(&mut self, index: usize, id: u64) {
+        let block = index / BLOCK;
+        if let Some(ids) = self.custom_ids.get_mut(&block) {
+            ids.push(id);
+        } else if id != ordinal_id(index) {
+            // A dense list caps the extra storage even for legacy histories
+            // in which every ID differs. Generated blocks need no list.
+            let mut ids = Vec::with_capacity(BLOCK);
+            ids.extend((block * BLOCK..index).map(ordinal_id));
+            ids.push(id);
+            self.custom_ids.insert(block, ids);
+        }
     }
 
     fn encode_dates(
@@ -104,7 +126,7 @@ impl FactHistory {
         index: usize,
         dates: Dates,
         was_extended: bool,
-    ) -> (u32, u32, u32) {
+    ) -> (u32, u32) {
         if let Some(inline) = dates.inline() {
             if was_extended {
                 extended.remove(&index);
@@ -112,20 +134,20 @@ impl FactHistory {
             inline
         } else {
             extended.insert(index, dates);
-            (EXTENDED, 0, 0)
+            (EXTENDED, 0)
         }
     }
 
     pub(crate) fn invalid_at(&self, index: usize) -> Option<u64> {
-        self.dates(index, &self.facts[index]).invalid_at
+        self.dates(index, &self.facts[index]).invalid
     }
 
     pub(crate) fn set_invalid_at(&mut self, index: usize, invalid_at: Option<u64>) {
         let mut dates = self.dates(index, &self.facts[index]);
-        dates.invalid_at = invalid_at;
+        dates.invalid = invalid_at;
         let fact = &mut self.facts[index];
-        (fact.id, fact.valid_at, fact.invalid_at) =
-            Self::encode_dates(&mut self.extended, index, dates, fact.id == EXTENDED);
+        (fact.valid_at, fact.invalid_at) =
+            Self::encode_dates(&mut self.extended, index, dates, fact.valid_at == EXTENDED);
     }
 
     pub(crate) fn live_offsets(&self, tick: u64) -> impl Iterator<Item = usize> + '_ {
@@ -140,15 +162,19 @@ impl FactHistory {
         self.facts.iter().all(|f| f.confidence.is_finite())
     }
 
-    fn view<'a>(&self, index: usize, fact: &'a PackedFact) -> Fact<&'a HistoryText> {
+    fn view<'a>(&'a self, index: usize, fact: &PackedFact) -> Fact<&'a HistoryText> {
         let dates = self.dates(index, fact);
+        let texts = self.text.at(index);
         Fact {
-            id: dates.id,
-            subject: &fact.subject,
-            text: &fact.text,
-            valid_at: dates.valid_at,
-            invalid_at: dates.invalid_at,
-            expired_at: dates.expired_at,
+            id: self
+                .custom_ids
+                .get(&(index / BLOCK))
+                .map_or_else(|| ordinal_id(index), |ids| ids[index % BLOCK]),
+            subject: &texts[usize::from(fact.subject)],
+            text: &texts[usize::from(fact.text)],
+            valid_at: dates.valid,
+            invalid_at: dates.invalid,
+            expired_at: dates.expired,
             confidence: fact.confidence,
         }
     }
@@ -223,6 +249,50 @@ impl<'de> Deserialize<'de> for FactHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_ids_backfill_one_block_and_do_not_spill_into_the_next() {
+        assert_eq!(size_of::<PackedFact>(), 16);
+        let mut original: Vec<_> = (0..=2 * BLOCK)
+            .map(|index| Fact {
+                id: ordinal_id(index),
+                subject: "same subject".into(),
+                text: format!("text in block {}", index / BLOCK).into(),
+                valid_at: 1,
+                invalid_at: None,
+                expired_at: None,
+                confidence: -0.0,
+            })
+            .collect();
+        original[BLOCK - 1].id = u64::MAX;
+        original[BLOCK].valid_at = u64::from(EXTENDED);
+        original[2 * BLOCK].id = 0;
+        let mut history = FactHistory::default();
+        history.extend(original.iter().cloned());
+        assert_eq!(
+            history.custom_ids.keys().copied().collect::<Vec<_>>(),
+            [0, 2]
+        );
+        assert_eq!(history.custom_ids[&0].len(), BLOCK);
+        assert_eq!(history.custom_ids[&2], [0]);
+        assert_eq!(history.extended.len(), 1);
+        assert_eq!(
+            history.get(BLOCK).unwrap().confidence.to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        let original_json = serde_json::to_vec(&original).unwrap();
+        assert_eq!(serde_json::to_vec(&history).unwrap(), original_json);
+        let reopened: FactHistory = serde_json::from_slice(&original_json).unwrap();
+        assert_eq!(serde_json::to_vec(&reopened).unwrap(), original_json);
+        assert_eq!(
+            reopened
+                .range(BLOCK - 1..BLOCK + 2)
+                .rev()
+                .map(|fact| fact.id)
+                .collect::<Vec<_>>(),
+            [ordinal_id(BLOCK + 1), ordinal_id(BLOCK), u64::MAX]
+        );
+    }
 
     #[test]
     fn round_trips_inline_and_full_width_dates_and_updates() {
