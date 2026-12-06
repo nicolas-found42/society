@@ -21,6 +21,8 @@ const CAMP_BEDS: u32 = 24;
 const ROWHOUSE_BEDS: u32 = 24;
 const TENEMENT_BEDS: u32 = 96;
 const MAX_HOUSES: u32 = 16;
+const MAX_INFANT_CROWDING_RISK: u32 = 400;
+const MAX_CHILD_CROWDING_RISK: u32 = 150;
 const MIGRANTS: u32 = 24;
 const MIGRANT_CHILDREN: u32 = MIGRANTS / 3;
 const MAP_DIRECTIONS: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
@@ -162,8 +164,14 @@ impl Capacity {
         self.rowhouses + self.tenements
     }
 
-    const fn crowded(self, residents: u32) -> bool {
-        self.tenements > 0 && residents * 4 >= self.housing() * 3
+    fn infant_crowding_risk(self, residents: u32) -> u32 {
+        if self.tenements == 0 {
+            return 0;
+        }
+        let beds = self.housing();
+        // Exposure rises as the ward fills the second half of its beds.
+        let occupied = residents.min(beds);
+        (occupied * 2).saturating_sub(beds) * MAX_INFANT_CROWDING_RISK / beds
     }
 
     const fn food(self) -> u32 {
@@ -283,15 +291,11 @@ impl Ward {
         self.cohorts.push(cohort);
     }
 
-    fn remove_natural_deaths(&mut self, year: u64, crowded: bool, rng: &mut Rng) -> u64 {
+    fn remove_natural_deaths(&mut self, year: u64, child_crowding: u32, rng: &mut Rng) -> u64 {
         let before = self.residents;
         self.cohorts.retain_mut(|cohort| {
             let age = cohort.age(year);
-            let crowding_risk = if crowded && (1..5).contains(&age) {
-                150
-            } else {
-                0
-            };
+            let crowding_risk = u32::from((1..5).contains(&age)) * child_crowding;
             let deaths = losses(cohort.size, mortality(age) + crowding_risk, rng);
             cohort.size -= deaths;
             self.residents -= deaths;
@@ -330,34 +334,27 @@ impl Ward {
         let short = self.residents - supplied;
         self.stores.grain = self.stores.grain.saturating_sub(self.residents);
         self.stores.water = self.stores.water.saturating_sub(self.residents);
-        let mut deaths = losses(short, 830, rng);
-        let lost = deaths;
-        if deaths == 0 {
-            return (0, short);
+        if short == 0 {
+            return (0, 0);
         }
-        // Children and elders are most vulnerable to a failed harvest.
-        for cohort in self.cohorts.iter_mut().rev() {
-            if deaths == 0 {
-                break;
-            }
-            let age = cohort.age(year);
-            if !(5..60).contains(&age) {
-                let take = cohort.size.min(deaths);
-                cohort.size -= take;
-                deaths -= take;
-            }
-        }
-        for cohort in self.cohorts.iter_mut().rev() {
-            let take = cohort.size.min(deaths);
-            cohort.size -= take;
-            deaths -= take;
-            if deaths == 0 {
-                break;
-            }
-        }
-        self.cohorts.retain(|c| c.size > 0);
-        self.residents -= lost;
-        (u64::from(lost), short)
+        // A ward-wide supply gap raises the risk for every age, with the
+        // largest increases for young children and older residents.
+        let before = self.residents;
+        let [young, school_age, adult, older] = [1_500_u64, 750, 550, 1_100]
+            .map(|rate| (rate * u64::from(short) / u64::from(before)) as u32);
+        self.cohorts.retain_mut(|cohort| {
+            let rate = match cohort.age(year) {
+                ..5 => young,
+                5..15 => school_age,
+                15..60 => adult,
+                _ => older,
+            };
+            let deaths = losses(cohort.size, rate, rng);
+            cohort.size -= deaths;
+            self.residents -= deaths;
+            cohort.size > 0
+        });
+        (u64::from(before - self.residents), short)
     }
 
     const fn next_project(&self, capacity: Capacity) -> Option<WardBuildingKind> {
@@ -412,10 +409,18 @@ impl Ward {
     }
 
     fn fertility(&self, year: u64) -> u32 {
-        self.cohorts
-            .iter()
-            .map(|c| c.size * fertility(c.age(year)))
-            .sum()
+        let (adults, expected) = self.cohorts.iter().fold((0, 0), |(adults, expected), c| {
+            let rate = fertility(c.age(year));
+            (
+                adults + u32::from(rate > 0) * c.size,
+                expected + c.size * rate,
+            )
+        });
+        if adults < 2 {
+            0
+        } else {
+            expected
+        }
     }
 
     fn census(
@@ -449,7 +454,7 @@ impl Ward {
         if births > 0 {
             self.stores.grain -= births;
             self.stores.water -= births;
-            let crowding_risk = u32::from(capacity.crowded(self.residents)) * 400;
+            let crowding_risk = capacity.infant_crowding_risk(self.residents);
             let infant_risk = INFANT_MORTALITY + crowding_risk + (RATE_SCALE - security) / 10;
             infant_deaths = losses(births, infant_risk, rng);
             let mut newborns = allocate(next_resident, births, year);
@@ -662,11 +667,10 @@ impl Town {
             .iter_mut()
             .map(|ward| {
                 let capacity = ward.capacity();
-                census.deaths += ward.remove_natural_deaths(
-                    self.year,
-                    capacity.crowded(ward.residents),
-                    &mut rng,
-                );
+                let child_crowding = capacity.infant_crowding_risk(ward.residents)
+                    * MAX_CHILD_CROWDING_RISK
+                    / MAX_INFANT_CROWDING_RISK;
+                census.deaths += ward.remove_natural_deaths(self.year, child_crowding, &mut rng);
                 let yield_percent = local_harvest(ward.x, ward.y, rain, season_seed);
                 ward.harvest(ward.workers(self.year), capacity, yield_percent)
             })
@@ -930,6 +934,95 @@ mod tests {
     }
 
     #[test]
+    fn an_isolated_adult_needs_a_partner_to_build_fertility_credit() {
+        let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+        let mut next_id = 1;
+        ward.add_people(allocate(&mut next_id, 1, 100));
+        let mut rng = Rng::new(7);
+        for year in 125..135 {
+            ward.stores.grain = 8;
+            ward.stores.water = 8;
+            assert_eq!(ward.census(year, 0, &mut next_id, &mut rng).births, 0);
+            assert!(ward.fertility_credit.is_none());
+        }
+        ward.add_people(allocate(&mut next_id, 1, 110));
+        let mut births = 0;
+        for year in 135..143 {
+            ward.stores.grain = 8;
+            ward.stores.water = 8;
+            births += ward.census(year, 0, &mut next_id, &mut rng).births;
+        }
+        assert!(births > 0);
+    }
+
+    #[test]
+    fn tenement_crowding_risk_rises_with_occupancy() {
+        let tenement = Capacity {
+            tenements: 1,
+            ..Capacity::default()
+        };
+        let housing = tenement.housing();
+        let at = |residents| tenement.infant_crowding_risk(residents);
+        assert_eq!(at(housing / 2), 0);
+        assert_eq!(at(housing * 3 / 4), 200);
+        assert!(at(housing * 3 / 4 - 1) < at(housing * 3 / 4));
+        assert!(at(housing * 3 / 4 + 1) > at(housing * 3 / 4));
+        assert_eq!(at(housing), MAX_INFANT_CROWDING_RISK);
+        assert_eq!(at(housing + 1), at(housing));
+        assert_eq!(Capacity::default().infant_crowding_risk(CAMP_BEDS), 0);
+    }
+
+    #[test]
+    fn shortages_expose_people_by_age_instead_of_cohort_position() {
+        let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+        let mut next_id = 1;
+        for age in [3, 27, 70, 11, 3] {
+            ward.add_people(allocate(&mut next_id, 200, 200 - age));
+        }
+        let mut partial = ward.clone();
+        partial.stores.grain = 1_000;
+        partial.stores.water = 500;
+        let (deaths, shortage) = partial.ration(200, &mut Rng::new(7));
+        assert_eq!(shortage, 500);
+        assert!((53..=55).contains(&deaths));
+        assert_eq!(partial.stores.grain, 0);
+        assert_eq!(partial.stores.water, 0);
+        assert_eq!(u64::from(partial.residents) + deaths, 1_000);
+
+        let (deaths, shortage) = ward.ration(200, &mut Rng::new(7));
+        assert_eq!((deaths, shortage), (108, 1_000));
+        let survivors: Vec<_> = ward.cohorts.iter().map(|cohort| cohort.size).collect();
+        assert_eq!(survivors, [170, 189, 178, 185, 170]);
+        assert_eq!(ward.residents, survivors.iter().sum::<u32>());
+    }
+
+    #[test]
+    fn reserves_cushion_one_crop_failure_and_run_short_in_the_next() {
+        let mut ward = Ward::new(1, None, None, Place::Hut, 0, 0);
+        let mut next_id = 1;
+        ward.add_people(allocate(&mut next_id, 100, 170));
+        ward.stores.grain = 30;
+        let capacity = Capacity {
+            farms: 1,
+            cisterns: 1,
+            ..Capacity::default()
+        };
+        let mut rng = Rng::new(7);
+
+        ward.harvest(100, capacity, 45);
+        assert_eq!(ward.ration(200, &mut rng), (0, 0));
+        assert_eq!(ward.stores.grain, 5);
+        ward.harvest(100, capacity, 45);
+        let (deaths, shortage) = ward.ration(201, &mut rng);
+        assert_eq!(shortage, 20);
+        assert!(deaths > 0);
+        assert_eq!(ward.stores.grain, 0);
+        ward.harvest(ward.residents, capacity, 100);
+        assert_eq!(ward.ration(202, &mut rng), (0, 0));
+        assert!(ward.stores.grain > 0);
+    }
+
+    #[test]
     fn settling_ward_moves_generation_spanning_ranges_without_duplicating_ids() {
         let mut source = Ward::new(1, None, None, Place::Hut, 0, 0);
         let mut destination = Ward::new(2, Some(1), Some(1), Place::Hut, 1, 0);
@@ -964,20 +1057,27 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_harvest_removes_residents_and_blocks_births() {
-        let mut town = Town::default();
-        town.found(YEAR_TURNS);
-        town.wards[0].stores.grain = 0;
-        let prior = town.living();
-        let census = town.census(0, 2 * YEAR_TURNS, 7);
-        assert_eq!(census.births, 0);
-        assert!(census.deaths > 0);
-        assert_eq!(town.living(), prior - census.deaths - census.departures);
-        assert_eq!(
-            town.living(),
-            town.resident_ranges()
-                .map(|r| u64::from(r.len))
-                .sum::<u64>()
-        );
+    fn a_failed_harvest_blocks_births_even_if_everyone_survives() {
+        let mut founding = Town::default();
+        founding.found(YEAR_TURNS);
+        founding.wards[0].stores.grain = 0;
+        let mut years_with_deaths = 0;
+        for seed in 0..32 {
+            let mut town = founding.clone();
+            let census = town.census(0, 2 * YEAR_TURNS, seed);
+            assert_eq!(census.births, 0);
+            years_with_deaths += usize::from(census.deaths > 0);
+            assert_eq!(
+                town.living(),
+                founding.living() - census.deaths - census.departures
+            );
+            assert_eq!(
+                town.living(),
+                town.resident_ranges()
+                    .map(|r| u64::from(r.len))
+                    .sum::<u64>()
+            );
+        }
+        assert!((16..32).contains(&years_with_deaths));
     }
 }

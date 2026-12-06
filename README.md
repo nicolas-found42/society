@@ -194,11 +194,13 @@ a food surplus, an arriving group can settle the first ward. Once a ward
 opens, residents stop adding projects to a landmark when another would
 provide no extra capacity. From then on,
 ward births reflect the number and ages of adults, available beds, and how
-much food and water will remain after rationing. Deaths vary with age, failed
-harvests, and crowding in dense housing. Small age groups can lose several
-people in a bad year or lose nobody. When a crowded ward can spare
-supplies and workers, settlers take children and adults from several age
-groups to an empty plot connected to the street network. They keep their
+much food and water will remain after rationing. A ward needs at least two
+adults of reproductive age for births. Shortages raise mortality across all
+ages, with the greatest risk for young children and older residents. The
+risk to infants and young children also rises as tenements fill. Small age
+groups can lose several people in a bad year or lose nobody. When a crowded
+ward can spare supplies and workers, settlers take children and adults from
+several age groups to an empty plot connected to the street network. They keep their
 resident IDs.
 
 Wards settle their economy and census once per game year. Harvest depends on
