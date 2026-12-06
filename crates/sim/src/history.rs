@@ -188,7 +188,7 @@ impl TextGroup {
         for (start, block) in starts.iter_mut().zip(blocks) {
             *start = u16::try_from(symbols.len()).ok()?;
             for text in block {
-                let index = *indices.entry(text.allocation_id()).or_insert_with(|| {
+                let index = *indices.entry(text).or_insert_with(|| {
                     let index =
                         u16::try_from(values.len()).expect("the group fits within 65,536 slots");
                     values.push(text.clone());
@@ -229,8 +229,8 @@ impl TextGroup {
         }
     }
 
-    /// Consolidate adjacent sealed dictionaries by rebasing their symbols
-    /// directly into one catalog. Every block still uses one symbol lookup.
+    /// Consolidate equal text across adjacent sealed dictionaries by rebasing
+    /// their symbols into one catalog. Every block still uses one lookup.
     fn pool_catalogs(groups: &mut [Self]) -> Option<()> {
         struct Rebase {
             group: usize,
@@ -256,7 +256,7 @@ impl TextGroup {
             let mut mapping = Vec::with_capacity(local.len());
             let mut width = 0;
             for text in local {
-                let index = match indices.entry(text.allocation_id()) {
+                let index = match indices.entry(text) {
                     Entry::Occupied(slot) => *slot.get(),
                     Entry::Vacant(slot) => {
                         let index = u16::try_from(values.len()).ok()?;
@@ -709,6 +709,50 @@ mod tests {
                 );
             }
             assert!(std::panic::catch_unwind(|| view.get(expected.len() as u16)).is_err());
+        }
+    }
+
+    #[test]
+    fn sealed_blocks_share_text_values_from_independent_allocations() {
+        let line = "a repeated line ".repeat(24);
+        let first = HistoryText::from(line.as_str());
+        let alias = HistoryText::from(line.as_str());
+        let different = HistoryText::from("A separate line");
+        assert_ne!(first.allocation_id(), alias.allocation_id());
+        let blocks: Vec<Box<[_]>> = (0..TEXT_GROUP_BLOCKS)
+            .map(|_| Box::from([first.clone(), alias.clone(), different.clone()]))
+            .collect();
+        let group = TextGroup::share(&blocks).unwrap();
+        for index in 0..blocks.len() {
+            let block = group.block(index);
+            assert_eq!(block.get(1).allocation_id(), first.allocation_id());
+            assert_eq!(block.get(2), &different);
+        }
+    }
+
+    #[test]
+    fn catalog_pooling_shares_values_with_no_matching_addresses() {
+        let lines: Vec<_> = (0..16)
+            .map(|index| format!("{} {index}", "a repeated line ".repeat(24)))
+            .collect();
+        let group = || {
+            let values: Box<[_]> = lines
+                .iter()
+                .map(|line| HistoryText::from(line.as_str()))
+                .collect();
+            TextGroup::share(&vec![values; TEXT_GROUP_BLOCKS]).unwrap()
+        };
+        let mut groups = [group(), group()];
+        assert_ne!(
+            groups[0].block(0).get(0).allocation_id(),
+            groups[1].block(0).get(0).allocation_id()
+        );
+        TextGroup::pool_catalogs(&mut groups).unwrap();
+        for (index, line) in lines.iter().enumerate() {
+            let first = groups[0].block(0).get(index as u16);
+            let second = groups[1].block(0).get(index as u16);
+            assert_eq!(first.as_str(), line);
+            assert_eq!(first.allocation_id(), second.allocation_id());
         }
     }
 
