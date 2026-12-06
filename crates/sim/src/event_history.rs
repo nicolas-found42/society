@@ -79,18 +79,111 @@ const DENSE_TEXT_MASK: u32 = (1 << 10) - 1;
 const DENSE_RATING_SHIFT: u32 = DENSE_TEXT_SHIFT + 10;
 const DENSE_RATING_MASK: u32 = (1 << 5) - 1;
 const DENSE_TURN_SHIFT: u32 = DENSE_RATING_SHIFT + 5;
+const DENSE_ROW_BYTES: usize = 3;
+const TURN_WORD_ROWS: usize = u64::BITS as usize;
+const TURN_WORDS: usize = BLOCK / TURN_WORD_ROWS;
+const TURN_PREFIX_START: usize = TURN_WORDS * size_of::<u64>();
+const TURN_VALUES_START: usize = TURN_PREFIX_START + TURN_WORDS * size_of::<u16>();
 const _: () = {
+    assert!(DENSE_ROW_BYTES * 8 == DENSE_TURN_SHIFT as usize);
     assert!(DENSE_TURN_SHIFT + u8::BITS == u32::BITS);
+    assert!(BLOCK.is_multiple_of(TURN_WORD_ROWS) && BLOCK <= u16::MAX as usize);
     assert!(
         size_of::<u32>() * BLOCK + (1 << DENSE_TEXT_SHIFT) * size_of::<DenseLabels>()
             <= size_of::<CompactEvent>() * BLOCK
     );
 };
 
+/// One bit marks the start of each run of equal turn offsets. The prefix
+/// counts allow an arbitrary row to find its run with one population count,
+/// including when no new run started in that word.
+#[derive(Clone, Debug)]
+struct TurnRuns(Box<[u8]>);
+
+impl TurnRuns {
+    fn new(masks: [u64; TURN_WORDS], preceding: [u16; TURN_WORDS], offsets: Vec<u8>) -> Self {
+        let mut bytes = Vec::with_capacity(TURN_VALUES_START + offsets.len());
+        bytes.extend(masks.into_iter().flat_map(u64::to_le_bytes));
+        bytes.extend(preceding.into_iter().flat_map(u16::to_le_bytes));
+        bytes.extend(offsets);
+        Self(bytes.into_boxed_slice())
+    }
+
+    fn offset(&self, index: usize) -> u8 {
+        let word = index / TURN_WORD_ROWS;
+        let bit = index % TURN_WORD_ROWS;
+        let through_row = u64::MAX >> (TURN_WORD_ROWS - 1 - bit);
+        let start = word * size_of::<u64>();
+        let mask = u64::from_le_bytes(self.0[start..start + 8].try_into().expect("run mask"));
+        let prefix = TURN_PREFIX_START + word * size_of::<u16>();
+        let count = (mask & through_row).count_ones() as usize;
+        let preceding = u16::from_le_bytes([self.0[prefix], self.0[prefix + 1]]);
+        self.0[TURN_VALUES_START + usize::from(preceding) + count - 1]
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DenseRows {
+    Words(Box<[u32]>),
+    Runs {
+        rows: Box<[[u8; DENSE_ROW_BYTES]; BLOCK]>,
+        turns: TurnRuns,
+    },
+}
+
+impl DenseRows {
+    fn seal(words: Vec<u32>) -> Self {
+        debug_assert_eq!(words.len(), BLOCK);
+        let mut masks = [0; TURN_WORDS];
+        let mut preceding = [0; TURN_WORDS];
+        let mut offsets = Vec::new();
+        let mut previous = None;
+        // Account for the extra index and its pointer before keeping runs.
+        let room = BLOCK - TURN_VALUES_START - size_of::<usize>();
+        for (index, word) in words.as_chunks::<TURN_WORD_ROWS>().0.iter().enumerate() {
+            preceding[index] = offsets.len() as u16;
+            for (bit, &row) in word.iter().enumerate() {
+                let turn = (row >> DENSE_TURN_SHIFT) as u8;
+                if previous != Some(turn) {
+                    if offsets.len() + 1 >= room {
+                        return Self::Words(words.into_boxed_slice());
+                    }
+                    masks[index] |= 1 << bit;
+                    offsets.push(turn);
+                    previous = Some(turn);
+                }
+            }
+        }
+        // Keep the fixed-width rows and the small index in separate exact
+        // allocations. A few extra bytes can move the rows up a size class.
+        let rows: Box<[_]> = words
+            .into_iter()
+            .map(|row| {
+                let [low, middle, high, _] = row.to_le_bytes();
+                [low, middle, high]
+            })
+            .collect();
+        Self::Runs {
+            rows: rows.try_into().expect("sealed event block has every row"),
+            turns: TurnRuns::new(masks, preceding, offsets),
+        }
+    }
+
+    fn at(&self, index: usize) -> u32 {
+        match self {
+            Self::Words(rows) => rows[index],
+            Self::Runs { rows, turns } => {
+                let [low, middle, high] = rows[index];
+                u32::from_le_bytes([low, middle, high, turns.offset(index)])
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum EventBlock {
     Dense {
-        rows: Box<[u32]>,
+        rows: DenseRows,
         labels: Box<[DenseLabels]>,
     },
     Compact {
@@ -165,7 +258,7 @@ impl EventBlock {
             );
         }
         Some(Self::Dense {
-            rows: rows.into_boxed_slice(),
+            rows: DenseRows::seal(rows),
             labels: labels.into_boxed_slice(),
         })
     }
@@ -173,7 +266,7 @@ impl EventBlock {
     fn at(&self, offset: usize) -> PackedEvent {
         match self {
             Self::Dense { rows, labels } => {
-                let row = rows[offset];
+                let row = rows.at(offset);
                 let [actor, action, social, attributes] = labels[(row & DENSE_LABEL_MASK) as usize];
                 PackedEvent {
                     actor,
@@ -697,7 +790,7 @@ mod tests {
         };
         let original = (0..=BLOCK * 2)
             .map(|index| Event {
-                turn: index as u64,
+                turn: (index / 9) as u64,
                 actor: if (BLOCK..BLOCK * 2).contains(&index) {
                     format!("Speaker {index}").into()
                 } else {
@@ -713,23 +806,56 @@ mod tests {
         let [compact, full] = history.sealed.as_slice() else {
             panic!("the two complete blocks must be sealed");
         };
-        assert!(matches!(compact, EventBlock::Dense { labels, .. } if labels.len() == 2));
+        assert!(matches!(
+            compact,
+            EventBlock::Dense { rows: DenseRows::Runs { .. }, labels } if labels.len() == 2
+        ));
         assert!(matches!(full, EventBlock::Full(rows) if rows.len() == BLOCK));
         assert_eq!(history.active.len(), 1);
         assert_eq!(serde_json::to_vec(&history.clone()).unwrap(), plain_json);
         let mut crossing = history.range(BLOCK - 1..BLOCK * 2 + 1);
-        assert_eq!(crossing.next().unwrap().turn, (BLOCK - 1) as u64);
+        assert_eq!(crossing.next().unwrap().turn, ((BLOCK - 1) / 9) as u64);
         assert_eq!(crossing.next_back().unwrap().social.unwrap().as_str(), "");
         assert_eq!(
             crossing.next_back().unwrap().actor.as_str(),
             format!("Speaker {}", BLOCK * 2 - 1)
         );
-        assert_eq!(crossing.next().unwrap().turn, BLOCK as u64);
+        assert_eq!(crossing.next().unwrap().turn, (BLOCK / 9) as u64);
         assert_eq!(crossing.len(), BLOCK - 2);
+        let mut dates = history.range(TURN_BLOCK - 2..TURN_BLOCK + 3);
+        assert_eq!(
+            dates.next_back().unwrap().turn,
+            ((TURN_BLOCK + 2) / 9) as u64
+        );
+        assert!(dates
+            .map(|event| event.turn)
+            .eq((TURN_BLOCK - 2..TURN_BLOCK + 2).map(|index| (index / 9) as u64)));
         assert_eq!(
             history.last().unwrap().intensity.unwrap().to_bits(),
             (-0.0_f32).to_bits()
         );
+    }
+
+    #[test]
+    fn dense_turn_runs_cover_word_edges_and_fall_back_when_runs_cost_more() {
+        let runs = [0, 63, 64, 65, 127, 128, 255, 256, 511, 512, 1023];
+        for repeated in [true, false] {
+            let raw: Vec<_> = (0..BLOCK)
+                .map(|index| {
+                    let turn = if repeated {
+                        // The offsets can go backward and can have long gaps
+                        // between runs, independent of the event's position.
+                        (runs.partition_point(|&start| start <= index) * 197) & 255
+                    } else {
+                        index & 1
+                    };
+                    ((turn as u32) << DENSE_TURN_SHIFT) | (index as u32 * 3_497)
+                })
+                .collect();
+            let stored = DenseRows::seal(raw.clone());
+            assert_eq!(matches!(stored, DenseRows::Runs { .. }), repeated);
+            assert!((0..BLOCK).map(|index| stored.at(index)).eq(raw));
+        }
     }
 
     #[test]
