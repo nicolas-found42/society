@@ -1076,11 +1076,15 @@ impl Agent {
     // In a normal turn only live facts can change. A cold or out-of-date
     // cache is handled here exactly as record_fact handles it.
     pub(crate) fn live_fact_offsets(&self, turn: u64) -> Cow<'_, [usize]> {
-        if self.cached_facts_len == Some(self.facts.len()) && self.cached_facts_tick <= turn {
-            Cow::Borrowed(&self.live_fact_indices)
-        } else {
-            Cow::Owned(self.facts.live_offsets(turn).collect())
-        }
+        self.cached_live_fact_offsets(turn).map_or_else(
+            || Cow::Owned(self.facts.live_offsets(turn).collect()),
+            Cow::Borrowed,
+        )
+    }
+
+    pub(crate) fn cached_live_fact_offsets(&self, turn: u64) -> Option<&[usize]> {
+        (self.cached_facts_len == Some(self.facts.len()) && self.cached_facts_tick <= turn)
+            .then_some(self.live_fact_indices.as_slice())
     }
 
     pub(crate) fn warm_fact_cache(&mut self, tick: u64) {

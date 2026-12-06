@@ -2,6 +2,7 @@
 //! directly, independent of the version of the rules that produced it.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Serialize, Serializer};
@@ -13,10 +14,12 @@ use crate::{
     World,
 };
 
+type FactInvalidation = (usize, Option<u64>);
+
 #[derive(Debug)]
 struct FactAnchor {
     len: usize,
-    live: Vec<(usize, Option<u64>)>,
+    live: Range<usize>,
 }
 
 /// Captured immediately before advancing one turn under the world lock.
@@ -25,6 +28,7 @@ pub struct SaveAnchor {
     turn: u64,
     events: usize,
     agents: Vec<FactAnchor>,
+    live_facts: Vec<FactInvalidation>,
     district_starts: [usize; Place::ALL.len()],
     census_year: u64,
     census: Option<CensusAnchor>,
@@ -33,21 +37,37 @@ pub struct SaveAnchor {
 impl SaveAnchor {
     #[must_use]
     pub fn capture(world: &World) -> Self {
+        // Size the shared buffer from the warm caches without scanning any
+        // cold history twice. Cold agents can extend it once their facts load.
+        let cached_facts = world
+            .agents
+            .iter()
+            .filter_map(|agent| agent.cached_live_fact_offsets(world.turn))
+            .map(<[usize]>::len)
+            .sum();
+        let mut live_facts = Vec::with_capacity(cached_facts);
+        let agents = world
+            .agents
+            .iter()
+            .map(|agent| {
+                let start = live_facts.len();
+                live_facts.extend(
+                    agent
+                        .live_fact_offsets(world.turn)
+                        .iter()
+                        .map(|&index| (index, agent.facts.invalid_at(index))),
+                );
+                FactAnchor {
+                    len: agent.facts.len(),
+                    live: start..live_facts.len(),
+                }
+            })
+            .collect();
         Self {
             turn: world.turn,
             events: world.events.len(),
-            agents: world
-                .agents
-                .iter()
-                .map(|a| FactAnchor {
-                    len: a.facts.len(),
-                    live: a
-                        .live_fact_offsets(world.turn)
-                        .iter()
-                        .map(|&index| (index, a.facts.invalid_at(index)))
-                        .collect(),
-                })
-                .collect(),
+            agents,
+            live_facts,
             district_starts: Place::ALL.map(|place| world.buildings.completed_at(place)),
             census_year: world.town.census_year(),
             census: CensusAnchor::capture(&world.town, world.turn),
@@ -282,7 +302,7 @@ struct AgentUpdate<'a> {
     state: Option<Box<Agent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     patch: Option<AgentPatch<'a>>,
-    invalidations: Vec<(usize, Option<u64>)>,
+    invalidations: Vec<FactInvalidation>,
     prior_facts: usize,
     new_facts: FactDelta<'a>,
 }
@@ -290,20 +310,18 @@ struct AgentUpdate<'a> {
 impl<'a> AgentUpdate<'a> {
     fn capture(
         agent: &'a Agent,
-        from: Option<&FactAnchor>,
+        len: usize,
+        prior_live: &[FactInvalidation],
         baseline: Option<&AgentLists>,
     ) -> Result<Self, &'static str> {
-        let len = from.map_or(0, |old| old.len);
         if len > agent.facts.len() {
             return Err("fact history shrank");
         }
         let mut invalidations = Vec::new();
-        if let Some(from) = from {
-            for &(offset, invalid_at) in &from.live {
-                let after = agent.facts.invalid_at(offset);
-                if invalid_at != after {
-                    invalidations.push((offset, after));
-                }
+        for &(offset, invalid_at) in prior_live {
+            let after = agent.facts.invalid_at(offset);
+            if invalid_at != after {
+                invalidations.push((offset, after));
             }
         }
         let (state, patch) = baseline.map_or_else(
@@ -442,7 +460,7 @@ pub struct TurnDelta<'a> {
     day: u64,
     prior_events: usize,
     agents: Vec<AgentUpdate<'a>>,
-    places: Vec<(Place, PlaceState)>,
+    places: Cow<'a, [(Place, PlaceState)]>,
     buildings: [PlotUpdate<'a>; Place::ALL.len()],
     town: TownUpdate<'a>,
     events: EventDelta<'a>,
@@ -452,7 +470,7 @@ pub struct TurnDelta<'a> {
     village_morale: f32,
     morale_bias: f32,
     rng: Rng,
-    halted: Option<String>,
+    halted: Option<Cow<'a, str>>,
 }
 
 impl<'a> TurnDelta<'a> {
@@ -482,7 +500,7 @@ impl<'a> TurnDelta<'a> {
             day,
             agents,
             places,
-            buildings,
+            buildings: world_buildings,
             town,
             events,
             weather,
@@ -508,28 +526,31 @@ impl<'a> TurnDelta<'a> {
         }
         let mut updates = Vec::with_capacity(agents.len());
         for (index, agent) in agents.iter().enumerate() {
+            let (prior_facts, prior_live) = anchor.agents.get(index).map_or((0, &[][..]), |old| {
+                (old.len, &anchor.live_facts[old.live.clone()])
+            });
             updates.push(AgentUpdate::capture(
                 agent,
-                anchor.agents.get(index),
+                prior_facts,
+                prior_live,
                 baseline
                     .and_then(|baseline| baseline.agents.get(index))
                     .and_then(Option::as_ref),
             )?);
         }
 
-        let buildings = Place::ALL
-            .into_iter()
-            .zip(anchor.district_starts)
-            .map(|(place, from)| {
-                buildings.at(place).get(from..).map(|plots| PlotUpdate {
-                    from,
-                    plots: Cow::Borrowed(plots),
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or("district history shrank")?
-            .try_into()
-            .map_err(|_plots| "district count changed")?;
+        let mut buildings = anchor.district_starts.map(|from| PlotUpdate {
+            from,
+            plots: Cow::Borrowed(&[]),
+        });
+        for (place, update) in Place::ALL.into_iter().zip(&mut buildings) {
+            update.plots = Cow::Borrowed(
+                world_buildings
+                    .at(place)
+                    .get(update.from..)
+                    .ok_or("district history shrank")?,
+            );
+        }
 
         let census = if town.census_year() == anchor.census_year {
             None
@@ -547,7 +568,7 @@ impl<'a> TurnDelta<'a> {
             day: *day,
             prior_events: anchor.events,
             agents: updates,
-            places: places.clone(),
+            places: Cow::Borrowed(places),
             buildings,
             town: TownUpdate {
                 rain_sum: town.rain_sum,
@@ -564,7 +585,7 @@ impl<'a> TurnDelta<'a> {
             village_morale: *village_morale,
             morale_bias: *morale_bias,
             rng: rng.clone(),
-            halted: halted.clone(),
+            halted: halted.as_deref().map(Cow::Borrowed),
         })
     }
 
@@ -629,14 +650,14 @@ impl<'a> TurnDelta<'a> {
         self.events.apply(&mut world.events);
         world.turn = self.turn;
         world.day = self.day;
-        world.places = self.places;
+        world.places = self.places.into_owned();
         world.weather = self.weather;
         world.weather_kind = self.weather_kind;
         world.temperature_c = self.temperature_c;
         world.village_morale = self.village_morale;
         world.morale_bias = self.morale_bias;
         world.rng = self.rng;
-        world.halted = self.halted;
+        world.halted = self.halted.map(Cow::into_owned);
         Ok(())
     }
 }
@@ -644,7 +665,7 @@ impl<'a> TurnDelta<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Belief, Memory, MemoryKind};
+    use crate::{Belief, BuildingKind, Memory, MemoryKind};
 
     #[test]
     fn borrowed_fact_tails_keep_invalidations_and_exact_serialized_rows() {
@@ -698,6 +719,82 @@ mod tests {
         assert!(!TurnDelta::with_baseline(&anchor, &after, Some(&baseline))
             .unwrap()
             .finite());
+    }
+
+    #[test]
+    fn adjacent_fact_ranges_and_borrowed_turn_fields_replay_exactly() {
+        let mut before = World::founding(7);
+        before.turn = 6;
+        let first = before.agents[0].facts.len();
+        before.agents[0].record_fact("first", "open", 6, 0.9);
+        before.agents[0].record_fact("second", "open", 6, 0.9);
+        before.agents[0]
+            .facts
+            .set_invalid_at(first + 1, Some(u64::MAX));
+        let second = before.agents[1].facts.len();
+        before.agents[1].facts.push(Fact {
+            id: second as u64 + 1,
+            subject: "third".into(),
+            text: "closed".into(),
+            valid_at: 4,
+            invalid_at: Some(18),
+            expired_at: None,
+            confidence: 0.9,
+        });
+        assert!(before.agents[0].cached_live_fact_offsets(6).is_some());
+        assert!(before.agents[1].cached_live_fact_offsets(6).is_none());
+        let completed = Building {
+            district: Place::Shrine,
+            plot: 0,
+            kind: BuildingKind::Infirmary,
+            started_turn: 0,
+            work_done: 1,
+            completed_turn: Some(6),
+        };
+        before
+            .buildings
+            .at_mut(Place::Shrine)
+            .push(completed.clone());
+        let anchor = SaveAnchor::capture(&before);
+        let baseline = TurnSaveBaseline::capture(&before);
+        let mut after = before.clone();
+        after.turn += 1;
+        after.agents[0].facts.set_invalid_at(first, Some(7));
+        after.agents[1].facts.set_invalid_at(second, None);
+        after.places[0].1.owner = Some("Owner é".into());
+        after.halted = Some("paused\nfor weather".into());
+        after.buildings.at_mut(Place::Shrine).push(Building {
+            plot: 1,
+            completed_turn: None,
+            ..completed
+        });
+        let borrowed = TurnDelta::with_baseline(&anchor, &after, Some(&baseline)).unwrap();
+        assert_eq!(borrowed.agents[0].invalidations, [(first, Some(7))]);
+        assert_eq!(borrowed.agents[1].invalidations, [(second, None)]);
+        assert!(
+            matches!(&borrowed.places, Cow::Borrowed(places) if std::ptr::eq(*places, after.places.as_slice()))
+        );
+        assert_eq!(borrowed.halted, Some(Cow::Borrowed("paused\nfor weather")));
+        let bytes = serde_json::to_vec(&borrowed).unwrap();
+        let decoded: TurnDelta<'static> = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(decoded.places, Cow::Owned(_)));
+        assert_eq!(
+            serde_json::to_vec(&decoded.places).unwrap(),
+            serde_json::to_vec(&borrowed.places).unwrap()
+        );
+        assert_eq!(decoded.halted, borrowed.halted);
+        let expected = serde_json::to_vec(&after).unwrap();
+        for update in [borrowed, decoded] {
+            let mut replayed = before.clone();
+            update.apply(&mut replayed).unwrap();
+            assert_eq!(serde_json::to_vec(&replayed).unwrap(), expected);
+        }
+
+        after.buildings.at_mut(Place::Shrine).clear();
+        assert_eq!(
+            TurnDelta::between(&anchor, &after).unwrap_err(),
+            "district history shrank"
+        );
     }
 
     #[test]
