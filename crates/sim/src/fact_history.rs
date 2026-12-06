@@ -165,7 +165,15 @@ const SHORT_VALID_MASK: u16 = (1 << SHORT_VALID_BITS) - 1;
 const SHORT_END_SHIFT: u32 = DENSE_TEXT_BITS + SHORT_VALID_BITS;
 const SHORT_END_EXTERNAL: u16 = 31;
 const SHORT_END_OPEN: u16 = SHORT_END_EXTERNAL - 1;
-const _: () = assert!(SHORT_END_SHIFT + 5 == 24 && BLOCK <= 1 << DENSE_TEXT_BITS);
+const GROUP_ROWS: usize = 16;
+const GROUP_VALID_BITS: u32 = 5;
+const GROUP_VALID_MASK: u16 = (1 << GROUP_VALID_BITS) - 1;
+type SubjectCodes = [u8; BLOCK / 2];
+const _: () = {
+    assert!(SHORT_END_SHIFT + 5 == 24 && BLOCK <= 1 << DENSE_TEXT_BITS);
+    assert!(GROUP_VALID_BITS + 4 == SHORT_VALID_BITS);
+    assert!(DATE_BLOCK.is_multiple_of(GROUP_ROWS));
+};
 
 #[derive(Clone, Copy, Debug)]
 struct ShortFact([u8; 3]);
@@ -176,18 +184,42 @@ impl ShortFact {
         if valid > SHORT_VALID_MASK {
             return None;
         }
+        Some(Self::with_dates(
+            fact,
+            valid,
+            Self::delay_code(valid, invalid)?,
+        ))
+    }
+
+    fn pack_grouped(fact: DenseFact, base: u16, subject: u16) -> Option<Self> {
+        let (valid, invalid) = fact.offsets();
+        let offset = valid
+            .checked_sub(base)
+            .filter(|&offset| offset <= GROUP_VALID_MASK)?;
+        if valid == EXTENDED {
+            return None;
+        }
+        let code = (subject << GROUP_VALID_BITS) | offset;
+        Some(Self::with_dates(
+            fact,
+            code,
+            Self::delay_code(valid, invalid)?,
+        ))
+    }
+
+    fn delay_code(valid: u16, invalid: u16) -> Option<u16> {
         let delay = match invalid {
             EXTENDED => SHORT_END_OPEN,
             invalid => invalid
                 .checked_sub(valid)
                 .filter(|&delay| delay < SHORT_END_OPEN)?,
         };
-        Some(Self::with_dates(fact, valid, delay))
+        Some(delay)
     }
 
-    const fn with_dates(fact: DenseFact, valid: u16, delay: u16) -> Self {
+    const fn with_dates(fact: DenseFact, code: u16, delay: u16) -> Self {
         let row = (fact.0 & DENSE_TEXT_MASK)
-            | ((valid as u32) << DENSE_TEXT_BITS)
+            | ((code as u32) << DENSE_TEXT_BITS)
             | ((delay as u32) << SHORT_END_SHIFT);
         let [low, mid, high, _] = row.to_le_bytes();
         Self([low, mid, high])
@@ -200,6 +232,10 @@ impl ShortFact {
 
     const fn has_external_dates(self) -> bool {
         self.word() >> SHORT_END_SHIFT == SHORT_END_EXTERNAL as u32
+    }
+
+    const fn group_subject(self) -> u16 {
+        ((self.word() >> DENSE_TEXT_BITS) as u16 & SHORT_VALID_MASK) >> GROUP_VALID_BITS
     }
 }
 
@@ -222,7 +258,21 @@ impl DateException {
 }
 
 #[derive(Clone, Debug)]
+struct GroupedDates {
+    bases: [u16; BLOCK / GROUP_ROWS],
+    exceptions: Box<[DateException]>,
+}
+
+fn subject_code(subjects: &SubjectCodes, index: usize) -> u16 {
+    u16::from((subjects[index / 2] >> (4 * (index % 2))) & 15)
+}
+
+#[derive(Clone, Debug)]
 enum DenseRows {
+    Grouped {
+        rows: Box<[ShortFact; BLOCK]>,
+        dates: Box<GroupedDates>,
+    },
     Short {
         rows: Box<[ShortFact; BLOCK]>,
         exceptions: Box<[DateException]>,
@@ -231,7 +281,7 @@ enum DenseRows {
 }
 
 impl DenseRows {
-    fn seal(full: Vec<DenseFact>) -> Self {
+    fn seal(full: Vec<DenseFact>, subjects: &SubjectCodes) -> Self {
         let mut short = Vec::with_capacity(full.len());
         let mut exceptions = Vec::new();
         let room = full.len() * (size_of::<DenseFact>() - size_of::<ShortFact>());
@@ -241,78 +291,161 @@ impl DenseRows {
             } else {
                 exceptions.push(DateException::new(index, row));
                 if exceptions.len() * size_of::<DateException>() >= room {
-                    return Self::Full(full.into_boxed_slice());
+                    let full_size = full.len() * size_of::<DenseFact>();
+                    return Self::grouped(&full, subjects, full_size)
+                        .unwrap_or_else(|| Self::Full(full.into_boxed_slice()));
                 }
                 ShortFact::with_dates(row, 0, SHORT_END_EXTERNAL)
             });
         }
-        Self::Short {
+        let short_size =
+            short.len() * size_of::<ShortFact>() + exceptions.len() * size_of::<DateException>();
+        Self::grouped(&full, subjects, short_size).unwrap_or_else(|| Self::Short {
             rows: short
                 .into_boxed_slice()
                 .try_into()
                 .expect("a sealed block contains the full row count"),
             exceptions: exceptions.into_boxed_slice(),
+        })
+    }
+
+    /// Dates start from a base every 16 rows. The saved offset bits hold the
+    /// subject code, so blocks using this layout do not need a subject column.
+    fn grouped(full: &[DenseFact], subjects: &SubjectCodes, previous_size: usize) -> Option<Self> {
+        let room = previous_size + size_of::<SubjectCodes>()
+            - (BLOCK * size_of::<ShortFact>() + size_of::<GroupedDates>());
+        let mut bases = [0; BLOCK / GROUP_ROWS];
+        let mut rows = Vec::with_capacity(BLOCK);
+        let mut exceptions = Vec::new();
+        for (group, chunk) in full.as_chunks::<GROUP_ROWS>().0.iter().enumerate() {
+            let base = chunk.iter().map(|&row| row.offsets().0).min()?;
+            bases[group] = base;
+            for &row in chunk {
+                let index = rows.len();
+                let subject = subject_code(subjects, index);
+                rows.push(
+                    if let Some(short) = ShortFact::pack_grouped(row, base, subject) {
+                        short
+                    } else {
+                        exceptions.push(DateException::new(index, row));
+                        if exceptions.len() * size_of::<DateException>() >= room {
+                            return None;
+                        }
+                        ShortFact::with_dates(row, subject << GROUP_VALID_BITS, SHORT_END_EXTERNAL)
+                    },
+                );
+            }
         }
+        Some(Self::Grouped {
+            rows: rows
+                .into_boxed_slice()
+                .try_into()
+                .expect("a sealed block contains the full row count"),
+            dates: Box::new(GroupedDates {
+                bases,
+                exceptions: exceptions.into_boxed_slice(),
+            }),
+        })
     }
 
     fn get(&self, index: usize) -> DenseFact {
         match self {
             Self::Full(rows) => rows[index],
             Self::Short { rows, exceptions } => {
-                let word = rows[index].word();
-                let text = word & DENSE_TEXT_MASK;
-                let delay = (word >> SHORT_END_SHIFT) as u16;
-                if delay == SHORT_END_EXTERNAL {
-                    let slot = exceptions
-                        .binary_search_by_key(&index, |exception| exception.index())
-                        .expect("each short fact with external dates has an entry");
-                    return exceptions[slot].with_text(text);
-                }
-                let valid = ((word >> DENSE_TEXT_BITS) as u16) & SHORT_VALID_MASK;
-                let invalid = if delay == SHORT_END_OPEN {
-                    DENSE_INVALID_ESCAPE
-                } else {
-                    valid + delay
-                };
-                DenseFact(
-                    text | (u32::from(valid) << DENSE_TEXT_BITS)
-                        | (u32::from(invalid) << DENSE_INVALID_SHIFT),
-                )
+                Self::read_short(rows[index], exceptions, index, 0, SHORT_VALID_MASK)
             },
+            Self::Grouped { rows, dates } => Self::read_short(
+                rows[index],
+                &dates.exceptions,
+                index,
+                dates.bases[index / GROUP_ROWS],
+                GROUP_VALID_MASK,
+            ),
         }
     }
 
-    fn replace(&mut self, index: usize, row: DenseFact) {
-        match self {
-            Self::Full(rows) => rows[index] = row,
+    fn read_short(
+        row: ShortFact,
+        exceptions: &[DateException],
+        index: usize,
+        base: u16,
+        mask: u16,
+    ) -> DenseFact {
+        let word = row.word();
+        let text = word & DENSE_TEXT_MASK;
+        let delay = (word >> SHORT_END_SHIFT) as u16;
+        if delay == SHORT_END_EXTERNAL {
+            let slot = exceptions
+                .binary_search_by_key(&index, |exception| exception.index())
+                .expect("each short fact with external dates has an entry");
+            return exceptions[slot].with_text(text);
+        }
+        let valid = base + (((word >> DENSE_TEXT_BITS) as u16) & mask);
+        let invalid = if delay == SHORT_END_OPEN {
+            DENSE_INVALID_ESCAPE
+        } else {
+            valid + delay
+        };
+        DenseFact(
+            text | (u32::from(valid) << DENSE_TEXT_BITS)
+                | (u32::from(invalid) << DENSE_INVALID_SHIFT),
+        )
+    }
+
+    fn replace(&mut self, index: usize, row: DenseFact) -> Option<Box<SubjectCodes>> {
+        let subjects = match self {
+            Self::Full(rows) => {
+                rows[index] = row;
+                return None;
+            },
             Self::Short { rows, .. } => {
                 if !rows[index].has_external_dates() {
                     if let Some(short) = ShortFact::pack(row) {
                         rows[index] = short;
-                        return;
+                        return None;
                     }
                 }
-                // A late exception is uncommon in a sealed block. Widen
-                // once so future edits don't have to maintain the side table.
-                let mut full: Box<[_]> = (0..rows.len()).map(|i| self.get(i)).collect();
-                full[index] = row;
-                *self = Self::Full(full);
+                None
             },
-        }
+            Self::Grouped { rows, dates } => {
+                let current = rows[index];
+                if !current.has_external_dates() {
+                    if let Some(short) = ShortFact::pack_grouped(
+                        row,
+                        dates.bases[index / GROUP_ROWS],
+                        current.group_subject(),
+                    ) {
+                        rows[index] = short;
+                        return None;
+                    }
+                }
+                let mut subjects = Box::new([0; BLOCK / 2]);
+                for (slot, [first, second]) in subjects.iter_mut().zip(rows.as_chunks::<2>().0) {
+                    *slot = (first.group_subject() | (second.group_subject() << 4)) as u8;
+                }
+                Some(subjects)
+            },
+        };
+        // A late exception is uncommon in a sealed block. Widen once so
+        // future edits don't have to maintain the side table.
+        let mut full: Box<[_]> = (0..BLOCK).map(|i| self.get(i)).collect();
+        full[index] = row;
+        *self = Self::Full(full);
+        subjects
     }
 }
 
 #[derive(Clone, Debug)]
 struct DenseFactBlock {
     rows: DenseRows,
-    subjects: Box<[u8; BLOCK / 2]>,
+    subjects: Option<Box<SubjectCodes>>,
     subject_symbols: Box<[u16]>,
 }
 
 impl DenseFactBlock {
     fn pack(facts: &[PackedFact]) -> Option<Self> {
         let mut rows = Vec::with_capacity(BLOCK);
-        let mut subjects = Box::new([0_u8; BLOCK / 2]);
+        let mut subjects = [0_u8; BLOCK / 2];
         let mut symbols = [u8::MAX; 2 * BLOCK];
         let mut subject_symbols = Vec::new();
         for (index, &fact) in facts.iter().enumerate() {
@@ -327,15 +460,24 @@ impl DenseFactBlock {
             }
             subjects[index / 2] |= *symbol << (4 * (index % 2));
         }
+        let rows = DenseRows::seal(rows, &subjects);
+        let subjects = (!matches!(rows, DenseRows::Grouped { .. })).then(|| Box::new(subjects));
         Some(Self {
-            rows: DenseRows::seal(rows),
+            rows,
             subjects,
             subject_symbols: subject_symbols.into_boxed_slice(),
         })
     }
 
     fn subject(&self, offset: usize) -> u16 {
-        let symbol = (self.subjects[offset / 2] >> (4 * (offset % 2))) & 15;
+        let symbol = if let DenseRows::Grouped { rows, .. } = &self.rows {
+            rows[offset].group_subject()
+        } else {
+            subject_code(
+                self.subjects.as_ref().expect("separate subject column"),
+                offset,
+            )
+        };
         self.subject_symbols[usize::from(symbol)]
     }
 
@@ -391,7 +533,9 @@ impl FactBlock {
             Self::Dense(block) => {
                 debug_assert_eq!(block.subject(index), fact.subject);
                 if let Some(row) = DenseFact::pack(fact) {
-                    block.rows.replace(index, row);
+                    if let Some(subjects) = block.rows.replace(index, row) {
+                        block.subjects = Some(subjects);
+                    }
                 } else {
                     let mut rows: Vec<_> = (0..BLOCK).map(|offset| block.at(offset)).collect();
                     rows[index] = fact;
@@ -1006,13 +1150,21 @@ mod tests {
             .unwrap()
         };
         let common = pack(SHORT_VALID_MASK, SHORT_VALID_MASK + SHORT_END_OPEN - 1);
-        let mut original = vec![common; BLOCK];
+        let mut original: Vec<_> = (0..BLOCK)
+            .map(|index| {
+                if index % 2 == 0 {
+                    common
+                } else {
+                    pack(SHORT_VALID_MASK - 32, EXTENDED)
+                }
+            })
+            .collect();
         original[0] = pack(SHORT_VALID_MASK, EXTENDED);
         original[1] = pack(5, 4);
         original[17] = pack(2, 2 + SHORT_END_OPEN);
         original[32] = pack(EXTENDED, EXTENDED);
         original[BLOCK - 1] = pack(DENSE_VALID_ESCAPE - 1, DENSE_INVALID_ESCAPE - 1);
-        let mut stored = DenseRows::seal(original.clone());
+        let mut stored = DenseRows::seal(original.clone(), &[0; BLOCK / 2]);
         let DenseRows::Short { exceptions, .. } = &stored else {
             panic!("only four dates need to be stored separately");
         };
@@ -1037,16 +1189,83 @@ mod tests {
 
     #[test]
     fn short_fact_blocks_only_keep_exception_tables_that_save_space() {
-        let mut full = vec![DenseFact(0); BLOCK];
+        let mut full: Vec<_> = (0..BLOCK)
+            .map(|index| {
+                let offset = (index % 2) as u32 * 32;
+                DenseFact((offset << DENSE_TEXT_BITS) | (offset << DENSE_INVALID_SHIFT))
+            })
+            .collect();
         let exception = DenseFact(u32::from(DENSE_VALID_ESCAPE - 1) << DENSE_TEXT_BITS);
         let limit = BLOCK / size_of::<DateException>();
         full[..limit - 1].fill(exception);
         assert!(matches!(
-            DenseRows::seal(full.clone()),
+            DenseRows::seal(full.clone(), &[0; BLOCK / 2]),
             DenseRows::Short { .. }
         ));
         full[limit - 1] = exception;
-        assert!(matches!(DenseRows::seal(full), DenseRows::Full(_)));
+        assert!(matches!(
+            DenseRows::seal(full, &[0; BLOCK / 2]),
+            DenseRows::Full(_)
+        ));
+    }
+
+    #[test]
+    fn grouped_fact_rows_preserve_subjects_and_dates_when_edited() {
+        let mut original: Vec<_> = (0..=BLOCK)
+            .map(|index| {
+                let subject = index % GROUP_ROWS;
+                let valid_at =
+                    2_000 + (index / GROUP_ROWS * 41) as u64 + ((subject * 7) % 16) as u64;
+                Fact {
+                    id: ordinal_id(index),
+                    subject: format!("subject {subject}").into(),
+                    text: format!("text {}", index % 3).into(),
+                    valid_at,
+                    invalid_at: Some(valid_at + 1),
+                    expired_at: None,
+                    confidence: COMMON_CONFIDENCE,
+                }
+            })
+            .collect();
+        original[GROUP_ROWS - 1].invalid_at = Some(1);
+        original[DATE_BLOCK + 1].expired_at = Some(u64::MAX);
+        original[BLOCK - 1].invalid_at = None;
+
+        let expected = |original: &[Fact]| serde_json::to_vec(original).unwrap();
+        let mut history: FactHistory = serde_json::from_slice(&expected(&original)).unwrap();
+        let FactBlock::Dense(block) = &history.sealed[0] else {
+            panic!("all subjects and facts fit the dense block");
+        };
+        assert!(matches!(block.rows, DenseRows::Grouped { .. }));
+        assert!(block.subjects.is_none());
+        assert_eq!(serde_json::to_vec(&history).unwrap(), expected(&original));
+
+        let index = BLOCK - 1;
+        let in_group = Some(original[index].valid_at + u64::from(SHORT_END_OPEN - 1));
+        original[index].invalid_at = in_group;
+        history.set_invalid_at(index, in_group);
+        assert!(matches!(
+            history.sealed[0],
+            FactBlock::Dense(DenseFactBlock {
+                rows: DenseRows::Grouped { .. },
+                ..
+            })
+        ));
+        assert_eq!(serde_json::to_vec(&history).unwrap(), expected(&original));
+
+        let wide = Some(original[index].valid_at + u64::from(SHORT_END_OPEN));
+        original[index].invalid_at = wide;
+        history.set_invalid_at(index, wide);
+        let FactBlock::Dense(block) = &history.sealed[0] else {
+            panic!("the updated date still fits the full dense block");
+        };
+        assert!(matches!(block.rows, DenseRows::Full(_)));
+        assert!(block.subjects.is_some());
+        assert_eq!(serde_json::to_vec(&history).unwrap(), expected(&original));
+        assert!(history.live_offsets(2_350).eq(original
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fact)| fact.live(2_350).then_some(index))));
     }
 
     #[test]
