@@ -1226,19 +1226,29 @@ impl Agent {
         if self.memories.len() <= MEMORY_CAP {
             return;
         }
-        // Evict the weakest non-permanent memory until we fit.
+        // Reserve one slot for the most recent reflection so a reflection
+        // is not evicted by the next salient event (ticket: ridings).
+        let mut reserve_reflection = self
+            .memories
+            .iter()
+            .rposition(|m| m.kind == MemoryKind::Reflection);
         while self.memories.len() > MEMORY_CAP {
             let victim = self
                 .memories
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| !m.permanent)
+                .filter(|(i, m)| !m.permanent && Some(*i) != reserve_reflection)
                 .min_by(|a, b| a.1.salience.total_cmp(&b.1.salience))
                 .map(|(i, _)| i);
             match victim {
                 Some(i) => {
                     self.memories.remove(i);
                     self.evicted_memories += 1;
+                    if let Some(r) = reserve_reflection.as_mut() {
+                        if i < *r {
+                            *r -= 1;
+                        }
+                    }
                 },
                 None => break,
             }
