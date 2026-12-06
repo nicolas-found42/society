@@ -2,9 +2,10 @@
 //! and observer views keep the same flat sequence.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::fmt;
 use std::ops::{Index, IndexMut, Range};
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -12,6 +13,7 @@ use crate::HistoryText;
 
 pub(crate) const BLOCK: usize = 1024;
 const TEXT_GROUP_BLOCKS: usize = 16;
+const TEXT_CATALOG_GROUPS: usize = 16;
 
 thread_local! {
     static POSITIONAL_CHECKPOINT_HISTORY: Cell<bool> = const { Cell::new(false) };
@@ -46,6 +48,14 @@ pub(crate) enum SharedSymbols {
 }
 
 impl SharedSymbols {
+    const fn bytes_for(count: usize, values: usize) -> usize {
+        if values > PACKED_SYMBOL_LIMIT {
+            count * size_of::<u16>()
+        } else {
+            (count * 3).div_ceil(2)
+        }
+    }
+
     fn new(symbols: Vec<u16>, values: usize) -> Self {
         if values > PACKED_SYMBOL_LIMIT {
             return Self::Words(symbols.into_boxed_slice());
@@ -72,6 +82,13 @@ impl SharedSymbols {
         }
     }
 
+    const fn byte_len(&self) -> usize {
+        match self {
+            Self::Packed(bytes) => bytes.len(),
+            Self::Words(symbols) => size_of_val(&**symbols),
+        }
+    }
+
     fn get(&self, index: usize) -> usize {
         match self {
             Self::Packed(bytes) => {
@@ -85,12 +102,27 @@ impl SharedSymbols {
 }
 
 #[derive(Clone, Debug)]
+enum TextValues {
+    Local(Box<[HistoryText]>),
+    Catalog(Arc<[HistoryText]>),
+}
+
+impl AsRef<[HistoryText]> for TextValues {
+    fn as_ref(&self) -> &[HistoryText] {
+        match self {
+            Self::Local(values) => values,
+            Self::Catalog(values) => values,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum TextGroup {
     Direct(Box<[Box<[HistoryText]>]>),
     Shared {
         starts: [u16; TEXT_GROUP_BLOCKS],
         symbols: SharedSymbols,
-        values: Box<[HistoryText]>,
+        values: TextValues,
     },
 }
 
@@ -127,7 +159,7 @@ impl TextGroup {
         Some(Self::Shared {
             starts,
             symbols: SharedSymbols::new(symbols, values.len()),
-            values: values.into_boxed_slice(),
+            values: TextValues::Local(values.into_boxed_slice()),
         })
     }
 
@@ -147,10 +179,78 @@ impl TextGroup {
                     symbols,
                     start,
                     len: end - start,
-                    values,
+                    values: values.as_ref(),
                 }
             },
         }
+    }
+
+    /// Consolidate adjacent sealed dictionaries by rebasing their symbols
+    /// directly into one catalog. Every block still uses one symbol lookup.
+    fn pool_catalogs(groups: &mut [Self]) -> Option<()> {
+        struct Rebase {
+            group: usize,
+            mapping: Vec<u16>,
+            width: usize,
+        }
+
+        let mut values = Vec::new();
+        let mut indices = HashMap::new();
+        let mut rebases = Vec::new();
+        let mut before = 0;
+        // The single slice has a strong and weak reference count.
+        let mut after = 2 * size_of::<usize>();
+        for (group, item) in groups.iter().enumerate() {
+            let Self::Shared {
+                symbols,
+                values: TextValues::Local(local),
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let mut mapping = Vec::with_capacity(local.len());
+            let mut width = 0;
+            for text in local {
+                let index = match indices.entry(text.allocation_id()) {
+                    Entry::Occupied(slot) => *slot.get(),
+                    Entry::Vacant(slot) => {
+                        let index = u16::try_from(values.len()).ok()?;
+                        values.push(text.clone());
+                        *slot.insert(index)
+                    },
+                };
+                mapping.push(index);
+                width = width.max(usize::from(index) + 1);
+            }
+            before += symbols.byte_len() + size_of_val(local.as_ref());
+            after += SharedSymbols::bytes_for(symbols.len(), width);
+            rebases.push(Rebase {
+                group,
+                mapping,
+                width,
+            });
+        }
+        after += values.len() * size_of::<HistoryText>();
+        if after >= before {
+            return None;
+        }
+
+        let catalog: Arc<[HistoryText]> = values.into();
+        for rebase in rebases {
+            let Self::Shared {
+                symbols, values, ..
+            } = &mut groups[rebase.group]
+            else {
+                unreachable!("only shared dictionaries have a catalog rebase");
+            };
+            let updated = (0..symbols.len())
+                .map(|index| rebase.mapping[symbols.get(index)])
+                .collect();
+            *symbols = SharedSymbols::new(updated, rebase.width);
+            *values = TextValues::Catalog(Arc::clone(&catalog));
+        }
+        Some(())
     }
 }
 
@@ -216,6 +316,10 @@ impl BlockText {
                     None => TextGroup::Direct(std::mem::take(&mut self.pending).into_boxed_slice()),
                 };
                 self.sealed.push(group);
+                if self.sealed.len().is_multiple_of(TEXT_CATALOG_GROUPS) {
+                    let start = self.sealed.len() - TEXT_CATALOG_GROUPS;
+                    let _ = TextGroup::pool_catalogs(&mut self.sealed[start..]);
+                }
             }
         }
     }
@@ -584,7 +688,7 @@ mod tests {
         }
         assert!(matches!(
             &text.sealed[0],
-            TextGroup::Shared { values, .. } if values.len() == 2
+            TextGroup::Shared { values, .. } if values.as_ref().len() == 2
         ));
         for block in 0..TEXT_GROUP_BLOCKS {
             for (id, value) in [&common, &unicode].into_iter().enumerate() {
@@ -611,6 +715,147 @@ mod tests {
         assert_eq!(cloned.at((16 + 15) * BLOCK).get(7).as_str(), "unique 15:7");
         assert_eq!(cloned.at(32 * BLOCK).get(0).as_str(), "pending");
         assert_eq!(cloned.at(33 * BLOCK).get(0).as_str(), "active");
+    }
+
+    #[test]
+    fn sealed_archive_shares_catalogs_around_direct_groups_without_renumbering_rows() {
+        let shared = ["same", "bréag", "after"].map(HistoryText::from);
+        let direct_group = 5;
+        let mut text = BlockText::default();
+        let mut expected = Vec::new();
+        for group in 0..TEXT_CATALOG_GROUPS {
+            for block in 0..TEXT_GROUP_BLOCKS {
+                let handles: Vec<_> = (0..shared.len())
+                    .map(|index| {
+                        if group == direct_group {
+                            return format!("unique {block}:{index}").into();
+                        }
+                        shared[(group + block + index) % shared.len()].clone()
+                    })
+                    .collect();
+                for (id, value) in handles.iter().enumerate() {
+                    assert_eq!(usize::from(text.symbol(value.clone())), id);
+                }
+                text.seal();
+                expected.push(handles);
+            }
+        }
+        assert!(matches!(&text.sealed[direct_group], TextGroup::Direct(_)));
+        let catalog = |index| match &text.sealed[index] {
+            TextGroup::Shared {
+                values: TextValues::Catalog(catalog),
+                ..
+            } => catalog,
+            other => panic!("expected pooled catalog, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(catalog(0), catalog(TEXT_CATALOG_GROUPS - 1)));
+        assert_eq!(catalog(0).len(), shared.len());
+        assert_eq!(text.symbol("still active".into()), 0);
+        let cloned = text.clone();
+        for (block, values) in expected.iter().enumerate() {
+            for (id, value) in values.iter().enumerate() {
+                assert_eq!(
+                    cloned.at(block * BLOCK).get(id as u16).allocation_id(),
+                    value.allocation_id()
+                );
+            }
+        }
+        assert_eq!(
+            cloned.at(expected.len() * BLOCK).get(0).as_str(),
+            "still active"
+        );
+    }
+
+    fn catalog_test_group(values: &[HistoryText]) -> TextGroup {
+        TextGroup::Shared {
+            starts: [0; TEXT_GROUP_BLOCKS],
+            symbols: SharedSymbols::new(
+                (0..values.len()).map(|id| id as u16).collect(),
+                values.len(),
+            ),
+            values: TextValues::Local(values.into()),
+        }
+    }
+
+    #[test]
+    fn catalog_rebase_keeps_early_groups_packed_and_widens_later_groups() {
+        let values: Vec<HistoryText> = (0..5000).map(|id| format!("text-{id}").into()).collect();
+        let ranges = [&values[..3000], &values[2000..]];
+        let mut groups = ranges.map(catalog_test_group);
+        assert_eq!(TextGroup::pool_catalogs(&mut groups), Some(()));
+        assert!(matches!(
+            &groups[0],
+            TextGroup::Shared {
+                symbols: SharedSymbols::Packed(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &groups[1],
+            TextGroup::Shared {
+                symbols: SharedSymbols::Words(_),
+                ..
+            }
+        ));
+        for (group, original) in groups.iter().zip(ranges) {
+            let view = group.block(TEXT_GROUP_BLOCKS - 1);
+            assert_eq!(view.len(), original.len());
+            for (id, expected) in original.iter().enumerate() {
+                assert_eq!(
+                    view.get(id as u16).allocation_id(),
+                    expected.allocation_id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_unprofitable_and_out_of_range_merges_before_mutating_groups() {
+        let values: Vec<HistoryText> = (0..=usize::from(u16::MAX) + 1)
+            .map(|index| format!("word-{index}").into())
+            .collect();
+        let mut disjoint = [
+            catalog_test_group(&values[..40]),
+            catalog_test_group(&values[40..80]),
+        ];
+        assert_eq!(TextGroup::pool_catalogs(&mut disjoint), None);
+        assert!(disjoint.iter().all(|group| matches!(
+            group,
+            TextGroup::Shared {
+                values: TextValues::Local(_),
+                ..
+            }
+        )));
+
+        let first = &values[..40_000];
+        let second = &values[30_000..values.len() - 1];
+        let mut maximum = [catalog_test_group(first), catalog_test_group(second)];
+        assert_eq!(TextGroup::pool_catalogs(&mut maximum), Some(()));
+        assert_eq!(
+            maximum[1]
+                .block(TEXT_GROUP_BLOCKS - 1)
+                .get((second.len() - 1) as u16)
+                .as_str(),
+            "word-65535"
+        );
+
+        let too_wide = &values[30_000..];
+        let mut invalid = [catalog_test_group(first), catalog_test_group(too_wide)];
+        assert_eq!(TextGroup::pool_catalogs(&mut invalid), None);
+        assert!(invalid.iter().all(|group| matches!(
+            group,
+            TextGroup::Shared {
+                values: TextValues::Local(_),
+                ..
+            }
+        )));
+        assert_eq!(
+            invalid[1]
+                .block(TEXT_GROUP_BLOCKS - 1)
+                .get((too_wide.len() - 1) as u16)
+                .as_str(),
+            "word-65536"
+        );
     }
 
     #[test]
