@@ -6,11 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod settlement;
+
 use eframe::egui;
 use egui::{Color32, RichText};
-use society_server::{AppState, TurnRecord};
+use society_server::{AppState, TurnLog};
 use society_sim::turn::AgentTurn;
-use society_sim::{Agent, Event, EventKind, Place, PlaceState, World};
+use society_sim::{Agent, Building, Event, EventKind, Place, PlaceState, World};
 
 const MAP_W: f32 = 420.0;
 const MAP_H: f32 = 360.0;
@@ -71,7 +73,7 @@ struct App {
     ring_layout: Option<RingLayout>,
     motion: BTreeMap<String, Motion>,
     frame_pacing: FramePacing,
-    turns: Vec<TurnRecord>,
+    turns: TurnLog,
     selected: Option<String>,
     selected_place: Option<String>,
     inspector: Option<Inspector>,
@@ -158,14 +160,18 @@ struct Snapshot {
     agents: Vec<AgentView>,
     places: Vec<PlaceView>,
     events: Vec<Event>,
+    completed_buildings: usize,
+    population: u64,
+    census_year: u64,
+    wards: Arc<[society_sim::WardSummary]>,
     report: VillageReport,
 }
 
-/// Keep the full simulation records so new fields cannot silently disappear
-/// between the engine and the observer again.
+/// Keep the current agent record; archived facts load in the inspector.
 #[derive(Clone)]
 struct AgentView {
     agent: Agent,
+    fact_count: usize,
     death: Option<DeathView>,
     legal_actions: Vec<String>,
 }
@@ -188,6 +194,8 @@ struct PlaceView {
     place: Place,
     state: PlaceState,
     present: Vec<String>,
+    completed_buildings: usize,
+    site: Option<Building>,
 }
 
 #[derive(Clone)]
@@ -351,7 +359,7 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
         w.village_morale = (w.village_morale + 0.25).min(4.0);
         emitted.push(Event {
             turn,
-            actor: actor_name,
+            actor: actor_name.into(),
             place: target_place,
             kind: EventKind::System,
             action: festival_name.into(),
@@ -396,13 +404,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
                 }
                 emitted.push(Event {
                     turn,
-                    actor: donor_name.clone(),
+                    actor: donor_name.clone().into(),
                     place,
                     kind: EventKind::Transfer,
                     action: "parish_relief".into(),
                     text: format!(
                         "{donor_name} distributed emergency parish grain to {recipient_name}."
-                    ),
+                    )
+                    .into(),
                     spoken: false,
                     social: Some("altruistic".into()),
                     intensity: Some(0.65),
@@ -425,13 +434,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
                 }
                 emitted.push(Event {
                     turn,
-                    actor: donor_name.clone(),
+                    actor: donor_name.clone().into(),
                     place,
                     kind: EventKind::Transfer,
                     action: "water_relief".into(),
                     text: format!(
                         "{donor_name} shared a skin of well water with parched {recipient_name}."
-                    ),
+                    )
+                    .into(),
                     spoken: false,
                     social: Some("supportive".into()),
                     intensity: Some(0.60),
@@ -480,13 +490,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
                 }
                 emitted.push(Event {
                     turn,
-                    actor: healer_name.clone(),
+                    actor: healer_name.clone().into(),
                     place,
                     kind: EventKind::Heal,
                     action: "poultice_triage".into(),
                     text: format!(
                         "{healer_name} steeped bitter herbs to tend {patient_name}'s constitution."
-                    ),
+                    )
+                    .into(),
                     spoken: false,
                     social: Some("caring".into()),
                     intensity: Some(0.70),
@@ -557,13 +568,14 @@ pub(crate) fn apply_village_systems(w: &mut World) -> usize {
             }
             emitted.push(Event {
                 turn,
-                actor: mentor_name.clone(),
+                actor: mentor_name.clone().into(),
                 place,
                 kind: EventKind::Bond,
                 action: "guild_apprenticeship".into(),
                 text: format!(
                     "{mentor_name} instructed {pupil_name} in the finer points of {skill}."
-                ),
+                )
+                .into(),
                 spoken: false,
                 social: Some("mentorship".into()),
                 intensity: Some(0.55),
@@ -952,10 +964,10 @@ impl VillageReport {
                     .events
                     .iter()
                     .rev()
-                    .find(|e| e.kind == EventKind::Death && e.actor == a.name)
+                    .find(|e| e.kind == EventKind::Death && e.actor.as_str() == a.name)
                     .map_or_else(
                         || (w.turn, "passed away".into()),
-                        |e| (e.turn, death_cause(&e.text)),
+                        |e| (e.turn, death_cause(e.text)),
                     );
                 MemorialView {
                     name: a.name.clone(),
@@ -1021,8 +1033,21 @@ impl VillageReport {
 }
 
 impl Snapshot {
-    fn from_world(w: &World) -> Self {
+    fn from_world(w: &World, previous: Option<&Self>) -> Self {
         let report = VillageReport::analyze(w);
+        let census_year = w.town.census_year();
+        let wards = previous
+            .filter(|old| old.turn <= w.turn && old.census_year == census_year)
+            .map_or_else(
+                || {
+                    w.town
+                        .wards()
+                        .iter()
+                        .map(society_sim::Ward::summary)
+                        .collect()
+                },
+                |old| Arc::clone(&old.wards),
+            );
         Self {
             turn: w.turn,
             day: w.day,
@@ -1037,7 +1062,8 @@ impl Snapshot {
                 .agents
                 .iter()
                 .map(|a| AgentView {
-                    agent: a.clone(),
+                    agent: a.observer_copy(),
+                    fact_count: a.facts.len(),
                     legal_actions: if a.alive {
                         society_sim::affordances(w, a)
                     } else {
@@ -1045,13 +1071,26 @@ impl Snapshot {
                     },
                     death: (!a.alive)
                         .then(|| {
-                            w.events
-                                .iter()
-                                .rev()
-                                .find(|e| e.kind == EventKind::Death && e.actor == a.name)
-                                .map(|e| DeathView {
-                                    turn: e.turn,
-                                    cause: death_cause(&e.text),
+                            previous
+                                .filter(|old| old.turn <= w.turn)
+                                .and_then(|old| {
+                                    old.agents.iter().find(|old_agent| {
+                                        old_agent.name == a.name
+                                            && old_agent.born_turn == a.born_turn
+                                    })
+                                })
+                                .and_then(|old_agent| old_agent.death.clone())
+                                .or_else(|| {
+                                    w.events
+                                        .iter()
+                                        .rev()
+                                        .find(|e| {
+                                            e.kind == EventKind::Death && e.actor.as_str() == a.name
+                                        })
+                                        .map(|e| DeathView {
+                                            turn: e.turn,
+                                            cause: death_cause(e.text),
+                                        })
                                 })
                         })
                         .flatten(),
@@ -1063,6 +1102,13 @@ impl Snapshot {
                 .map(|(place, state)| PlaceView {
                     place: *place,
                     state: state.clone(),
+                    completed_buildings: w.buildings.completed_at(*place),
+                    site: w
+                        .buildings
+                        .at(*place)
+                        .last()
+                        .filter(|b| !b.is_complete())
+                        .cloned(),
                     present: w
                         .living()
                         .filter(|a| a.place == *place)
@@ -1077,11 +1123,15 @@ impl Snapshot {
                 .iter()
                 .rev()
                 .take(400)
-                .cloned()
+                .map(Event::into_owned)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
                 .collect(),
+            completed_buildings: w.completed_buildings(),
+            population: w.population(),
+            census_year,
+            wards,
             report,
         }
     }
@@ -1287,7 +1337,7 @@ impl App {
             ring_layout: None,
             motion: BTreeMap::new(),
             frame_pacing: FramePacing::default(),
-            turns: Vec::new(),
+            turns: TurnLog::new(),
             selected: if select_none {
                 None
             } else {
@@ -1354,7 +1404,7 @@ impl App {
 
     fn poll(&mut self) {
         // Revisions cover same-turn interventions, failed saves, and resets too.
-        // Do not clone hundreds of records or recompute the report at 120 Hz.
+        // Copy only shared turn handles when the observed revision advances.
         let state = self.state.clone();
         let revision = state
             .observer_revision
@@ -1362,7 +1412,7 @@ impl App {
         if self.observed_revision != Some(revision) {
             if let Ok(w) = state.world.try_lock() {
                 if let Ok(run) = state.run.try_lock() {
-                    let next = Snapshot::from_world(&w);
+                    let next = Snapshot::from_world(&w, self.snapshot.as_ref());
                     if let Some(old) = &self.snapshot {
                         if next.turn <= old.turn {
                             self.feed_heights.clear();
@@ -1382,7 +1432,7 @@ impl App {
                                 }
                             }
                             self.feed_heights.remove(&old.turn);
-                            if let Some(record) = self.turns.last() {
+                            if let Some(record) = self.turns.back() {
                                 self.feed_heights.remove(&record.turn);
                             }
                         }
@@ -1564,7 +1614,7 @@ impl App {
                 place: market,
                 kind: EventKind::Divine,
                 action: "decree".into(),
-                text,
+                text: text.into(),
                 spoken: false,
                 social: Some("providence".into()),
                 intensity: Some(0.85),
@@ -1728,6 +1778,8 @@ impl App {
                 ui.separator();
                 if let Some(s) = &self.snapshot {
                     ui.label(RichText::new(format!("Day {} · Turn {}", s.day, s.turn)).strong());
+                    ui.separator();
+                    ui.label(format!("{} residents", s.population));
                     ui.separator();
                     ui.label(
                         RichText::new(format!("{} · {}", s.season, s.time_of_day))
@@ -2058,13 +2110,15 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Click a villager to inspect. Scroll down for village stockpiles.",
+                        "Click a villager to inspect. Scroll down for buildings and stockpiles.",
                     )
                     .weak()
                     .small(),
                 );
                 ui.add_space(8.0);
                 self.draw_ring(ui, ring_height);
+                self.draw_buildings(ui);
+                self.draw_wards(ui);
                 self.draw_stockpiles(ui);
                 self.draw_world_cards(ui);
             });
@@ -2235,9 +2289,14 @@ impl App {
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!(
-                        "{}{}\n{} food · {} water · {}/5",
+                        "{}{}{}\n{} food · {} water · {}/5",
                         humanize(p.place.id()),
                         if p.state.hearth_lit { " · lit" } else { "" },
+                        if p.completed_buildings == 0 && p.site.is_none() {
+                            String::new()
+                        } else {
+                            format!(" · {} built", p.completed_buildings)
+                        },
                         p.state.food,
                         p.state.water,
                         p.state.condition
@@ -2481,11 +2540,11 @@ impl App {
                         let (_, col) = event_style(ev.kind);
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .selectable_label(false, RichText::new(&ev.actor).strong())
+                                .selectable_label(false, RichText::new(ev.actor.as_str()).strong())
                                 .clicked()
-                                && s.agents.iter().any(|a| a.name == ev.actor)
+                                && s.agents.iter().any(|a| a.name == ev.actor.as_str())
                             {
-                                self.selected = Some(ev.actor.clone());
+                                self.selected = Some(ev.actor.to_string());
                                 self.tab = Tab::Inspector;
                             }
                             ui.label(
@@ -2494,7 +2553,7 @@ impl App {
                                     .color(col),
                             );
                         });
-                        ui.label(RichText::new(&ev.text).small());
+                        ui.label(RichText::new(ev.text.as_str()).small());
                     });
                 }
             },
@@ -2844,11 +2903,14 @@ impl App {
                             let (label, color) = event_style(e.kind);
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .selectable_label(false, RichText::new(&e.actor).strong())
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(e.actor.as_str()).strong(),
+                                    )
                                     .clicked()
-                                    && s.agents.iter().any(|a| a.name == e.actor)
+                                    && s.agents.iter().any(|a| a.name == e.actor.as_str())
                                 {
-                                    self.selected = Some(e.actor.clone());
+                                    self.selected = Some(e.actor.to_string());
                                     self.tab = Tab::Inspector;
                                 }
                                 ui.label(
@@ -2861,12 +2923,13 @@ impl App {
                                 );
                             });
                             if !e.text.is_empty() {
-                                ui.label(&e.text);
+                                ui.label(e.text.as_str());
                             }
                             if let Some(a) = rec.and_then(|r| {
-                                r.agents
-                                    .iter()
-                                    .find(|a| (&a.name, &a.action) == (&e.actor, &e.action))
+                                r.agents.iter().find(|a| {
+                                    (a.name.as_str(), a.action.as_str())
+                                        == (e.actor.as_str(), e.action.as_str())
+                                })
                             }) {
                                 ui.label(RichText::new(turn_meta(a)).weak().small());
                                 if let Some(note) = &a.note {
@@ -3220,37 +3283,9 @@ impl App {
                         }
                     },
                 );
-                egui::CollapsingHeader::new(format!("Known facts ({})", a.facts.len())).show(
-                    ui,
-                    |ui| {
-                        if a.facts.is_empty() {
-                            ui.label("No facts recorded.");
-                        }
-                        for fact in &a.facts {
-                            ui.label(format!(
-                                "#{} · {}: {} · confidence {:.2}",
-                                fact.id, fact.subject, fact.text, fact.confidence
-                            ));
-                            ui.label(
-                                RichText::new(format!(
-                                    "Since turn {} · {} · invalidated {} · expired {}",
-                                    fact.valid_at,
-                                    if fact.live(s.turn) {
-                                        "current"
-                                    } else {
-                                        "historical"
-                                    },
-                                    fact.invalid_at
-                                        .map_or_else(|| "none".into(), |t| t.to_string()),
-                                    fact.expired_at
-                                        .map_or_else(|| "none".into(), |t| t.to_string())
-                                ))
-                                .weak()
-                                .small(),
-                            );
-                        }
-                    },
-                );
+                egui::CollapsingHeader::new(format!("Known facts ({})", a.fact_count))
+                    .id_salt(("known_facts", &a.name))
+                    .show(ui, |ui| self.draw_fact_page(ui, &a.name));
                 egui::CollapsingHeader::new("Decision factors (last turn)")
                     .default_open(self.expand_factors)
                     .show(ui, |ui| {
@@ -3459,13 +3494,16 @@ fn inventory_text(food: u32, water: u32, wood: u32, herbs: u32, tools: u32, coin
 
 const fn matches_feed_filter(kind: EventKind, filter: FeedFilter) -> bool {
     use EventKind::{
-        Accusation, Betrayal, Birth, Bond, Confusion, Craft, Death, Divine, Harvest, Heal, Move,
-        Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
+        Accusation, Betrayal, Birth, Bond, Confusion, Construction, Craft, Death, Divine, Harvest,
+        Heal, Move, Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
     };
     match filter {
         FeedFilter::All => true,
         FeedFilter::Social => matches!(kind, Speech | Promise | Bond | Heal | Birth | Rest),
-        FeedFilter::Economy => matches!(kind, Harvest | Transfer | Craft | Repair | Trade | Move),
+        FeedFilter::Economy => matches!(
+            kind,
+            Harvest | Transfer | Construction | Craft | Repair | Trade | Move
+        ),
         FeedFilter::Crisis => matches!(kind, Betrayal | Accusation | Death | Confusion),
         FeedFilter::Sacred => matches!(kind, Divine | Prayer | System),
     }
@@ -3566,8 +3604,8 @@ const fn memory_kind(kind: society_sim::MemoryKind) -> &'static str {
 
 const fn event_style(kind: EventKind) -> (&'static str, Color32) {
     use EventKind::{
-        Accusation, Betrayal, Birth, Bond, Confusion, Craft, Death, Divine, Harvest, Heal, Move,
-        Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
+        Accusation, Betrayal, Birth, Bond, Confusion, Construction, Craft, Death, Divine, Harvest,
+        Heal, Move, Prayer, Promise, Repair, Rest, Speech, System, Trade, Transfer,
     };
     let label = match kind {
         Speech => "Speech",
@@ -3582,6 +3620,7 @@ const fn event_style(kind: EventKind) -> (&'static str, Color32) {
         Birth => "Birth",
         Divine => "Divine",
         Craft => "Crafting",
+        Construction => "Construction",
         Heal => "Healing",
         Prayer => "Prayer",
         Repair => "Repair",
@@ -3593,7 +3632,9 @@ const fn event_style(kind: EventKind) -> (&'static str, Color32) {
     let color = match kind {
         Death | Betrayal | Accusation | Confusion => Color32::from_rgb(230, 140, 120),
         Birth | Heal | Bond => Color32::from_rgb(150, 205, 165),
-        Harvest | Transfer | Craft | Repair | Trade => Color32::from_rgb(215, 190, 130),
+        Harvest | Transfer | Construction | Craft | Repair | Trade => {
+            Color32::from_rgb(215, 190, 130)
+        },
         Divine | Prayer => Color32::from_rgb(190, 165, 230),
         _ => Color32::from_gray(200),
     };
@@ -3603,6 +3644,7 @@ const fn event_style(kind: EventKind) -> (&'static str, Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use society_server::TurnRecord;
 
     fn observer(world: World, rt: &tokio::runtime::Runtime) -> App {
         let save_path =
@@ -3612,9 +3654,10 @@ mod tests {
             AppState {
                 observer_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 world: Arc::new(tokio::sync::Mutex::new(world)),
-                run: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                run: Arc::new(tokio::sync::Mutex::new(TurnLog::new())),
                 telemetry: Arc::new(society_server::telemetry::Telemetry::open(&save_path, true)),
                 save_path,
+                save_writer: Arc::default(),
                 save_error: Arc::new(tokio::sync::Mutex::new(None)),
             },
             Launch {
@@ -3674,16 +3717,46 @@ mod tests {
     }
 
     #[test]
+    fn world_and_economy_feed_show_villager_construction() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut world = World::founding(7);
+        while world.turn < 100 && world.completed_buildings() == 0 {
+            society_sim::step(&mut world).unwrap();
+        }
+        assert!(world.completed_buildings() > 0);
+        let completed = format!("Buildings · {} completed", world.completed_buildings());
+        let event = world
+            .events
+            .iter()
+            .find(|e| e.action == "construction_complete")
+            .unwrap();
+        let narration = event.text.clone();
+        assert!(matches_feed_filter(event.kind, FeedFilter::Economy));
+        let mut app = observer(world, &rt);
+        app.poll();
+        for width in [760.0, 1440.0] {
+            let map = render(&mut app, Tab::World, [width, 1050.0]);
+            assert!(map.contains(&completed), "{map}");
+        }
+        app.feed_filter = FeedFilter::Economy;
+        app.feed_search = "construction_complete".into();
+        let feed = render(&mut app, Tab::Feed, [1440.0, 1050.0]);
+        assert!(feed.contains(narration.as_str()), "{feed}");
+    }
+
+    #[test]
     fn cached_feed_preserves_scroll_height_and_invalidates_filters() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut app = observer(World::founding(7), &rt);
         app.turns = (1..=240)
-            .map(|turn| TurnRecord {
-                turn,
-                day: 0,
-                agents: vec![silent_turn(Some("A remembered quiet turn"))],
-                births: Vec::new(),
-                summary: society_sim::turn::TurnSummary::default(),
+            .map(|turn| {
+                Arc::new(TurnRecord {
+                    turn,
+                    day: 0,
+                    agents: vec![silent_turn(Some("A remembered quiet turn"))],
+                    births: Vec::new(),
+                    summary: society_sim::turn::TurnSummary::default(),
+                })
             })
             .collect();
         let initial = render(&mut app, Tab::Feed, [1120.0, 760.0]);
@@ -3816,13 +3889,13 @@ mod tests {
         let records_for_events = world;
         let last = records.last().unwrap().clone();
         records.resize(society_server::TURN_LOG_CAP, last);
-        *app.state.run.blocking_lock() = records;
+        *app.state.run.blocking_lock() = records.into_iter().map(Arc::new).collect();
         {
             let mut world = app.state.world.blocking_lock();
             world.events = records_for_events
                 .events
                 .iter()
-                .cloned()
+                .map(Event::into_owned)
                 .cycle()
                 .take(100_000)
                 .collect();
@@ -4176,7 +4249,8 @@ mod tests {
             }
             app.poll();
             assert_eq!(
-                serde_json::to_value(&app.turns).unwrap(),
+                serde_json::to_value(app.turns.iter().map(Arc::as_ref).collect::<Vec<_>>())
+                    .unwrap(),
                 serde_json::to_value(&expected_records).unwrap()
             );
             assert_eq!(
@@ -4384,7 +4458,7 @@ mod tests {
                 place: Place::Market,
                 kind,
                 action: action.into(),
-                text: format!("saved {action}"),
+                text: format!("saved {action}").into(),
                 spoken: false,
                 social: None,
                 intensity: None,
@@ -4438,13 +4512,13 @@ mod tests {
     fn feed_filters_hide_unmatched_eventless_turns() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut app = observer(World::founding(7), &rt);
-        app.turns.push(TurnRecord {
+        app.turns.push_back(Arc::new(TurnRecord {
             turn: 999,
             day: 1,
             agents: vec![silent_turn(Some("Unique rejection reason"))],
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
-        });
+        }));
         app.feed_search = "no such villager".into();
         let text = render(&mut app, Tab::Feed, [900.0, 600.0]);
         assert!(text.contains("No events match these filters."));
@@ -4466,7 +4540,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let w = World::founding(7);
         let mut app = observer(w, &rt);
-        app.turns.push(TurnRecord {
+        app.turns.push_back(Arc::new(TurnRecord {
             turn: 3,
             day: 1,
             agents: vec![AgentTurn {
@@ -4492,7 +4566,7 @@ mod tests {
             }],
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
-        });
+        }));
         render(&mut app, Tab::Feed, [1120.0, 1200.0])
     }
 
@@ -4579,7 +4653,7 @@ mod tests {
         assert!(insp.contains("Decision factors"), "{insp}");
         assert!(insp.contains("no decision recorded this session"), "{insp}");
 
-        app.turns.push(TurnRecord {
+        let recorded = Arc::new(TurnRecord {
             turn: 1,
             day: 0,
             agents: vec![{
@@ -4591,7 +4665,15 @@ mod tests {
             births: Vec::new(),
             summary: society_sim::turn::TurnSummary::default(),
         });
+        app.state
+            .run
+            .blocking_lock()
+            .push_back(Arc::clone(&recorded));
+        app.state
+            .observer_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         app.poll();
+        assert!(Arc::ptr_eq(app.turns.back().unwrap(), &recorded));
         let insp = render(&mut app, Tab::Inspector, [1120.0, 1200.0]);
         assert!(insp.contains("profession_ready: 3.00"), "{insp}");
         assert!(insp.contains("mood_pull: 1.00"), "{insp}");

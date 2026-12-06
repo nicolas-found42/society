@@ -133,6 +133,14 @@ pub(crate) static SECOND: &[(&str, [&str; 3])] = &[
         ],
     ),
     (
+        "build",
+        [
+            "while the light holds",
+            "before the weather turns",
+            "so the parish has room",
+        ],
+    ),
+    (
         "repair",
         [
             "that the roof holds through rain",

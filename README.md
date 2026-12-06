@@ -2,13 +2,10 @@
 
 **A village that lives on its own, in code.**
 
-Nine villagers with memory, hunger, grudges and promises live in a ring of seven
-places, decide for themselves what to do and what to say, and are watched doing
-it. There is no language model in the loop: every decision, every spoken line and
-every check is a rule in the simulation, and the same seed replays the same
-village, every time.
-
-![The village on day 4: villagers moving between seven places, with the day, season, era, stocks and the last turn's cost in the header](docs/media/village.gif)
+Nine founders with memory, hunger, grudges and promises start around seven
+landmarks. They tend their stores, build, and eventually support a growing town
+whose wards house and employ their own residents. The simulation uses rules to
+choose decisions and dialogue. The same seed and inputs replay the same village.
 
 No API key, no model to download, no network at runtime. The whole thing is three
 Rust crates, and the interesting part is that the society is inspectable: every
@@ -18,7 +15,7 @@ every committed turn is on disk.
 ## Contents
 
 - [Requirements](#requirements) · [Run it](#run-it) · [What you are looking at](#what-you-are-looking-at) · [Things to try](#things-to-try-in-five-minutes)
-- [How a turn works](#how-a-turn-works) · [The world's rules](#the-worlds-rules)
+- [Watch the settlement grow](#watch-the-settlement-grow) · [How a turn works](#how-a-turn-works) · [The world's rules](#the-worlds-rules)
 - [Drive it from code](#drive-it-from-code) · [Evidence and diagnostics](#evidence-and-diagnostics)
 - [Performance](#performance) · [Architecture](#architecture) · [Tests](#tests) · [Repository map](#repository-map) · [License](#license) · [Notes and sources](#notes-and-sources)
 
@@ -28,7 +25,6 @@ every committed turn is on disk.
 |---|---|
 | Rust | stable `cargo`, edition 2021. No pinned toolchain file, no nightly features |
 | Platform | macOS, Linux or Windows for the engine and the server; the observer window uses `eframe`/`egui` |
-| Screen capture tools | macOS only: `tools/shot.sh` and `tools/gif.sh` need `swiftc` (Xcode CLT) and, for clips, `ffmpeg` |
 
 Nothing else: no database, no daemon, no credentials. `cargo test --workspace`
 runs offline.
@@ -42,13 +38,12 @@ cargo run -p society --release                # window + control API on 127.0.0.
 ```
 
 `-p society` is the package name; its directory is `crates/desktop`, and the
-workspace has two other binaries (`parity`, `society-bench`). Install it once with
+workspace also includes the `parity` binary. Install it once with
 `cargo install --path crates/desktop` and the rest of this page's commands drop
 the `cargo run -p society --release --` prefix for a plain `society`.
 
 The first run compiles with LTO in the release profile and takes a couple of
-minutes; after that it starts in a fraction of a second (the save reads in about
-3 ms). A window opens and the village begins at **1×: one turn per second**.
+minutes. Later startup time depends on the size of the save. A window opens and the village begins at **1×: one turn per second**.
 
 ```bash
 cargo run -p society --release -- --headless             # no window, same engine and API
@@ -62,6 +57,38 @@ back at startup: close the window, come back later, and it is where you left it 
 same turn, same stores, same grudges, same dead. `--seed` only founds a world when
 there is no save; a corrupt or wrong-version save is a startup failure naming the
 file, never a silent reset.
+
+### Large saves
+
+Small villages use the portable JSON format. Once a world has at least 32,768
+events or 512 wards, the game switches to a single file with a
+compressed checkpoint and checksummed turn updates appended. Compression uses
+bounded blocks for checkpoints. A new compact checkpoint can store repeated
+event and fact text in a shared table. Turn updates are compressed when doing
+so reduces the stored size. Successive packed updates can use up to 64 KiB from
+the preceding update as a compression dictionary. A new checkpoint or a
+reopened writer starts with a standalone update. Villager memories,
+relationships, beliefs, trust and recent lines carry over between updates. A
+turn saves edits to those lists.
+Annual updates also store ward changes as compact positional records.
+In memory, fact history shares text within blocks and derives generated IDs
+from their position, with explicit storage for custom IDs and full-width dates.
+Each update is synced before the turn is reported saved, and a restart
+restores the exact saved state. The first
+conversion and observer interventions write a fresh checkpoint. An incomplete
+update at the end of the file is discarded on recovery.
+
+Existing JSON and compact saves open automatically. Continuing a compact save
+requires a build that supports the encodings it uses, including shared
+checkpoint text tables and dictionary-compressed updates. For an older build
+that supports the saved simulation state, or for a JSON tool, export a portable
+copy while the village is paused:
+
+```bash
+SOCIETY_SAVE_PATH=data/society.json cargo run -p society --release --   --headless --export-save data/society-export.json
+```
+
+The journal and diagnostics beside the save remain independent records.
 
 ## What you are looking at
 
@@ -82,31 +109,25 @@ frames per second against a 120 fps target.
 
 Four views, each a different question:
 
-**World** — the ring of seven places, who is where, what each place holds, and
-what is moving. This is the one to watch.
+**World** — the founding landmarks, who is there, what each district has built,
+and the census and supplies of each new ward.
 
 **Council & Economy** — the parish as an institution: the reeve's seat and the
 decrees in force, the market with its scarcity index and prices, households and
 hearths, factions and feuds, the rumour mill and parish oaths.
-
-![The Feed: every committed turn's lines with motive, register, whether the claim held, and the per-turn digest](docs/media/feed.gif)
 
 **Feed** — every committed turn's lines, oldest to newest, each with the motive the
 policy derived, the register the mood implied, who was addressed, and whether the
 line's claims held against the world (`grounded 1.00`). The per-turn digest counts
 the lines spoken, the silences, the discredited claims and the lies.
 
-![The inspector: a villager's persona, goal, vitals, skills, legal actions, and trust, affinity, respect and grudge against every other villager](docs/media/inspector.png)
-
 **Inspector** — one villager: persona, current goal, vitals, carried supplies,
 skills, the actions currently legal for them, the factors behind their last
 decision, and the trust/affinity/respect/grudge table toward everyone else. This
 is where the code stops looking like a black box.
 
-![Fast forward at 100x: turns commit as fast as the disk allows while the window keeps redrawing](docs/media/speed.gif)
-
 The dial goes to 100×, but the village will not go faster than its disk: each
-committed turn rewrites the save and flushes it. That is the real ceiling, and the
+committed turn syncs its saved state, journal and diagnostics. That is the real ceiling, and the
 [Performance](#performance) section has the numbers.
 
 ## Things to try (in five minutes)
@@ -121,8 +142,6 @@ curl -s -X POST localhost:8100/inject -H 'content-type: application/json' \
 
 Ada now remembers the whisper as witnessed, with high salience. Watch her trust of
 whoever she next accuses move in the inspector.
-
-![Two divine events arriving in the feed while the village is paused: a whisper to Ada and a gift of three measures beside Odo](docs/media/intervene.gif)
 
 Both land in the feed as `Divine` rows at the current turn, under `observer` as
 the actor. Only the target learns anything: the whisper becomes a witnessed
@@ -159,9 +178,83 @@ survival need beat it regardless of score.
 **Start over** — explicitly, because a seed alone must never overwrite a village:
 `cargo run -p society --release -- --reset`.
 
+## Watch the settlement grow
+
+Villagers build when they have timber, energy and enough to eat. From founding,
+they start projects that add usable capacity for stores, jobs and services.
+Several villagers can share the work, and final construction takes a later
+turn. Once the village has a cottage and a food surplus, an arriving group
+can settle the first ward.
+
+Ward births reflect the number and ages of adults, available beds, and how
+much food and water will remain after rationing. The age-based rate peaks in
+the early thirties. A ward needs at least two residents of reproductive age.
+A surviving one-year-old represents a pair still caring for its previous
+child, so a recent wave of births spaces out the next one in wards of every
+size. Small wards can still have a cluster of births or skip a year. Shortages
+raise mortality across all ages, with the greatest risk for young children and
+older residents. The risk to infants and young children also rises as tenements
+fill, especially where the water supply has little capacity to spare. A cistern completed at
+census starts protecting children in the next growing year. Small age groups can
+lose several people in a bad year or lose nobody. When a crowded
+ward can spare supplies and workers, settlers take children and adults from
+several age groups to an empty plot connected to the street network. They keep their
+resident IDs.
+
+Wards settle their economy and census once per game year. Harvest depends on
+regional weather, local growing conditions, available farmland and working-age
+residents. An occasional local crop failure can leave one area short while
+another has food to spare. A bad regional growing spell can cut harvests
+across the settlement for consecutive years, drawing down reserves and
+stalling growth.
+Springs and cisterns supply the wards. In dry growing years the cisterns collect
+less water, and wards can draw down what they stored in prior years. Road
+neighbors share food and water in a shortage while protecting their own
+reserves. Some young adults leave for work,
+especially after shortages. Families can move in from the surrounding region.
+A larger road-connected town draws more newcomers, including young adults
+moving independently for work. Newcomers need finished housing, a road
+connection, and enough supplies to keep a reserve. Each census offers a finite
+number of workers and families who look for a ward that can take them.
+A ward with surplus grain
+and water can also help a household move
+into a vacant ward on the same road. The census counts arrivals and departures
+separately from births, deaths,
+and moves between wards. Construction is paid for with local timber and labor.
+Small wards build rowhouses, and denser wards add tenements. The named
+founders and their descendants keep their per-turn actions and relationships.
+Ward residents have stable IDs and ages, and their lives are simulated in
+groups with a shared ward and birth year. The yearly rates use preindustrial
+[English population reconstructions](https://www.campop.geog.cam.ac.uk/blog/2024/07/11/size-of-the-english-population/)
+and [Swedish mortality records](https://share.scb.se/OV9993/Data/Historisk%20statistik/Historisk%20statistik%20f%C3%B6r%20Sverige%201700-1900-tal/Del1-Befolkning-1720-1967.pdf#page=111)
+as reference points. [Historical London](https://www.campop.geog.cam.ac.uk/research/projects/earlymodernlondon/)
+illustrates how migration can contribute to urban growth. The surrounding
+region supplies an annual quota without tracking its population individually.
+Small villages occasionally receive individual workers through that quota.
+An unmet grain ration can keep births lower for a year after provisions
+recover. Grain delivered before rationing can prevent the shortfall.
+An existing save uses these rules when its next ward census runs.
+
+To reach both targets headlessly and save the first qualifying turn in a
+separate file, run this from a fresh save path:
+
+```bash
+SOCIETY_SAVE_PATH=data/growth.json cargo run -p society --release -- \
+  --headless --seed 7 --grow-until 1000001 10001 --turn-limit 320000
+```
+
+The batch uses the same engine as `POST /turn`. It writes one durable save on
+success using the game's usual format and includes the world's event history.
+An existing save that already meets the targets is reused as-is. Batch mode
+omits the per-turn server journal and leaves the existing save intact if the
+turn limit is reached.
+Reopen that path in the window or with `--headless --paused` to examine the result.
+The `population` and `completed_buildings` fields in `/state` include the whole
+settlement. Its `agents` list is the individually simulated core roster.
+
 ## How a turn works
 
-One turn is one pass over the living villagers, then one settlement:
+One turn advances the core villagers and settles the world. Wards update when their census comes due:
 
 ```mermaid
 flowchart TD
@@ -249,6 +342,9 @@ is showing.
 | GET | `/social` | the social and kinship matrix |
 | GET | `/agent/{name}` | one villager with their whole memory and last-decision factors |
 | GET | `/places/{id}` | one place: stores, owner, condition, hearth, fertility |
+| GET | `/wards?offset=N&limit=M` | a page of ward census and supply summaries |
+| GET | `/wards/{id}` | one ward, its address and its completed and unfinished projects |
+| GET | `/residents/{id}` | the age, birth year and current ward of a living ward resident |
 | GET | `/events?since=N&limit=M` | the append-only event log |
 | GET | `/log?since_turn=T` | durable turn records with correlation envelopes |
 | GET | `/diagnostics?limit=N` | boots, turns, resets, injects, halts, save errors |
@@ -273,6 +369,8 @@ lock: `<save>.journal.jsonl` keeps turn records across restarts,
 save and journal outcomes, timing and lifecycle errors. Correlation covers the
 village ID, process session, operation ID and source fingerprint;
 `x-society-operation-id` comes back on every response.
+Successful HTTP turn requests append the final turn completion and response
+records together after the save and journal writes.
 
 Both logs keep a head plus four rotations (32 MiB journal segments, 8 MiB audit
 segments) with no age guarantee. `/log` and `/diagnostics` accept `since_time`,
@@ -283,45 +381,19 @@ cannot replay observer inputs or the window's civic systems, and matching record
 not prove historical state identity.
 
 ```bash
-python3 tools/evidence.py --save data/society.json --since 2026-11-03T00:00:00Z --limit 100
-python3 tools/evidence.py --save data/society.json --operation OPERATION_ID --journal
-python3 tools/evidence.py --save data/society.json --crash
+curl -fsS 'http://127.0.0.1:8100/diagnostics?limit=100'
+curl -fsS 'http://127.0.0.1:8100/log?limit=20'
+curl -fsS 'http://127.0.0.1:8100/verify?limit=200'
 ```
 
-The offline reader works when the app cannot start. Full saves and turn journals
-can contain observer prose; audit summaries omit it. The
-[coverage inventory, verified failure exercises and investigation runbook](docs/observability.md)
-say what is provable, and what is merely retained.
+Full saves and turn journals can contain observer prose. Audit summaries omit it.
 
 ## Performance
 
-Measured on this machine, release profile, deterministic seed-7 fixture at turn 233
-(`tools/bench.sh`, 1,000 iterations per path):
-
-| path | p50 | p99 | what it is |
-|---|---|---|---|
-| `turn_cycle` | 20.1 ms | 25.2 ms | a committed turn: engine step, audit, save, journal, audit |
-| `engine_turn` | 0.21 ms | 0.40 ms | the decision itself: policy, speaker, check, apply, settle |
-| `durable_save` | 8.8 ms | 11.6 ms | serialise, verify it loads back, write, fsync, rename |
-| `durable_load` | 3.3 ms | 4.8 ms | the village read back at startup |
-| `observer_snapshot` | 0.087 ms | 0.155 ms | `/state`'s payload |
-
-**A turn is 1% thinking and 99% making the thinking survive.** The engine is
-0.21 ms; the rest is four durable writes — the save, the journal row and two audit
-rows — each flushed before the turn is reported. On macOS `sync_all` is
-`F_FULLFSYNC`, which measures ~3.7 ms per call on this disk, so the flushes bound
-playback, not the simulation. `engine_turn` and `observer_snapshot` stay flat after
-3,000 turns and 35,885 events; the save grows linearly with recorded history (432
-bytes per event), so fast-forwarding a very old village is slower than a young one.
-
-```bash
-cargo test --workspace                 # offline, no models
-tools/bench.sh --check                 # the gate: fail when a path leaves its budget
-tools/bench.sh --breakdown             # per-stage cost inside save, append, load and the reads
-```
-
-The baseline, the method, the rejected experiments and the remaining bottlenecks
-are in [`baseline/PERF_BASELINE.md`](baseline/PERF_BASELINE.md).
+A committed turn waits for the save, journal and audit writes. On macOS,
+`sync_all` uses `F_FULLFSYNC`, so storage latency affects playback even when
+the simulation is fast. Large saves append state changes after their initial
+checkpoint. The portable JSON export includes the complete world.
 
 ## Architecture
 
@@ -346,14 +418,9 @@ moving trust); the motive is the action's own reading; a 350M model invented num
 in 38% of its lines, so it needed a gate that a grammar cannot need; and the choice
 was among two to five options the code had already computed.
 
-That last gap is on record rather than argued away. The judge scored the old
-engine's choice against the new engine's on the same recorded states, blind and
-paired: the grammar reached parity on the first measurement, the action choice did
-not (25.0% → ~35% win rate over three revision rounds), the stop condition fired,
-and the observer accepted the lower bar. The
-[ADR](docs/adr/0001-replace-the-judgment-layer-and-the-voice-model-with-code.md)
-has the reasoning and [`baseline/PARITY_REPORT.md`](baseline/PARITY_REPORT.md) has
-the numbers; the corpus stays in the tree.
+The blind paired review found that grammar reached parity on the first
+measurement. Action selection improved from a 25% win rate to about 35% over
+three revisions before the project accepted that tradeoff.
 
 ## Tests
 
@@ -361,20 +428,12 @@ the numbers; the corpus stays in the tree.
 cargo test --workspace
 ```
 
-220 tests run by default — 221 exist, one is an opt-in release probe — with no
-network, no fixtures and no dev-dependencies. They pin the rules that are easy to
-get wrong and expensive to get wrong: affordances never offer an illegal
-move, taking never drives a store negative, a starving villager cannot give away
-their last meal, memory caps never evict a scar, starvation kills on the third turn,
-a broken promise becomes permanent, the survival tier beats a villager's motive, no
-line outside lie mode claims something the world does not support, and a save that
-would not load back never replaces a good one.
-
-Two probes are opt-in because they measure hardware rather than behavior:
+The suite exercises simulation rules, saved-turn recovery, observer evidence
+and settlement growth. The desktop frame-budget probe is opt-in because its
+result depends on the machine:
 
 ```bash
 cargo test -p society --release -- --ignored observer_frame_budget_through_100x
-tools/bench.sh --check
 ```
 
 ## Repository map
@@ -382,13 +441,7 @@ tools/bench.sh --check
 | Path | What is there |
 |---|---|
 | `crates/sim`, `crates/server`, `crates/desktop` | the three crates above |
-| `baseline/` | parity corpus and report, performance baseline and its budget |
-| `docs/adr/` | why decisions were made, including the one above |
-| `docs/observability.md` | what the evidence can and cannot prove |
-| `docs/media/` | the clips in this README, regenerated by `tools/gif.sh` |
 | `models/` | tracked research notes behind the design |
-| `tools/` | `bench.sh` (latency gate), `check-docs.py` (links, anchors, commands), `evidence.py` (offline reader), `gif.sh` and `shot.sh` (capture) |
-| `GLOSSARY.md` | the village's vocabulary, and the words retired with the old engine |
 
 ## License
 
@@ -398,11 +451,7 @@ vendor it or build on it, open an issue and a license can be chosen.
 
 ## Notes and sources
 
-- [`GLOSSARY.md`](GLOSSARY.md) — Villager, Intent, Motive, Register, Claim, Scar.
-- [`docs/adr/0001-replace-the-judgment-layer-and-the-voice-model-with-code.md`](docs/adr/0001-replace-the-judgment-layer-and-the-voice-model-with-code.md)
-- [`baseline/PERF_BASELINE.md`](baseline/PERF_BASELINE.md),
-  [`baseline/PARITY_REPORT.md`](baseline/PARITY_REPORT.md),
-  [`docs/observability.md`](docs/observability.md)
+- [Settlement-growth research](models/research-settlement-growth.md).
 - `models/research-small-voice-models.md` and `models/research-turn-latency.md` —
   the measurements behind the 38% discredited figure and the turn's cost.
 - [`models/readme-survey.md`](models/readme-survey.md) — the README structure

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sim", "crates/server", "crates/desktop", "tools/bench"]
+members = ["crates/sim", "crates/server", "crates/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,16 @@ society-sim = { path = "crates/sim" }
 [profile.release]
 opt-level = "s"
 lto = true
+
+[profile.release.package.society-sim]
+opt-level = 3
+
+# The server's streaming checkpoint decoder dominates large save reopen time.
+[profile.release.package.society-server]
+opt-level = 3
+
+[profile.release.package.lz4_flex]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,10 +1,14 @@
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
 use crate::check;
 use crate::memory::{Memory, MemoryKind};
-use crate::world::{Agent, Event, EventKind, Place, Promise, Season, World};
+use crate::world::{Agent, Event, EventKind, Place, Promise, Season, World, NEUTRAL_TRUST};
+
+/// How much of a line's trust weight survives when the listener believes
+/// none of the speaker's word. At [`crate::world::NEUTRAL_CREDIBILITY`] the
+/// weight is exactly 1.0, so an untested speaker moves trust by the act's own
+/// delta; a villager caught lying is heard at half strength afterwards.
+const CREDIBILITY_WEIGHT_FLOOR: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +25,7 @@ pub enum Verb {
     Move,
     DrawWater,
     Chop,
+    Build,
     GatherHerbs,
     Craft,
     Tend,
@@ -47,6 +52,7 @@ impl Verb {
             Self::Move => "move",
             Self::DrawWater => "draw_water",
             Self::Chop => "chop",
+            Self::Build => "build",
             Self::GatherHerbs => "gather_herbs",
             Self::Craft => "craft",
             Self::Tend => "tend",
@@ -96,6 +102,7 @@ impl Intent {
             "promise" => Verb::Promise,
             "draw_water" => Verb::DrawWater,
             "chop" => Verb::Chop,
+            "build" => Verb::Build,
             "gather_herbs" => Verb::GatherHerbs,
             "craft" => Verb::Craft,
             "tend" => Verb::Tend,
@@ -138,6 +145,7 @@ pub fn action_phrase(action: &str) -> String {
         "promise" => "promise someone here",
         "draw_water" => "draw water from the well",
         "chop" => "chop wood",
+        "build" => "work on a building",
         "gather_herbs" => "gather herbs",
         "craft" => "craft a tool",
         "tend" => "tend the field",
@@ -207,6 +215,9 @@ pub fn affordances(w: &World, a: &Agent) -> Vec<String> {
     }
     if a.place.can_chop() && here.wood > 0 {
         v.push("chop".into());
+    }
+    if crate::building::ready(w, a) {
+        v.push("build".into());
     }
     if a.place.can_gather_herbs() && here.herbs > 0 {
         v.push("gather_herbs".into());
@@ -280,9 +291,9 @@ const CATEGORIES: [Category; 5] = [
 /// `w.turn - 3` is in the three-turn set, and one at `w.turn - 2` or later is
 /// in the two-turn set (the current turn has no action yet when the menu is
 /// built).
-fn recent_actions<'w>(w: &'w World, name: &str) -> (HashSet<&'w str>, HashSet<&'w str>) {
-    let mut in_three = HashSet::new();
-    let mut in_two = HashSet::new();
+pub(crate) fn recent_actions<'w>(w: &'w World, name: &str) -> (Vec<&'w str>, Vec<&'w str>) {
+    let mut in_three = Vec::new();
+    let mut in_two = Vec::new();
     let min_turn = w.turn.saturating_sub(3);
     for e in w.events.iter().rev() {
         if e.turn < min_turn {
@@ -292,9 +303,9 @@ fn recent_actions<'w>(w: &'w World, name: &str) -> (HashSet<&'w str>, HashSet<&'
             continue;
         }
         let age = w.turn.saturating_sub(e.turn);
-        in_three.insert(e.action.as_str());
+        in_three.push(e.action.as_str());
         if age <= 2 {
-            in_two.insert(e.action.as_str());
+            in_two.push(e.action.as_str());
         }
     }
     (in_three, in_two)
@@ -317,12 +328,21 @@ fn recent_actions<'w>(w: &'w World, name: &str) -> (HashSet<&'w str>, HashSet<&'
 /// (novelty), and never one they took in the last two turns.
 #[must_use]
 pub fn shortlist(w: &World, a: &Agent) -> Vec<String> {
-    let legal = affordances(w, a);
     let (recent_three, recent_two) = recent_actions(w, &a.name);
+    shortlist_with_history(w, a, &recent_three, &recent_two)
+}
+
+pub(crate) fn shortlist_with_history(
+    w: &World,
+    a: &Agent,
+    recent_three: &[&str],
+    recent_two: &[&str],
+) -> Vec<String> {
+    let legal = affordances(w, a);
 
     let mut chosen: Vec<String> = Vec::new();
     for category in CATEGORIES {
-        if let Some(rep) = representative(w, &legal, category, a, &recent_three) {
+        if let Some(rep) = representative(w, &legal, category, a, recent_three) {
             chosen.push(rep);
         }
     }
@@ -332,7 +352,7 @@ pub fn shortlist(w: &World, a: &Agent) -> Vec<String> {
     // turns is a groove, not a decision. It runs before the fresh option so
     // that a category whose only representative was just dropped can be
     // restored by that option.
-    chosen.retain(|c| !recent_two.contains(c.as_str()));
+    chosen.retain(|c| !recent_two.contains(&c.as_str()));
 
     // One option the villager has not taken in the last three turns, so the
     // menu is not the same list twice, preferring a category the loop-breaker
@@ -342,7 +362,7 @@ pub fn shortlist(w: &World, a: &Agent) -> Vec<String> {
     let mut new_option: Option<String> = None;
     let mut first_fresh: Option<String> = None;
     for action in &legal {
-        if chosen.contains(action) || recent_three.contains(action.as_str()) {
+        if chosen.contains(action) || recent_three.contains(&action.as_str()) {
             continue;
         }
         if first_fresh.is_none() {
@@ -375,7 +395,7 @@ fn representative(
     legal: &[String],
     category: Category,
     a: &Agent,
-    recent_three: &HashSet<&str>,
+    recent_three: &[&str],
 ) -> Option<String> {
     let options: Vec<&String> = legal
         .iter()
@@ -394,6 +414,9 @@ fn representative(
     // woods cascade came from a 1.0 threshold firing too early. Orders come
     // first so prayer fills idle time without displacing stocked work.
     if category == Category::Work {
+        if let Some(build) = options.iter().find(|action| action.as_str() == "build") {
+            return Some((*build).clone());
+        }
         if let Some(order) = crate::profession::available_orders(w, a).iter().find(|o| {
             options
                 .iter()
@@ -420,6 +443,17 @@ fn representative(
     // `draw_water` when the place can draw it. Hunger wins when both hold,
     // because the goal ladder checks hunger first. The override narrows the
     // category: a desperate villager must see food, not `steal`.
+    if category == Category::Move {
+        if let Some(step) = crate::building::next_step(w, a) {
+            let planned_move = format!("go:{}", step.id());
+            if let Some(option) = options
+                .iter()
+                .find(|option| option.as_str() == planned_move)
+            {
+                return Some((*option).clone());
+            }
+        }
+    }
     if category == Category::Need {
         let desperate = a.hunger >= 2 && a.food == 0;
         let thirsty = a.thirst >= 2 && a.water == 0;
@@ -446,10 +480,10 @@ fn representative(
 }
 
 /// The first option not taken in the last three turns, else the first option.
-fn first_not_recent(options: &[&String], recent_three: &HashSet<&str>) -> Option<String> {
+fn first_not_recent(options: &[&String], recent_three: &[&str]) -> Option<String> {
     options
         .iter()
-        .find(|action| !recent_three.contains(action.as_str()))
+        .find(|action| !recent_three.contains(&action.as_str()))
         .or_else(|| options.first())
         .map(|action| (**action).clone())
 }
@@ -508,6 +542,29 @@ impl SocialAct {
         }
     }
 
+    /// How the act moves the *target's* respect for the speaker. Esteem is a
+    /// narrower feeling than trust: a threat and an accusation cost it,
+    /// counsel and forgiveness earn it, and a gift buys none of it. Before
+    /// this table, respect was written once at birth and read only by the
+    /// inspector, where it stood at 2.00 for every pair in two measured
+    /// villages.
+    #[must_use]
+    pub const fn respect_delta(self) -> f32 {
+        match self {
+            Self::None
+            | Self::Gift
+            | Self::Gossip
+            | Self::Plea
+            | Self::TradeOffer
+            | Self::Promise => 0.0,
+            Self::Accusation => -0.3,
+            Self::Threat => -0.5,
+            Self::Gratitude | Self::Blessing => 0.15,
+            Self::Counsel => 0.3,
+            Self::Forgiveness => 0.4,
+        }
+    }
+
     #[must_use]
     pub const fn salience(self) -> f32 {
         match self {
@@ -561,6 +618,8 @@ fn keep_promise(w: &mut World, turn: u64, actor: &str, recipient: &str) -> bool 
     }
     if let Some(t) = w.agent_mut(recipient) {
         t.adjust_trust(actor, 0.4);
+        // Keeping a word earns an esteem no skill can.
+        t.adjust_respect(actor, 0.4);
         t.remember(Memory::new(
             turn,
             format!("{actor} kept their word to you."),
@@ -595,6 +654,7 @@ enum Plan {
     Chop {
         amount: u32,
     },
+    Build(crate::building::Timber),
     GatherHerbs {
         amount: u32,
     },
@@ -739,6 +799,10 @@ fn plan(w: &World, actor: &str, intent: &Intent, target: Option<&str>, yield_mul
                 Plan::Chop { amount }
             }
         },
+        Verb::Build => crate::building::plan(w, a).map_or_else(
+            || Plan::Rejected("no ready building work or timber here".into()),
+            Plan::Build,
+        ),
         Verb::GatherHerbs => {
             if !place.can_gather_herbs() {
                 Plan::Rejected("no herbs grow here".into())
@@ -1052,6 +1116,26 @@ fn apply_resolved(
             st.wood = st.wood.saturating_sub(amount);
             (true, EventKind::Harvest, Some(format!("+{amount} wood")))
         },
+        Plan::Build(plan) => {
+            let district = w.agent(actor).expect("builder exists").place;
+            let (complete, note) = crate::building::work(w, actor, district, plan);
+            if complete {
+                w.push_event(Event {
+                    turn,
+                    actor: actor.into(),
+                    place: district,
+                    kind: EventKind::Construction,
+                    action: "construction_complete".into(),
+                    text: note.clone().into(),
+                    spoken: false,
+                    social: None,
+                    intensity: None,
+                    grounded: None,
+                    divine: false,
+                });
+            }
+            (true, EventKind::Construction, Some(note))
+        },
         Plan::GatherHerbs { amount } => {
             let place = w.agent(actor).expect("actor exists").place;
             if let Some(a) = w.agent_mut(actor) {
@@ -1065,6 +1149,7 @@ fn apply_resolved(
         },
         Plan::CraftTool { use_carried_wood } => {
             let place = w.agent(actor).expect("actor exists").place;
+            let produced = 1 + u32::from(place == Place::Market && w.district_buildings(place) > 0);
             if use_carried_wood {
                 if let Some(a) = w.agent_mut(actor) {
                     a.wood = a.wood.saturating_sub(1);
@@ -1074,11 +1159,16 @@ fn apply_resolved(
                 st.wood = st.wood.saturating_sub(1);
             }
             if let Some(a) = w.agent_mut(actor) {
-                a.tools += 1;
+                a.tools += produced;
                 a.skills.craft = (a.skills.craft + 1).min(5);
                 a.standing = (a.standing + 0.1).min(4.0);
             }
-            (true, EventKind::Craft, Some("crafted tool".into()))
+            let note = if produced == 1 {
+                "crafted tool"
+            } else {
+                "crafted two tools at the workshop"
+            };
+            (true, EventKind::Craft, Some(note.into()))
         },
         Plan::TendField => {
             let has_water = w.agent(actor).is_some_and(|a| a.water > 0);
@@ -1121,6 +1211,8 @@ fn apply_resolved(
                 t.stress = (t.stress - 0.5).max(0.0);
                 if target != actor {
                     t.adjust_trust(actor, 0.65);
+                    // Healing is skill as much as kindness, so it earns esteem.
+                    t.adjust_respect(actor, 0.3);
                 }
             }
             // Same gate as give: the healed villager must be the promisee.
@@ -1226,7 +1318,13 @@ fn apply_resolved(
             for l in listeners {
                 if let Some(x) = w.agent_mut(&l) {
                     if credible {
-                        x.adjust_trust(actor, delta);
+                        // What a listener thinks of the speaker's word weighs
+                        // the move, so a villager caught lying is heard at
+                        // half strength afterwards.
+                        x.adjust_trust(
+                            actor,
+                            delta * (CREDIBILITY_WEIGHT_FLOOR + x.credibility_of(actor)),
+                        );
                         x.record_fact(actor, heard.clone(), turn, 0.9);
                         x.remember(Memory::new(
                             turn,
@@ -1236,8 +1334,10 @@ fn apply_resolved(
                         ));
                     } else {
                         // The claim and its failure are written to the
-                        // listener's memory (ticket #13).
+                        // listener's memory (ticket #13), and the speaker's
+                        // word is worth less to this listener from now on.
                         let why = failing.unwrap_or("a claim did not hold");
+                        x.adjust_credibility(actor, -0.25);
                         x.remember(
                             Memory::new(
                                 turn,
@@ -1248,6 +1348,14 @@ fn apply_resolved(
                             .with_valence(-0.4),
                         );
                     }
+                }
+            }
+            // The person the act was aimed at feels its weight as esteem,
+            // not just as trust: being threatened or accused costs the
+            // speaker respect, counsel and forgiveness earn it.
+            if let Some(t) = target {
+                if let Some(x) = w.agent_mut(t) {
+                    x.adjust_respect(actor, social.respect_delta());
                 }
             }
         }
@@ -1274,10 +1382,28 @@ fn apply_resolved(
                 .collect();
             for witness in witnesses {
                 if let Some(x) = w.agent_mut(&witness) {
+                    // Valence-biased selective gossip (research): a witness
+                    // carries news that agrees with how they already feel about
+                    // the speaker, and lets the rest fade. Positive news travels
+                    // among friends, accusations among rivals.
+                    let affinity = x.relation_with(actor).map_or(NEUTRAL_TRUST, |r| r.affinity);
+                    let positive = matches!(
+                        social,
+                        SocialAct::Blessing
+                            | SocialAct::Forgiveness
+                            | SocialAct::Gratitude
+                            | SocialAct::Gift
+                    );
+                    let bias = if (positive && affinity >= 2.5) || (!positive && affinity <= 1.5) {
+                        1.2
+                    } else {
+                        0.8
+                    };
                     let salience = intensity
                         .unwrap_or(2.0)
                         .mul_add(0.14, 0.35)
-                        .clamp(0.35, 0.95);
+                        .clamp(0.35, 0.95)
+                        * bias;
                     x.remember(Memory::new(
                         turn,
                         format!(
@@ -1306,15 +1432,15 @@ fn apply_resolved(
 
         w.push_event(Event {
             turn,
-            actor: actor.to_owned(),
+            actor: actor.into(),
             place,
             kind,
-            action: intent.action.clone(),
-            text: speech.to_owned(),
+            action: intent.action.clone().into(),
+            text: speech.into(),
             // Spoken iff the villager said words (ticket #4): silent harvests
             // and chores record an empty chronicle line, never dialogue.
             spoken: !speech.trim().is_empty(),
-            social: Some(social.id().to_owned()),
+            social: Some(social.id().into()),
             intensity,
             grounded: Some(grounded),
             divine: false,
@@ -1337,11 +1463,11 @@ fn apply_resolved(
     } else {
         w.push_event(Event {
             turn,
-            actor: actor.to_owned(),
+            actor: actor.into(),
             place: w.agent(actor).map_or(Place::Granary, |a| a.place),
             kind: EventKind::Confusion,
-            action: intent.action.clone(),
-            text: note.clone().unwrap_or_else(|| "confused".into()),
+            action: intent.action.clone().into(),
+            text: note.clone().unwrap_or_else(|| "confused".into()).into(),
             // Rejections explain the world; the villager said nothing.
             spoken: false,
             social: None,
@@ -1435,6 +1561,7 @@ mod tests {
             Verb::Move,
             Verb::DrawWater,
             Verb::Chop,
+            Verb::Build,
             Verb::GatherHerbs,
             Verb::Craft,
             Verb::Tend,
@@ -1572,11 +1699,11 @@ mod tests {
         let place = w.agent(name).map_or(Place::Granary, |a| a.place);
         w.push_event(Event {
             turn,
-            actor: name.to_owned(),
+            actor: name.into(),
             place,
             kind: EventKind::System,
-            action: action.to_owned(),
-            text: String::new(),
+            action: action.into(),
+            text: "".into(),
             spoken: false,
             social: None,
             intensity: None,

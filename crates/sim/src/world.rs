@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::memory::{Belief, Fact, Memory, MemoryKind, MEMORY_CAP, REFLECTION_BUDGET};
 use crate::rng::Rng;
+use crate::round2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -349,6 +352,11 @@ impl PlaceState {
 /// included, and earns its opinions from what it witnesses.
 pub const NEUTRAL_TRUST: f32 = 2.0;
 
+/// The benefit of the doubt a villager starts with: the midpoint of 0..1, so
+/// a line from an untested speaker moves trust exactly as much as the act
+/// says it should.
+pub const NEUTRAL_CREDIBILITY: f32 = 0.5;
+
 /// A birth drains the public store. A village that has not solved its food
 /// problem cannot grow its way out of it.
 pub const BIRTH_COST: u32 = 6;
@@ -611,8 +619,13 @@ pub struct RelationDetail {
     pub respect: f32,
     pub grudge: f32,
     pub kinship: Kinship,
+    /// How far this villager believes the other's word, 0..1. Seeded at
+    /// [`NEUTRAL_CREDIBILITY`] and moved only by a check verdict.
+    #[serde(default = "default_credibility")]
+    pub credibility: f32,
 }
 
+// Declaration order also defines the positional agent state written by save_delta.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub name: String,
@@ -683,6 +696,12 @@ pub struct Agent {
     /// the policy each turn; `None` before the villager's first decision.
     #[serde(default)]
     pub motive: Option<String>,
+    /// A single attitude (0..1) that drifts by bounded confidence: agents
+    /// who meet and are within epsilon converge, so the village polarises
+    /// into opinion camps instead of averaging to consensus. Seeded from
+    /// the name so founding casts differ by temperament.
+    #[serde(default = "default_opinion")]
+    pub opinion: f32,
     #[serde(default)]
     pub partner: Option<String>,
     #[serde(default)]
@@ -690,7 +709,7 @@ pub struct Agent {
     #[serde(default)]
     pub beliefs: Vec<Belief>,
     #[serde(default)]
-    pub facts: Vec<Fact>,
+    pub facts: crate::FactHistory,
     #[serde(default)]
     pub reflection_poignancy: f32,
     /// Memories the cap has evicted, counted so belief loss is measurable.
@@ -723,8 +742,128 @@ const fn default_health() -> u8 {
 const fn default_hope() -> f32 {
     2.5
 }
+const fn default_credibility() -> f32 {
+    NEUTRAL_CREDIBILITY
+}
+
+const fn default_opinion() -> f32 {
+    0.5
+}
+
+/// Move `value` a fraction of the way toward `baseline`, quantised.
+fn relax(value: f32, baseline: f32, rate: f32) -> f32 {
+    round2((baseline - value).mul_add(rate, value))
+}
 
 impl Agent {
+    #[must_use]
+    pub fn current_floats_are_finite(&self) -> bool {
+        self.scalar_floats_are_finite()
+            && self.trust.iter().all(|(_, trust)| trust.is_finite())
+            && self.relations.iter().all(|r| {
+                [r.affinity, r.respect, r.grudge, r.credibility]
+                    .into_iter()
+                    .all(f32::is_finite)
+            })
+            && self
+                .memories
+                .iter()
+                .all(|m| m.salience.is_finite() && m.valence.is_finite())
+    }
+
+    pub(crate) fn scalar_floats_are_finite(&self) -> bool {
+        [
+            self.standing,
+            self.stress,
+            self.hope,
+            self.devotion,
+            self.opinion,
+            self.reflection_poignancy,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+    }
+
+    /// Copy the current agent for the desktop observer without the archived
+    /// facts. The inspector reads fact pages directly from the live world.
+    #[must_use]
+    pub fn observer_copy(&self) -> Self {
+        self.copy_without_facts(true)
+    }
+
+    pub(crate) fn save_copy(&self) -> Self {
+        self.copy_without_facts(false)
+    }
+
+    fn copy_without_facts(&self, include_lists: bool) -> Self {
+        Self {
+            name: self.name.clone(),
+            persona: self.persona.clone(),
+            place: self.place,
+            food: self.food,
+            hunger: self.hunger,
+            starving_turns: self.starving_turns,
+            standing: self.standing,
+            alive: self.alive,
+            trust: if include_lists {
+                self.trust.clone()
+            } else {
+                Vec::new()
+            },
+            memories: if include_lists {
+                self.memories.clone()
+            } else {
+                Vec::new()
+            },
+            promise: self.promise.clone(),
+            born_turn: self.born_turn,
+            generation: self.generation,
+            parents: self.parents.clone(),
+            water: self.water,
+            wood: self.wood,
+            herbs: self.herbs,
+            tools: self.tools,
+            coin: self.coin,
+            thirst: self.thirst,
+            energy: self.energy,
+            warmth: self.warmth,
+            health: self.health,
+            ailment: self.ailment,
+            role: self.role,
+            skills: self.skills.clone(),
+            mood: self.mood,
+            stress: self.stress,
+            hope: self.hope,
+            devotion: self.devotion,
+            current_goal: self.current_goal.clone(),
+            explicit_goal: self.explicit_goal.clone(),
+            motive: self.motive.clone(),
+            opinion: self.opinion,
+            partner: self.partner.clone(),
+            relations: if include_lists {
+                self.relations.clone()
+            } else {
+                Vec::new()
+            },
+            beliefs: if include_lists {
+                self.beliefs.clone()
+            } else {
+                Vec::new()
+            },
+            facts: crate::FactHistory::default(),
+            reflection_poignancy: self.reflection_poignancy,
+            evicted_memories: self.evicted_memories,
+            line_ledger: if include_lists {
+                self.line_ledger.clone()
+            } else {
+                Vec::new()
+            },
+            live_fact_indices: Vec::new(),
+            cached_facts_len: Some(0),
+            cached_facts_tick: 0,
+        }
+    }
+
     /// The single way a villager comes into existence. The founding cast and
     /// every child go through here, so trust seeding, lineage, food and hunger
     /// are one rule rather than two that can drift apart.
@@ -744,6 +883,12 @@ impl Agent {
         living: &[String],
     ) -> Self {
         let name = name.into();
+        let opinion = {
+            let h = name.bytes().fold(0_u64, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(b))
+            });
+            (h % 1000) as f32 / 1000.0
+        };
         let trust = living
             .iter()
             .filter(|n| **n != name)
@@ -764,6 +909,7 @@ impl Agent {
                     respect: NEUTRAL_TRUST,
                     grudge: 0.0,
                     kinship,
+                    credibility: NEUTRAL_CREDIBILITY,
                 }
             })
             .collect();
@@ -807,13 +953,14 @@ impl Agent {
             stress: 0.5,
             hope: 2.5,
             devotion: 2.0,
+            opinion,
             current_goal: "secure food and keep the settlement whole".into(),
             explicit_goal: None,
             motive: None,
             partner: None,
             relations,
             beliefs: Vec::new(),
-            facts: Vec::new(),
+            facts: crate::FactHistory::default(),
             reflection_poignancy: 0.0,
             evicted_memories: 0,
             line_ledger: Vec::new(),
@@ -831,8 +978,46 @@ impl Agent {
             .map_or(NEUTRAL_TRUST, |(_, v)| *v)
     }
 
+    #[must_use]
+    pub fn credibility_of(&self, other: &str) -> f32 {
+        self.relation_with(other)
+            .map_or(NEUTRAL_CREDIBILITY, |r| r.credibility)
+    }
+
+    pub fn adjust_credibility(&mut self, other: &str, delta: f32) {
+        let r = self.relation_mut(other);
+        r.credibility = round2((r.credibility + delta).clamp(0.0, 1.0));
+    }
+
+    pub fn adjust_respect(&mut self, other: &str, delta: f32) {
+        let r = self.relation_mut(other);
+        r.respect = round2((r.respect + delta).clamp(0.0, 4.0));
+    }
+
+    /// The pair's record, created neutral for a name this villager has never
+    /// held a relation with. One constructor for the shape, so a new field on
+    /// a relation cannot be seeded in one path and forgotten in another.
+    fn relation_mut(&mut self, other: &str) -> &mut RelationDetail {
+        let index = self
+            .relations
+            .iter()
+            .position(|r| r.other == other)
+            .unwrap_or_else(|| {
+                self.relations.push(RelationDetail {
+                    other: other.to_owned(),
+                    affinity: NEUTRAL_TRUST,
+                    respect: NEUTRAL_TRUST,
+                    grudge: 0.0,
+                    kinship: Kinship::Acquaintance,
+                    credibility: NEUTRAL_CREDIBILITY,
+                });
+                self.relations.len() - 1
+            });
+        &mut self.relations[index]
+    }
+
     pub fn set_trust(&mut self, other: &str, v: f32) {
-        let v = ((v.clamp(0.0, 4.0)) * 100.0).round() / 100.0;
+        let v = round2(v.clamp(0.0, 4.0));
         if let Some(slot) = self.trust.iter_mut().find(|(n, _)| n == other) {
             slot.1 = v;
         } else {
@@ -855,30 +1040,21 @@ impl Agent {
     }
 
     fn sync_relation_from_trust(&mut self, other: &str, trust_val: f32) {
-        if let Some(rel) = self.relations.iter_mut().find(|r| r.other == other) {
-            rel.affinity = f32::midpoint(rel.affinity, trust_val).clamp(0.0, 4.0);
-            if !matches!(
-                rel.kinship,
-                Kinship::Parent | Kinship::Child | Kinship::Sibling | Kinship::Partner
-            ) {
-                rel.kinship = if trust_val >= 3.4 && rel.grudge < 0.5 {
-                    Kinship::Confidant
-                } else if trust_val >= 2.7 {
-                    Kinship::Friend
-                } else if trust_val <= 1.0 || rel.grudge >= 1.5 {
-                    Kinship::Rival
-                } else {
-                    Kinship::Acquaintance
-                };
-            }
-        } else {
-            self.relations.push(RelationDetail {
-                other: other.to_owned(),
-                affinity: trust_val,
-                respect: NEUTRAL_TRUST,
-                grudge: 0.0,
-                kinship: Kinship::Acquaintance,
-            });
+        let rel = self.relation_mut(other);
+        rel.affinity = f32::midpoint(rel.affinity, trust_val).clamp(0.0, 4.0);
+        if !matches!(
+            rel.kinship,
+            Kinship::Parent | Kinship::Child | Kinship::Sibling | Kinship::Partner
+        ) {
+            rel.kinship = if trust_val >= 3.4 && rel.grudge < 0.5 {
+                Kinship::Confidant
+            } else if trust_val >= 2.7 {
+                Kinship::Friend
+            } else if trust_val <= 1.0 || rel.grudge >= 1.5 {
+                Kinship::Rival
+            } else {
+                Kinship::Acquaintance
+            };
         }
     }
 
@@ -897,13 +1073,23 @@ impl Agent {
         }
     }
 
+    // In a normal turn only live facts can change. A cold or out-of-date
+    // cache is handled here exactly as record_fact handles it.
+    pub(crate) fn live_fact_offsets(&self, turn: u64) -> Cow<'_, [usize]> {
+        self.cached_live_fact_offsets(turn).map_or_else(
+            || Cow::Owned(self.facts.live_offsets(turn).collect()),
+            Cow::Borrowed,
+        )
+    }
+
+    pub(crate) fn cached_live_fact_offsets(&self, turn: u64) -> Option<&[usize]> {
+        (self.cached_facts_len == Some(self.facts.len()) && self.cached_facts_tick <= turn)
+            .then_some(self.live_fact_indices.as_slice())
+    }
+
     pub(crate) fn warm_fact_cache(&mut self, tick: u64) {
         self.live_fact_indices.clear();
-        for (idx, f) in self.facts.iter().enumerate() {
-            if f.live(tick) {
-                self.live_fact_indices.push(idx);
-            }
-        }
+        self.live_fact_indices.extend(self.facts.live_offsets(tick));
         self.cached_facts_len = Some(self.facts.len());
         self.cached_facts_tick = tick;
     }
@@ -921,12 +1107,14 @@ impl Agent {
             self.warm_fact_cache(tick);
         }
         self.live_fact_indices.retain(|&idx| {
-            let f = &mut self.facts[idx];
+            let Some(f) = self.facts.get(idx) else {
+                return false;
+            };
             if !f.live(tick) {
                 return false;
             }
-            if f.subject == subject && f.text != text {
-                f.invalid_at = Some(tick);
+            if f.subject.as_str() == subject && f.text.as_str() != text {
+                self.facts.set_invalid_at(idx, Some(tick));
                 return false;
             }
             true
@@ -935,8 +1123,8 @@ impl Agent {
         let id = new_idx as u64 + 1;
         self.facts.push(Fact {
             id,
-            subject,
-            text,
+            subject: subject.into(),
+            text: text.into(),
             valid_at: tick,
             invalid_at: None,
             expired_at: None,
@@ -1053,6 +1241,64 @@ impl Agent {
         };
     }
 
+    /// What a villager feels cools toward its baseline when nothing renews
+    /// it: a grudge needs keeping, esteem needs earning again, hope is a
+    /// weather rather than a possession, and a caught liar's word climbs
+    /// slowly back to the benefit of the doubt. Without this every quantity
+    /// in the social model only ratchets upward — 600 measured turns left 97
+    /// of 148 ordered pairs at "confidant", mean trust 3.3, hope 4.0 and
+    /// standing 4.0, so day 600 read like day 12 with older names.
+    fn cool(&mut self) {
+        self.hope = relax(self.hope, default_hope(), 0.05);
+        self.standing = relax(self.standing, STARTING_STANDING, 0.05);
+        for r in &mut self.relations {
+            // Slower than trust: a grudge is nursed, not merely felt.
+            r.grudge *= 0.98;
+            r.credibility = relax(r.credibility, NEUTRAL_CREDIBILITY, 0.05);
+            r.respect = relax(r.respect, NEUTRAL_TRUST, 0.05);
+        }
+        let pairs: Vec<(String, f32)> = self.trust.clone();
+        for (other, v) in pairs {
+            // Only warmth cools. A pair already below neutral has a reason to
+            // be there — a slight, a theft, a broken word — and the day clock
+            // is not an apology; mending that is the work of the acts
+            // themselves. Cooling both ends erased every rival in the village
+            // in 600 measured turns.
+            if v > NEUTRAL_TRUST {
+                self.set_trust(&other, relax(v, NEUTRAL_TRUST, 0.03));
+            }
+        }
+    }
+
+    /// The level this villager's stress settles toward: what the body is
+    /// asking for this turn. A hard week should tell on the mind without one
+    /// missed meal rewriting a villager, so settlement moves a tenth of the
+    /// way here rather than assigning it. Before this the village's only
+    /// stressor was a death: 600 measured turns left every villager at 0.0
+    /// stress and the village's morale pinned at 3.95.
+    fn strain(&self, season: Season) -> f32 {
+        let mut strain = 0.0_f32;
+        if self.hunger >= 2 {
+            strain += 1.2;
+        }
+        if self.hunger >= 3 {
+            strain += 0.8;
+        }
+        if self.thirst >= 2 {
+            strain += 0.8;
+        }
+        if self.warmth == 0 {
+            strain += 0.6;
+        }
+        if self.ailment.is_some() {
+            strain += 0.8;
+        }
+        if season == Season::Winter && self.warmth == 0 {
+            strain += 0.3;
+        }
+        strain.clamp(0.0, 4.0)
+    }
+
     /// Adopt an observer-set resolve: the only way `explicit_goal` is born.
     /// Ordinary speech never calls this; the observer intervention and the
     /// oath path are the callers. The ladder picks it up on the next
@@ -1103,19 +1349,29 @@ impl Agent {
         if self.memories.len() <= MEMORY_CAP {
             return;
         }
-        // Evict the weakest non-permanent memory until we fit.
+        // Reserve one slot for the most recent reflection so a reflection
+        // is not evicted by the next salient event (ticket: ridings).
+        let mut reserve_reflection = self
+            .memories
+            .iter()
+            .rposition(|m| m.kind == MemoryKind::Reflection);
         while self.memories.len() > MEMORY_CAP {
             let victim = self
                 .memories
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| !m.permanent)
+                .filter(|(i, m)| !m.permanent && Some(*i) != reserve_reflection)
                 .min_by(|a, b| a.1.salience.total_cmp(&b.1.salience))
                 .map(|(i, _)| i);
             match victim {
                 Some(i) => {
                     self.memories.remove(i);
                     self.evicted_memories += 1;
+                    if let Some(r) = reserve_reflection.as_mut() {
+                        if i < *r {
+                            *r -= 1;
+                        }
+                    }
                 },
                 None => break,
             }
@@ -1160,20 +1416,47 @@ pub enum EventKind {
     Heal,
     Prayer,
     Repair,
+    Construction,
     Trade,
     Bond,
     Confusion,
     System,
 }
 
+impl EventKind {
+    /// Declaration order for the in-memory event history.
+    pub(crate) const ALL: [Self; 20] = [
+        Self::Speech,
+        Self::Move,
+        Self::Transfer,
+        Self::Harvest,
+        Self::Rest,
+        Self::Betrayal,
+        Self::Accusation,
+        Self::Promise,
+        Self::Death,
+        Self::Birth,
+        Self::Divine,
+        Self::Craft,
+        Self::Heal,
+        Self::Prayer,
+        Self::Repair,
+        Self::Construction,
+        Self::Trade,
+        Self::Bond,
+        Self::Confusion,
+        Self::System,
+    ];
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Event {
+pub struct Event<Text = crate::HistoryText> {
     pub turn: u64,
-    pub actor: String,
+    pub actor: Text,
     pub place: Place,
     pub kind: EventKind,
-    pub action: String,
-    pub text: String,
+    pub action: Text,
+    pub text: Text,
     /// Actual spoken words (`true`) vs narrator/system prose (`false`).
     /// Only spoken lines enter conversation history
     /// (`recent_place_dialogue`): deaths, births, foundings, halts,
@@ -1183,7 +1466,7 @@ pub struct Event {
     #[serde(default)]
     pub spoken: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub social: Option<String>,
+    pub social: Option<Text>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intensity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1191,10 +1474,29 @@ pub struct Event {
     pub divine: bool,
 }
 
-impl Event {
+impl<Text: std::fmt::Display> Event<Text> {
     #[must_use]
     pub fn line(&self) -> String {
         format!("{} at the {}: {}", self.actor, self.place.id(), self.text)
+    }
+}
+
+impl Event<&crate::HistoryText> {
+    #[must_use]
+    pub fn into_owned(self) -> Event {
+        Event {
+            turn: self.turn,
+            actor: self.actor.clone(),
+            place: self.place,
+            kind: self.kind,
+            action: self.action.clone(),
+            text: self.text.clone(),
+            spoken: self.spoken,
+            social: self.social.cloned(),
+            intensity: self.intensity,
+            grounded: self.grounded,
+            divine: self.divine,
+        }
     }
 }
 
@@ -1205,7 +1507,11 @@ pub struct World {
     pub day: u64,
     pub agents: Vec<Agent>,
     pub places: Vec<(Place, PlaceState)>,
-    pub events: Vec<Event>,
+    #[serde(default)]
+    pub buildings: crate::Settlement,
+    #[serde(default)]
+    pub town: crate::Town,
+    pub events: crate::EventHistory,
     /// Weather multiplier for harvest this day.
     pub weather: f32,
     #[serde(default = "default_weather_kind")]
@@ -1386,7 +1692,9 @@ impl World {
             day: 0,
             agents,
             places,
-            events: Vec::new(),
+            buildings: crate::Settlement::default(),
+            town: crate::Town::default(),
+            events: crate::EventHistory::default(),
             weather: 1.0,
             weather_kind: WeatherKind::Clear,
             temperature_c: 14,
@@ -1492,10 +1800,10 @@ impl World {
                 harvested += (weather * if p == Place::Field { 2.0 } else { 1.0 }).round() as u32;
             }
         }
-        {
-            let st = self.place_state_mut(Place::Granary);
-            st.food = (st.food + harvested).min(18);
-        };
+        harvested += self.district_buildings(Place::Field);
+        let granary_capacity = 18 + self.district_buildings(Place::Granary) * 2;
+        let st = self.place_state_mut(Place::Granary);
+        st.food = (st.food + harvested).min(granary_capacity);
         // Natural regeneration of water at the Well, timber/herbs in the Woods, and hearth upkeep.
         {
             let rain_bonus = if matches!(
@@ -1506,8 +1814,9 @@ impl World {
             } else {
                 1
             };
+            let cisterns = self.district_buildings(Place::Well);
             let well = self.place_state_mut(Place::Well);
-            well.water = (well.water + rain_bonus).min(20);
+            well.water = (well.water + rain_bonus + u32::from(cisterns > 0)).min(20 + cisterns * 2);
         };
         // Winter cold cracks the buildings (ticket #25): every third winter
         // turn one place wears down one step to a floor of 1, so a place never
@@ -1521,8 +1830,9 @@ impl World {
             st.condition = st.condition.saturating_sub(1).max(1);
         }
         if turn.is_multiple_of(3) {
+            let sawmills = self.district_buildings(Place::Woods);
             let woods = self.place_state_mut(Place::Woods);
-            woods.wood = (woods.wood + 1).min(16);
+            woods.wood = (woods.wood + 1 + sawmills).min(16);
             if season != Season::Winter {
                 woods.herbs = (woods.herbs + 1).min(10);
             }
@@ -1537,6 +1847,8 @@ impl World {
             }
         }
         let hut_lit = self.place_state(Place::Hut).hearth_lit;
+        let cottage_shelter = self.district_buildings(Place::Hut) > 0;
+        let infirmary = self.district_buildings(Place::Shrine) > 0;
         let mut died = Vec::new();
         // Villagers eat when they can, and get hungry on every second turn.
         // The ratio matters: at one measure per villager per turn, eight
@@ -1562,7 +1874,7 @@ impl World {
             }
 
             // Warmth & ailment dynamics.
-            if a.place == Place::Hut && hut_lit {
+            if a.place == Place::Hut && (hut_lit || cottage_shelter) {
                 a.warmth = (a.warmth + 1).min(4);
             } else if season == Season::Winter && turn.is_multiple_of(3) {
                 a.warmth = a.warmth.saturating_sub(1);
@@ -1575,7 +1887,12 @@ impl World {
                 a.ailment = None;
                 a.health = (a.health + 2).min(10);
             }
-            if a.hunger == 0 && a.thirst == 0 && a.ailment.is_none() && a.health < 10 {
+            let recovering_at_shrine =
+                infirmary && a.place == Place::Shrine && a.hunger < 2 && a.thirst < 2;
+            if ((a.hunger == 0 && a.thirst == 0) || recovering_at_shrine)
+                && a.ailment.is_none()
+                && a.health < 10
+            {
                 a.health = (a.health + 1).min(10);
             }
             a.energy = (a.energy + 1).min(10);
@@ -1594,16 +1911,17 @@ impl World {
                     died.push((a.name.clone(), a.place));
                 }
             }
+            a.stress = relax(a.stress, a.strain(season), 0.1);
             a.refresh_mood_and_goal(season);
         }
         for (name, place) in died {
             self.push_event(Event {
                 turn,
-                actor: name.clone(),
+                actor: name.clone().into(),
                 place,
                 kind: EventKind::Death,
                 action: "death".into(),
-                text: format!("{name} died of hunger."),
+                text: format!("{name} died of hunger.").into(),
                 spoken: false,
                 social: None,
                 intensity: Some(4.0),
@@ -1641,13 +1959,13 @@ impl World {
                             .iter()
                             .rposition(|e| e.turn < pr.made_turn)
                             .map_or(0, |i| i + 1);
-                        let window = &self.events[start..];
+                        let window = start..self.events.len();
                         let keeper = a.name.as_str();
-                        let reachable = window.iter().any(|e| {
+                        let reachable = self.events.range(window.clone()).any(|e| {
                             e.turn >= pr.made_turn
                                 && e.turn <= turn
-                                && e.actor == pr.to
-                                && window.iter().any(|k| {
+                                && e.actor.as_str() == pr.to
+                                && self.events.range(window.clone()).any(|k| {
                                     k.turn == e.turn && k.actor == keeper && k.place == e.place
                                 })
                         });
@@ -1670,6 +1988,20 @@ impl World {
                     ));
                 }
                 a.promise = None;
+            }
+            // The wronged party learns of a broken word that was reachable:
+            // the scar, the trust and the esteem are theirs too. Without
+            // this a broken promise cost the keeper alone, so the village
+            // could not hold the one grievance that starts a feud on its own.
+            if reachable {
+                if let Some(t) = self.agent_mut(&to) {
+                    t.remember(Memory::scar(
+                        turn,
+                        format!("{who} broke their word to you."),
+                    ));
+                    t.adjust_trust(&who, -0.8);
+                    t.adjust_respect(&who, -0.6);
+                }
             }
         }
         // A birth is the counterpart of a death: settled in the same pass, on
@@ -1696,11 +2028,43 @@ impl World {
             self.morale_bias = (self.morale_bias * 0.9 * 100.0).round() / 100.0;
         }
 
+        // Bounded confidence (Deffuant): co-located agents within epsilon
+        // converge, so villages polarise into opinion camps instead of
+        // averaging to consensus. Deterministic: agents in index order.
+        let eps = 0.2_f32;
+        let mu = 0.1_f32;
+        for place in Place::ALL {
+            let here: Vec<usize> = self
+                .agents
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.alive && a.place == place)
+                .map(|(i, _)| i)
+                .collect();
+            for i in 0..here.len() {
+                for j in (i + 1)..here.len() {
+                    let (a, b) = (here[i], here[j]);
+                    // borrow checker: read both opinions first
+                    let oa = self.agents[a].opinion;
+                    let ob = self.agents[b].opinion;
+                    if (oa - ob).abs() < eps {
+                        let avg = f32::midpoint(oa, ob);
+                        self.agents[a].opinion = round2(mu.mul_add(avg - oa, oa));
+                        self.agents[b].opinion = round2(mu.mul_add(avg - ob, ob));
+                    }
+                }
+            }
+        }
+
+        self.settle_town(turn);
         self.turn += 1;
         if self.turn.is_multiple_of(12) {
             self.day += 1;
             self.weather = self.rng.next_f32().mul_add(0.9, 0.6);
             self.set_weather(self.weather);
+            for a in self.agents.iter_mut().filter(|a| a.alive) {
+                a.cool();
+            }
         }
     }
 
@@ -1821,11 +2185,11 @@ impl World {
         self.place_state_mut(Place::Granary).food -= BIRTH_COST;
         self.push_event(Event {
             turn,
-            actor: name.clone(),
+            actor: name.clone().into(),
             place,
             kind: EventKind::Birth,
             action: "birth".into(),
-            text: format!("{name} was born to {mother} and {father}."),
+            text: format!("{name} was born to {mother} and {father}.").into(),
             spoken: false,
             social: None,
             intensity: Some(3.5),
@@ -1861,7 +2225,7 @@ impl World {
             place: Place::Granary,
             kind: EventKind::System,
             action: "halt".into(),
-            text: reason,
+            text: reason.into(),
             spoken: false,
             social: None,
             intensity: None,
@@ -2056,7 +2420,7 @@ mod tests {
                     place: Place::Hut,
                     kind: EventKind::Rest,
                     action: "rest".into(),
-                    text: String::new(),
+                    text: String::new().into(),
                     spoken: false,
                     social: None,
                     intensity: None,
@@ -2191,23 +2555,26 @@ mod tests {
         a.record_fact("Cor", "Cor said: alpha", 2, 0.9);
         a.record_fact("Bo", "Bo said: two", 3, 0.9);
         assert_eq!(a.facts.len(), 3);
-        assert_eq!(a.facts[0].invalid_at, Some(3));
-        assert_eq!(a.facts[1].invalid_at, None);
-        assert_eq!(a.facts[2].invalid_at, None);
+        assert_eq!(a.facts.invalid_at(0), Some(3));
+        assert_eq!(a.facts.invalid_at(1), None);
+        assert_eq!(a.facts.invalid_at(2), None);
+        assert!(matches!(a.live_fact_offsets(3), Cow::Borrowed(&[1, 2])));
+        assert!(matches!(a.live_fact_offsets(2), Cow::Owned(indices) if indices == [0, 1, 2]));
 
         // Reload clears #[serde(skip)] cache; next write must still invalidate live match.
         let json = serde_json::to_string(&a).unwrap();
         let mut reloaded: Agent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(reloaded.live_fact_offsets(3), Cow::Owned(indices) if indices == [1, 2]));
         reloaded.record_fact("Bo", "Bo said: three", 4, 0.9);
-        assert_eq!(reloaded.facts[2].invalid_at, Some(4));
-        assert_eq!(reloaded.facts[1].invalid_at, None);
+        assert_eq!(reloaded.facts.invalid_at(2), Some(4));
+        assert_eq!(reloaded.facts.invalid_at(1), None);
 
         // Identical text does not invalidate the prior live fact.
         reloaded.record_fact("Bo", "Bo said: three", 5, 0.9);
-        assert_eq!(reloaded.facts[3].invalid_at, None);
+        assert_eq!(reloaded.facts.invalid_at(3), None);
 
         // Backwards tick rebuilds cache so facts live at the earlier tick still invalidate.
         reloaded.record_fact("Bo", "Bo said: zero", 2, 0.9);
-        assert_eq!(reloaded.facts[0].invalid_at, Some(2));
+        assert_eq!(reloaded.facts.invalid_at(0), Some(2));
     }
 }

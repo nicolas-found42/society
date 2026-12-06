@@ -43,6 +43,16 @@ struct Args {
     /// Advance this many turns immediately, then continue live.
     #[arg(long, default_value_t = 0)]
     warmup: usize,
+    /// Headless batch: advance ordinary turns until both counts are reached,
+    /// save that world once, and exit. Counts include only living residents and completed buildings.
+    #[arg(long, num_args = 2, value_names = ["POPULATION", "BUILDINGS"], requires = "headless", conflicts_with_all = ["reset", "warmup"])]
+    grow_until: Vec<u64>,
+    /// Maximum number of turns in a headless growth batch.
+    #[arg(long, default_value_t = 320_000, requires = "grow_until")]
+    turn_limit: u64,
+    /// Write a portable JSON copy of the current save and exit.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["reset", "warmup", "grow_until"])]
+    export_save: Option<std::path::PathBuf>,
     /// Open on this view: world, council, feed, or inspector.
     #[arg(long, default_value = "world")]
     view: String,
@@ -85,8 +95,94 @@ fn parse_size(s: &str) -> Result<(f32, f32), String> {
     Ok((w, h))
 }
 
+fn grow_until(
+    args: &Args,
+    population: u64,
+    buildings: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use society_server::persistence;
+
+    let path = persistence::save_path();
+    let opened = persistence::open(&path)?;
+    let existing = opened.is_some();
+    let (mut world, mut writer) = opened.unwrap_or_else(|| {
+        (
+            society_sim::World::founding(args.seed),
+            persistence::SaveWriter::default(),
+        )
+    });
+    let start_turn = world.turn;
+    let deadline = start_turn.saturating_add(args.turn_limit);
+    let started = std::time::Instant::now();
+    let mut last_state = (world.population(), world.completed_buildings());
+    let mut current = last_state;
+    while current.0 < population || (current.1 as u64) < buildings {
+        if world.turn >= deadline {
+            return Err(format!(
+                "turn limit reached at {} with {} residents and {} completed buildings",
+                world.turn, current.0, current.1
+            )
+            .into());
+        }
+        last_state = current;
+        society_sim::step(&mut world)?;
+        current = (world.population(), world.completed_buildings());
+    }
+    if !existing || world.turn != start_turn {
+        writer.checkpoint(&world, &path)?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "seed": world.seed,
+            "start_turn": start_turn,
+            "turn": world.turn,
+            "population": current.0,
+            "completed_buildings": current.1,
+            "previous_population": last_state.0,
+            "previous_completed_buildings": last_state.1,
+            "wards": world.town.wards().len(),
+            "census": world.town.totals(),
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+            "save": path.display().to_string(),
+        })
+    );
+    Ok(())
+}
+
+fn export_save(destination: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use society_server::persistence;
+    if destination.try_exists()? {
+        return Err(format!(
+            "export destination already exists: {}",
+            destination.display()
+        )
+        .into());
+    }
+    let source = persistence::save_path();
+    let world =
+        persistence::load(&source)?.ok_or_else(|| format!("no village at {}", source.display()))?;
+    persistence::save(&world, destination)?;
+    println!("Exported turn {} to {}", world.turn, destination.display());
+    Ok(())
+}
+
 fn main() {
     let args = Args::parse();
+    if let Some(destination) = &args.export_save {
+        if let Err(error) = export_save(destination) {
+            eprintln!("save export failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let [population, buildings] = args.grow_until.as_slice() {
+        if let Err(error) = grow_until(&args, *population, *buildings) {
+            eprintln!("growth run failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -121,7 +217,7 @@ fn main() {
             (
                 w.turn,
                 w.seed,
-                w.living().count(),
+                w.population(),
                 w.season().id().to_owned(),
                 w.weather_kind.id().to_owned(),
             )
@@ -212,7 +308,7 @@ fn main() {
 
     if args.headless {
         println!("headless society on http://127.0.0.1:{port}");
-        println!("  GET  /state  /agent/:name  /events  /log  /health  /diagnostics  /verify");
+        println!("  GET  /state  /agent/:name  /wards  /residents/:id  /events  /log  /health  /diagnostics  /verify");
         println!("  POST /turn  /reset  /inject  /halt");
         rt.block_on(async {
             tokio::signal::ctrl_c().await.ok();

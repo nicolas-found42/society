@@ -9,11 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::{shortlist, SocialAct, Verb, NOVELTY_WINDOW};
+use crate::action::{SocialAct, Verb};
 use crate::catalog::{self, Category, Need, SPEECH_MENU};
 use crate::profession;
 use crate::rng::Rng;
-use crate::world::{Agent, Kinship, Mood, Place, Season, World};
+use crate::world::{Agent, Kinship, Mood, Place, Season, WeatherKind, World};
 
 /// The dilemma margin, kept from the measured spec constants.
 pub const DILEMMA_MARGIN: f32 = 0.12;
@@ -28,6 +28,12 @@ pub const SURVIVAL_THIRST: u8 = 2;
 pub const SURVIVAL_WARMTH: u8 = 1;
 /// A grudge at or above this against someone present is obligation (tier 1).
 pub const OBLIGATION_GRUDGE: f32 = 1.5;
+/// The grudge that makes a villager raise their voice.
+///
+/// Low enough that one slight is worth answering, below the tier's threshold
+/// on purpose, because a grievance should be able to speak long before it
+/// takes someone over.
+pub const GRUDGE_PULL: f32 = 0.6;
 /// An unkept promise older than this many turns multiplies the lie rate.
 pub const PROMISE_OVERDUE_TURNS: u64 = 7;
 
@@ -76,11 +82,12 @@ pub struct Rejected {
     pub reason: String,
 }
 
-/// One candidate's score and the term contributions behind it.
-type Scored = (String, f32, Vec<(&'static str, f32)>);
-
-/// One scored candidate by reference, for runner-up selection.
-type ScoredRef<'a> = &'a Scored;
+/// Candidate index, raw total, and unrounded contributions in term order.
+struct Score {
+    candidate: usize,
+    total: f32,
+    contributions: [f32; TERMS.len()],
+}
 
 /// One candidate the policy scores: an (action, act) pair. A dedicated action
 /// fixes its act; a `speak` action carries one candidate per speech-menu act.
@@ -145,79 +152,89 @@ pub(crate) struct Term {
     pub name: &'static str,
     pub weight: f32,
     /// `true` when a higher raw score must *raise* the weighted score.
-    pub f: fn(&World, &Agent, &Candidate) -> f32,
+    feature: Feature,
 }
 
-/// The thirteen pinned terms (spec: "Feature-term weights"). The weights are
+enum Feature {
+    State(fn(&World, &Agent, &Candidate) -> f32),
+    Novelty,
+}
+
+/// The pinned terms (spec: "Feature-term weights"). The weights are
 /// the first cut; a revision is a design change reported with its A/B result.
 /// `shelter_pull` (ticket #24) rewards prayer, rest and the walk home: it sits
 /// at the need level beside `social_need` and below trade, and a move scores
 /// below need, so a move wins only when no need presses.
-pub(crate) const TERMS: [Term; 13] = [
+pub(crate) const TERMS: [Term; 14] = [
     Term {
         name: "profession_ready",
         weight: 3.0,
-        f: term_profession_ready,
+        feature: Feature::State(term_profession_ready),
+    },
+    Term {
+        name: "construction",
+        weight: 3.6,
+        feature: Feature::State(term_construction),
     },
     Term {
         name: "promise_pull",
         weight: 2.5,
-        f: term_promise_pull,
+        feature: Feature::State(term_promise_pull),
     },
     Term {
         name: "social_need",
         weight: 2.2,
-        f: term_social_need,
+        feature: Feature::State(term_social_need),
     },
     Term {
         name: "grudge_pull",
         weight: 2.0,
-        f: term_grudge_pull,
+        feature: Feature::State(term_grudge_pull),
     },
     Term {
         name: "kinship_pull",
         weight: 1.8,
-        f: term_kinship_pull,
+        feature: Feature::State(term_kinship_pull),
     },
     Term {
         name: "role_duty",
         weight: 1.6,
-        f: term_role_duty,
+        feature: Feature::State(term_role_duty),
     },
     Term {
         name: "place_need",
         weight: 1.4,
-        f: term_place_need,
+        feature: Feature::State(term_place_need),
     },
     Term {
         name: "trust_pull",
         weight: 1.2,
-        f: term_trust_pull,
+        feature: Feature::State(term_trust_pull),
     },
     Term {
         name: "mood_pull",
         weight: 1.0,
-        f: term_mood_pull,
+        feature: Feature::State(term_mood_pull),
     },
     Term {
         name: "shelter_pull",
         weight: 2.2,
-        f: term_shelter_pull,
+        feature: Feature::State(term_shelter_pull),
     },
     Term {
         name: "novelty",
         weight: 0.8,
-        f: term_novelty,
+        feature: Feature::Novelty,
     },
     Term {
         name: "energy_cost",
         weight: 0.5,
-        f: term_energy_cost,
+        feature: Feature::State(term_energy_cost),
     },
     Term {
         name: "ownership",
         weight: 0.4,
-        f: term_ownership,
+        feature: Feature::State(term_ownership),
     },
 ];
 
@@ -230,6 +247,7 @@ const fn is_workish(c: &Candidate) -> bool {
             | Verb::Craft
             | Verb::Forage
             | Verb::Repair
+            | Verb::Build
             | Verb::Take
             | Verb::DrawWater
             | Verb::Trade
@@ -373,16 +391,13 @@ fn gift_lands(w: &World, a: &Agent, c: &Candidate, others: &[String]) -> bool {
 /// A grudge of 1.5 or more against someone present raises the accusation, and
 /// raises the other acts aimed at that villager.
 fn term_grudge_pull(w: &World, a: &Agent, c: &Candidate) -> f32 {
-    if !a.relations.iter().any(|r| r.grudge >= OBLIGATION_GRUDGE) {
+    if !a.relations.iter().any(|r| r.grudge >= GRUDGE_PULL) {
         return 0.0;
     }
     let grudged = w
         .present(a.place, &a.name)
         .into_iter()
-        .filter(|n| {
-            a.relation_with(n)
-                .is_some_and(|r| r.grudge >= OBLIGATION_GRUDGE)
-        })
+        .filter(|n| a.relation_with(n).is_some_and(|r| r.grudge >= GRUDGE_PULL))
         .collect::<Vec<_>>();
     if grudged.is_empty() {
         return 0.0;
@@ -441,6 +456,19 @@ fn term_role_duty(_w: &World, a: &Agent, c: &Candidate) -> f32 {
     match meta.role_affinity {
         Some(role) if role == a.role => 1.0,
         _ => 0.0,
+    }
+}
+
+fn term_construction(w: &World, a: &Agent, c: &Candidate) -> f32 {
+    if c.verb == Verb::Build {
+        1.0
+    } else if c.verb == Verb::Move
+        && c.place
+            .is_some_and(|p| Some(p) == crate::building::next_step(w, a))
+    {
+        0.70
+    } else {
+        0.0
     }
 }
 
@@ -585,6 +613,24 @@ fn term_shelter_pull(w: &World, a: &Agent, c: &Candidate) -> f32 {
         if a.energy <= 5 && home && stores && move_seeks_hut(a, c) {
             return 0.45;
         }
+        // Weather moves the village (open item): frost and storm drive people
+        // to the hut hearth; drought and heat drive them to the well.
+        if home && stores {
+            let frosty = matches!(
+                w.weather_kind,
+                WeatherKind::Frost | WeatherKind::Storm | WeatherKind::Fog
+            );
+            let dry = matches!(
+                w.weather_kind,
+                WeatherKind::Drought | WeatherKind::BountifulSun
+            );
+            if frosty && move_seeks_hut(a, c) {
+                return 0.4;
+            }
+            if dry && move_seeks_water(w, a, c) {
+                return 0.4;
+            }
+        }
     }
     0.0
 }
@@ -629,22 +675,6 @@ const fn move_seeks_hut(a: &Agent, c: &Candidate) -> bool {
         return false;
     };
     dest.ring_distance(Place::Hut) < a.place.ring_distance(Place::Hut)
-}
-
-/// Not taken in the last three turns (the novelty window).
-fn term_novelty(w: &World, a: &Agent, c: &Candidate) -> f32 {
-    let min_turn = w.turn.saturating_sub(NOVELTY_WINDOW);
-    #[allow(
-        clippy::suspicious_operation_groupings,
-        reason = "an event's actor against the villager's name is the intended join"
-    )]
-    let recent = w
-        .events
-        .iter()
-        .rev()
-        .take_while(|e| e.turn >= min_turn)
-        .any(|e| e.actor == a.name && e.action == c.action);
-    f32::from(!recent)
 }
 
 /// Cheaper actions when tired; the value is the energy kept.
@@ -795,12 +825,6 @@ pub(crate) fn most_trusted_present(w: &World, a: &Agent) -> Option<String> {
 
 // ---- The candidate set ----------------------------------------------------
 
-/// `go:<place>` and plain ids resolve to their verb; `speak` resolves
-/// directly.
-fn verb_of(action: &str, from: Place) -> Verb {
-    crate::action::Intent::parse(action, from).map_or(Verb::Move, |i| i.verb)
-}
-
 // ---- The tiers -------------------------------------------------------------
 
 /// Survival: hunger with no carried food, thirst with no carried water, any
@@ -933,23 +957,33 @@ pub(crate) fn threatened_this_turn(w: &World, a: &Agent) -> bool {
         .any(|e| {
             e.turn == w.turn
                 && e.place == a.place
-                && e.actor != a.name
-                && e.social.as_deref() == Some("threat")
+                && e.actor.as_str() != a.name
+                && e.social.map(crate::HistoryText::as_str) == Some("threat")
         })
 }
 
 // ---- The distribution ------------------------------------------------------
 
 /// Softmax over the scores at the pinned temperature, in candidate order.
-fn distribution(scores: &[(String, f32)]) -> Vec<(String, f32)> {
+fn distribution(scores: &[Score]) -> Vec<f32> {
     let t = POLICY_TEMPERATURE.max(1e-6);
-    let max = scores.iter().map(|(_, s)| *s).fold(f32::MIN, f32::max);
-    let exps: Vec<(String, f32)> = scores
-        .iter()
-        .map(|(k, s)| (k.clone(), ((s - max) / t).exp()))
-        .collect();
-    let sum: f32 = exps.iter().map(|(_, e)| *e).sum();
-    exps.into_iter().map(|(k, e)| (k, e / sum)).collect()
+    let max = scores.iter().map(|s| s.total).fold(f32::MIN, f32::max);
+    let mut probabilities: Vec<f32> = scores.iter().map(|s| ((s.total - max) / t).exp()).collect();
+    let sum: f32 = probabilities.iter().sum();
+    for probability in &mut probabilities {
+        *probability /= sum;
+    }
+    probabilities
+}
+
+fn first_max(scores: impl Iterator<Item = f32>) -> usize {
+    let mut best = (0, f32::NEG_INFINITY);
+    for (index, score) in scores.enumerate() {
+        if score > best.1 {
+            best = (index, score);
+        }
+    }
+    best.0
 }
 
 /// Decide without applying or settling. The turn function and the parity
@@ -971,40 +1005,29 @@ pub fn decide(w: &World, name: &str) -> Option<Decision> {
 
     // The candidate set: the shortlist expanded into (action, act) pairs. An
     // empty shortlist falls back to the full legal set.
-    let menu: Vec<String> = {
-        let short = shortlist(w, a);
-        if short.is_empty() {
-            crate::action::affordances(w, a)
+    let (recent_three, recent_two) = crate::action::recent_actions(w, name);
+    let menu = crate::action::shortlist_with_history(w, a, &recent_three, &recent_two);
+    let mut pool = Vec::with_capacity(menu.len() + SPEECH_MENU.len() - 1);
+    for action in menu {
+        if action == "speak" {
+            pool.extend(SPEECH_MENU.into_iter().map(|act| Candidate {
+                action: action.clone(),
+                verb: Verb::Speak,
+                place: None,
+                act,
+            }));
         } else {
-            short
+            let act = catalog::act_for(&action, SocialAct::None);
+            let intent = crate::action::Intent::parse(&action, a.place);
+            let (verb, place) = intent.map_or((Verb::Move, None), |i| (i.verb, i.place));
+            pool.push(Candidate {
+                action,
+                verb,
+                place,
+                act,
+            });
         }
-    };
-    let pool: Vec<Candidate> = menu
-        .iter()
-        .flat_map(|action| {
-            let verb = verb_of(action, a.place);
-            if action == "speak" {
-                SPEECH_MENU
-                    .iter()
-                    .map(|act| Candidate {
-                        action: action.clone(),
-                        verb,
-                        place: None,
-                        act: *act,
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                let act = catalog::act_for(action, SocialAct::None);
-                let place = crate::action::Intent::parse(action, a.place).and_then(|i| i.place);
-                vec![Candidate {
-                    action: action.clone(),
-                    verb,
-                    place,
-                    act,
-                }]
-            }
-        })
-        .collect();
+    }
     if pool.is_empty() {
         return None;
     }
@@ -1016,16 +1039,19 @@ pub fn decide(w: &World, name: &str) -> Option<Decision> {
     // even when the shelf is a turn away.
     let survival = is_survival(w, a);
     let obligation = obligation_against(w, a);
-    let tiered: Option<Vec<Candidate>> = if survival {
-        let served: Vec<Candidate> = pool
-            .iter()
-            .filter(|c| serves_survival(w, a, c))
-            .cloned()
-            .collect();
-        if served.is_empty() {
-            Some(
+    let mut tier = Vec::new();
+    if survival {
+        tier.extend(
+            pool.iter()
+                .enumerate()
+                .filter(|(_, c)| serves_survival(w, a, c))
+                .map(|(i, _)| i),
+        );
+        if tier.is_empty() {
+            tier.extend(
                 pool.iter()
-                    .filter(|c| {
+                    .enumerate()
+                    .filter(|(_, c)| {
                         c.verb == Verb::Move
                             && ((a.hunger >= SURVIVAL_HUNGER
                                 && a.food == 0
@@ -1034,94 +1060,75 @@ pub fn decide(w: &World, name: &str) -> Option<Decision> {
                                     && a.water == 0
                                     && move_seeks_water(w, a, c)))
                     })
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            Some(served)
+                    .map(|(i, _)| i),
+            );
         }
     } else if obligation {
-        Some(
+        tier.extend(
             pool.iter()
-                .filter(|c| serves_obligation(w, a, c))
-                .cloned()
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let hard_tier = tiered.as_ref().filter(|t| !t.is_empty());
-    let scope: Vec<Candidate> = hard_tier.cloned().unwrap_or_else(|| pool.clone());
-    let hard = hard_tier.is_some();
-
-    // Score every term for every candidate in scope. Contributions are
-    // weight x raw, and the factor list for the chosen candidate keeps the
-    // spec's six-to-twelve shape.
-    let mut scored: Vec<Scored> = Vec::with_capacity(scope.len());
-    for c in &scope {
-        let mut total = 0.0;
-        let mut factors = Vec::with_capacity(TERMS.len());
-        for term in &TERMS {
-            let contribution = term.weight * (term.f)(w, a, c);
-            total += contribution;
-            factors.push((term.name, (contribution * 100.0).round() / 100.0));
-        }
-        scored.push((c.key(), total, factors));
+                .enumerate()
+                .filter(|(_, c)| serves_obligation(w, a, c))
+                .map(|(i, _)| i),
+        );
+    }
+    let hard = !tier.is_empty();
+    if !hard {
+        tier.extend(0..pool.len());
     }
 
-    // Pick. Hard tiers take the top score outright; tier 2 goes through the
-    // distribution so confidence and the dilemma are real numbers.
-    let (chosen_key, confidence, dilemma) = if hard {
-        let mut best = 0_usize;
-        for i in 1..scored.len() {
-            if scored[i].1 > scored[best].1 {
-                best = i;
-            }
-        }
-        (scored[best].0.clone(), 1.0, None)
+    let mut scored: Vec<Score> = Vec::with_capacity(tier.len());
+    for candidate in tier {
+        let c = &pool[candidate];
+        let mut total = 0.0;
+        let contributions = TERMS.each_ref().map(|term| {
+            let raw = match term.feature {
+                Feature::State(f) => f(w, a, c),
+                Feature::Novelty => f32::from(!recent_three.contains(&c.action.as_str())),
+            };
+            let contribution = term.weight * raw;
+            total += contribution;
+            contribution
+        });
+        scored.push(Score {
+            candidate,
+            total,
+            contributions,
+        });
+    }
+
+    // Keep the first candidate on a tie, including ties after normalization.
+    let (best, confidence, dilemma) = if hard {
+        (first_max(scored.iter().map(|s| s.total)), 1.0, None)
     } else {
-        let dist = distribution(
-            &scored
-                .iter()
-                .map(|(k, s, _)| (k.clone(), *s))
-                .collect::<Vec<_>>(),
-        );
-        let mut best = 0_usize;
-        for i in 1..dist.len() {
-            // Strictly greater: ties keep the earlier (shortlist-order) pair.
-            if dist[i].1 > dist[best].1 {
-                best = i;
-            }
-        }
-        let (win_key, win_p) = dist[best].clone();
+        let dist = distribution(&scored);
+        let best = first_max(dist.iter().copied());
+        let win = dist[best];
         let runner = dist
             .iter()
+            .copied()
             .enumerate()
             .filter(|(i, _)| *i != best)
-            .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
-            .map(|(_, (k, p))| (k.clone(), *p));
-        let dilemma = runner.and_then(|(alt_key, alt_p)| {
-            (win_p - alt_p <= DILEMMA_MARGIN && alt_p >= DILEMMA_RUNNERUP_MASS).then(|| Dilemma {
-                chosen: win_key.clone(),
-                alternative: alt_key,
-                chosen_prob: (win_p * 100.0).round() / 100.0,
-                alternative_prob: (alt_p * 100.0).round() / 100.0,
-            })
+            .max_by(|(_, a), (_, b)| a.total_cmp(b));
+        let dilemma = runner.and_then(|(alt, probability)| {
+            (win - probability <= DILEMMA_MARGIN && probability >= DILEMMA_RUNNERUP_MASS).then(
+                || Dilemma {
+                    chosen: pool[scored[best].candidate].key(),
+                    alternative: pool[scored[alt].candidate].key(),
+                    chosen_prob: crate::round2(win),
+                    alternative_prob: crate::round2(probability),
+                },
+            )
         });
-        (win_key, (win_p * 100.0).round() / 100.0, dilemma)
+        (best, crate::round2(win), dilemma)
     };
 
-    let mut chosen = scope
+    let chosen_idx = scored[best].candidate;
+    let chosen = &pool[chosen_idx];
+    let factors = TERMS
         .iter()
-        .find(|c| c.key() == chosen_key)
-        .cloned()
-        .unwrap_or_else(|| scope[0].clone());
-    let factors = scored
-        .iter()
-        .find(|(k, _, _)| *k == chosen_key)
-        .map(|(_, _, f)| f.clone())
-        .unwrap_or_default();
-    chosen.place = crate::action::Intent::parse(&chosen.action, a.place).and_then(|i| i.place);
+        .zip(scored[best].contributions)
+        .map(|(term, contribution)| (term.name, crate::round2(contribution)))
+        .collect();
 
     // The act binds the addressee. Give, help, heal and console work on a
     // person; the other acts address one when their act is social.
@@ -1130,7 +1137,7 @@ pub fn decide(w: &World, name: &str) -> Option<Decision> {
         Verb::Give | Verb::Help | Verb::Console | Verb::Heal
     ) || catalog::act_for(&chosen.action, chosen.act) != SocialAct::None;
     let addressee = if personward {
-        addressee_of(w, a, &chosen)
+        addressee_of(w, a, chosen)
     } else {
         None
     };
@@ -1140,41 +1147,36 @@ pub fn decide(w: &World, name: &str) -> Option<Decision> {
     // outscored runners-up. Bounded at three for the record.
     let mut rejected: Vec<Rejected> = Vec::with_capacity(3);
     if hard {
-        for c in pool
-            .iter()
-            .filter(|c| !scope.iter().any(|s| s.key() == c.key()))
-        {
-            if rejected.len() >= 3 {
-                break;
+        for (index, c) in pool.iter().enumerate() {
+            if !scored.iter().any(|s| s.candidate == index) {
+                rejected.push(Rejected {
+                    candidate: c.key(),
+                    score: None,
+                    reason: "tier".to_owned(),
+                });
+                if rejected.len() == 3 {
+                    break;
+                }
             }
-            rejected.push(Rejected {
-                candidate: c.key(),
-                score: None,
-                reason: "tier".to_owned(),
-            });
         }
     }
-    {
-        let mut runners: Vec<ScoredRef<'_>> =
-            scored.iter().filter(|(k, _, _)| *k != chosen_key).collect();
-        runners.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (k, s, _) in runners {
-            if rejected.len() >= 3 {
-                break;
-            }
-            if rejected.iter().any(|r| r.candidate == *k) {
-                continue;
-            }
+    if rejected.len() < 3 {
+        scored.sort_by(|a, b| b.total.total_cmp(&a.total));
+        for score in scored
+            .iter()
+            .filter(|s| s.candidate != chosen_idx)
+            .take(3 - rejected.len())
+        {
             rejected.push(Rejected {
-                candidate: k.clone(),
-                score: Some((s * 100.0).round() / 100.0),
+                candidate: pool[score.candidate].key(),
+                score: Some(crate::round2(score.total)),
                 reason: "outscored".to_owned(),
             });
         }
     }
 
     let mut decision = Decision {
-        action: chosen.action,
+        action: chosen.action.clone(),
         verb: chosen.verb,
         place: chosen.place,
         act: chosen.act,

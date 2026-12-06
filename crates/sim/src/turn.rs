@@ -179,7 +179,7 @@ pub fn step(w: &mut World) -> Result<TurnRecord, String> {
         return Err(reason);
     }
     let names: Vec<String> = w.living().map(|a| a.name.clone()).collect();
-    if names.is_empty() {
+    if names.is_empty() && w.town.living() == 0 {
         w.halt("every villager is dead");
         return Err("every villager is dead".into());
     }
@@ -279,7 +279,7 @@ pub fn step(w: &mut World) -> Result<TurnRecord, String> {
         .take_while(|e| e.turn >= turn)
         .filter(|e| e.turn == turn && e.kind == EventKind::Birth)
         .map(|e| BirthRecord {
-            child: e.actor.clone(),
+            child: e.actor.to_string(),
             parents: e
                 .text
                 .split(" born to ")
@@ -291,7 +291,7 @@ pub fn step(w: &mut World) -> Result<TurnRecord, String> {
                         .collect()
                 })
                 .unwrap_or_default(),
-            generation: w.agent(&e.actor).map_or(0, |a| a.generation),
+            generation: w.agent(e.actor).map_or(0, |a| a.generation),
             place: e.place.id().to_owned(),
         })
         .collect();
