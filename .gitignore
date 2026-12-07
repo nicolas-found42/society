@@ -1,0 +1,7 @@
+/target
+.DS_Store
+repro_*.bin
+*.repro.bin
+telemetry_out/
+*.png
+!docs/**/*.png

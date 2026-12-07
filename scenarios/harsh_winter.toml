@@ -1,0 +1,14 @@
+schema_version = 1
+seed = 13
+climate = "harsh_winter"
+start_day_of_year = 140
+start_kit = "nothing"
+starting_females = 6
+fine_grid_size = 64
+patch_size_m = 16.0
+
+[harshness]
+predator_density = 1.3
+disease_strength = 1.1
+resource_richness = 0.85
+inbreeding_harm = true

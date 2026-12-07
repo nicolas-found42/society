@@ -1,0 +1,14 @@
+schema_version = 1
+seed = 1
+climate = "mild"
+start_day_of_year = 110
+start_kit = "nothing"
+starting_females = 6
+fine_grid_size = 64
+patch_size_m = 16.0
+
+[harshness]
+predator_density = 1.0
+disease_strength = 1.0
+resource_richness = 1.0
+inbreeding_harm = true

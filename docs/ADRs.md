@@ -1,0 +1,25 @@
+# Architecture Decision Records (ADRs) — Twelve Humans
+
+This document resolves Open Questions OQ-01 through OQ-19 from `docs/plan/PRD.md`, choosing maximum simulation depth while upholding all five Design Pillars.
+
+| ID | Decision | Rationale |
+| :-- | :-- | :-- |
+| **OQ-01** | Working title "Twelve Humans", crate prefix `th-`, binaries `twelve-humans-cli` and `twelve-humans-viewer`. | Clean workspace naming without prematurely locking a public brand. |
+| **OQ-02** | Pillar priority confirmed: (1) Emergence from primitives, (2) Zero intervention & zero leaked knowledge, (3) Conservation & determinism, (4) Observer legibility, (5) Long-horizon speed. | Prevents any shortcut or convenience from undermining first-principles emergence. |
+| **OQ-03** | Reference machine verified via `sysctl`: **Apple M5 Pro, 18 CPU cores, 48 GB RAM (51.5 GB), arm64, macOS 27.0.1**. | Measured directly on host hardware. |
+| **OQ-04** | Target ≥ 1 simulated year per real minute for a small group in headless mode; measured at Milestone 0 in `docs/BENCHMARKS.md`. | Sets concrete engineering target without compromising physics. |
+| **OQ-05** | Detail levels fixed before run from scenario/config and saved with seed; fine-region waking driven solely by deterministic world state (human presence). | Preserves strict INV-04 bit-identical determinism. |
+| **OQ-06** | World positions use strict IEEE-754 `f64` (meters) with `f64::total_cmp`; local part geometry/properties use `f32` with `f32::total_cmp`. | Avoids precision loss at planetary scale while matching spec structs. |
+| **OQ-07** | Per-material condition rates (`hygroscopic_rate`, `decay_rate`, `corrosion_rate`, `char_rate`) defined for all 200 materials, physically derived from `bio_utility`, `rx_polarity`, `thermal_ceiling_k`, `hardness_mohs`, and group. | One unified physical condition rule for rot, mould, rust, drying, and cooking. |
+| **OQ-08** | All 200 CSV rows are loaded and validated; the 10 fold-in candidates (water phases/foulness, cooked meat, hardened steel, doped Si/GaAs) are also dynamically modeled via per-object state (`moisture`, `microbe_load`, `temp_history`, `chem_change`, `crystallinity`, `dopant_rx`). | Full compatibility with the 200-material table plus continuous state depth. |
+| **OQ-09** | Starting ecology: 8 plant species, 7 animal species (with heritable traits including `docility` for emergent taming and `yield`/`frost_tolerance` for farming), and 5 germ species (waterborne, spoilage, wound, respiratory, parasitic). | Rich first-principles survival, sickness, farming, and domestication. |
+| **OQ-10** | Default climate: mild temperate (42°N, mean 287 K, seasonal swing ±14 K). Default drop season: Late Spring (day 110). Optional `SmallCache` contains 5 physical assemblies (flint flake, hardwood branch, bast cord, raw hide, soapstone bowl) with zero leaked knowledge. | Realistic survival challenge with winter pressure and zero scripted hints. |
+| **OQ-11** | `SocialMemory` is a fixed 64-slot array per human (`SocialRelation`: kinship, familiarity, trust, favors_owed, grievance, last_seen_tick), zero heap allocation, LRU eviction of lowest-salience non-kin. | Enables kinship care, exchange, teaching, and conflict purely from individual memory. |
+| **OQ-12** | Constants restated in simulated time: INV-02 energy tolerance `max(100.0 J, 1e-4 * total_energy)`; checkpoint & telemetry sample interval `86,400 s` (1 sim day); stall window `180 sim days`; stall threshold `v_F < 0.002`; INV-01/02 checked every 60 s; INV-05 checked every 240 s. | Scales cleanly with variable time-stepping. |
+| **OQ-13** | "People" (`living_agents`, `births_cum`, `deaths_by_cause`) confirmed as the 6th capability axis. | Matches `WorldEnvelopeSample` in `test_spec.md`. |
+| **OQ-14** | v1 exit: ≥ 10% and < 100% of 30 bare-hands mild seeds reach all 5 v1 milestones over ≥ 1 generation. M2–M7: verified emergence across multi-seed sweeps and dedicated physical scenario tests. | Objective, non-scripted verification. |
+| **OQ-15** | Coarse planet grid: 64 × 32 patches (~625 km); Fine active region: 64 × 64 patches at 16 m × 16 m with 5 vertical layers (`-2` deep ore, `-1` subsoil, `0` surface, `+1` interior/air, `+2` canopy/roof). | Fast planetary context with detailed local physics. |
+| **OQ-16** | Scenario files use versioned TOML (`schema_version = 1`) with `#[serde(deny_unknown_fields)]`. | Human-readable, strict schema validation. |
+| **OQ-17** | All 21 physical operators implemented (7 Mechanical, 4 Thermal, 5 Chemical, 5 Electromagnetic). | Full path from stone flaking to smelting, batteries, semiconductors, and radio/fiber. |
+| **OQ-18** | Event-driven thinking with ceiling of 4 Hz simulated time, triggered on plan completion, drive threshold, surprise, or event wake. | Enables multi-decade runs at year-per-minute speed. |
+| **OQ-19** | All 200 materials explicitly classified as raw (~55 naturally occurring) vs made (~145 synthesized) in `th-materials`. | Enforces that made materials never spawn at world creation. |
