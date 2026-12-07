@@ -3698,6 +3698,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "society-web"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "society-sim",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

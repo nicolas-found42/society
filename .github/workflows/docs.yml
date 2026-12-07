@@ -1,4 +1,4 @@
-name: Deploy documentation
+name: Deploy Society site
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
           fetch-depth: 0
       - name: Build Society
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           cargo +stable build --locked -p society
       - name: Check documentation
         env:
@@ -36,10 +36,25 @@ jobs:
           else
             python3 scripts/check_docs.py --binary target/debug/society
           fi
+      - name: Install wasm-bindgen CLI
+        run: |
+          # Match the wasm-bindgen version in Cargo.lock.
+          archive=wasm-bindgen-0.2.129-aarch64-apple-darwin.tar.gz
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.129/$archive" -o "$archive"
+          printf '%s  %s\n' 81d4a23d56b3c3eb8187658329116d50e0b228a93b343825fb71f70179051cd1 "$archive" | shasum -a 256 --check
+          mkdir wasm-bindgen-bin
+          tar -xzf "$archive" -C wasm-bindgen-bin --strip-components 1
+          printf '%s\n' "$RUNNER_TEMP/wasm-bindgen-bin" >> "$GITHUB_PATH"
+      - name: Assemble documentation and the browser game
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: scripts/build_pages.sh "$RUNNER_TEMP/society-site"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
-          path: docs
+          path: ${{ runner.temp }}/society-site
 
   deploy:
     if: github.ref == 'refs/heads/main'

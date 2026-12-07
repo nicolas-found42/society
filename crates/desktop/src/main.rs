@@ -270,9 +270,8 @@ fn main() {
             let mut completed = 0_usize;
             for i in 0..n {
                 let started = st.start_step(&w, "warmup");
-                match society_sim::turn::step(&mut w) {
-                    Ok(rec) => {
-                        let civic_notes = window::apply_village_systems(&mut w);
+                match society_sim::observer::step(&mut w) {
+                    Ok((rec, civic_notes)) => {
                         let (committed, agents) = (rec.turn, rec.agents.len());
                         completed += 1;
                         let saved = st.commit_turn(&w, &rec, "warmup", started).await;

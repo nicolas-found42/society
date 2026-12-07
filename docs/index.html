@@ -21,6 +21,7 @@
         <ul>
           <li><a href="#quick-start">Quick start</a>
             <ul>
+              <li><a href="#quick-web">Browser game</a></li>
               <li><a href="#quick-desktop">Desktop observer</a></li>
               <li><a href="#quick-api">Headless API</a></li>
               <li><a href="#quick-batch">Growth batch</a></li>
@@ -62,10 +63,15 @@
       <div class="intro">
         <h1>Society</h1>
         <p>A village simulation with individual decisions, growing wards, and a local API you can use to see how each turn unfolded.</p>
+        <a class="play-link" href="play/">Play in your browser</a>
       </div>
 
       <section data-section="quick">
         <h2 id="quick-start">Quick start</h2>
+
+        <h3 id="quick-web">Play in your browser</h3>
+        <p><a href="play/">Open the game</a>, then select <strong>1 turn</strong> to watch the first decisions or <strong>Simulate</strong> for continuous play. Use the World view to select a landmark or villager. Providence applies the same interventions available in the desktop observer.</p>
+        <p>The browser runs the Rust simulation through WebAssembly and keeps a separate village in this browser's storage. Your village resumes here when you return. If browser storage is unavailable, the game reports it and runs for the current tab.</p>
 
         <h3 id="quick-desktop">Open the desktop observer</h3>
         <p>Install <a href="https://rustup.rs/">stable Rust</a> and Git, then run these commands from a terminal. The app opens a paused <a href="#observer">observer</a>. Click <strong>1 Turn</strong> to advance once or <strong>Simulate</strong> to start playback. See <a href="#--paused"><code>--paused</code></a> for startup behavior.</p>

@@ -59,6 +59,7 @@
 /#quick-batch
 /#quick-desktop
 /#quick-start
+/#quick-web
 /#reference
 /#saves
 /#session_id
@@ -68,4 +69,5 @@
 /#turns
 /#until_time
 /#wards
+/play/
 /#world_id

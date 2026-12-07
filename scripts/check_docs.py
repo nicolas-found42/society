@@ -116,7 +116,9 @@ def public_surface(binary):
 
 def check_links(docs, surface, previous_urls):
     manifest = set((SITE / "urls.txt").read_text().splitlines())
-    published = {"/"} | {f"/#{anchor}" for anchor in docs.ids}
+    pages = {"/" + str(page.parent.relative_to(SITE)) + "/"
+             for page in SITE.rglob("index.html") if page.parent != SITE}
+    published = {"/"} | pages | {f"/#{anchor}" for anchor in docs.ids}
     require(manifest == published,
             f"Update docs/urls.txt. Add {sorted(published - manifest)}, restore {sorted(manifest - published)}")
     if previous_urls:

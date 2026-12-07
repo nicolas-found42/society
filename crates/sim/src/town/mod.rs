@@ -113,9 +113,9 @@ pub struct Census {
     pub departures: u64,
 }
 
-#[expect(
+#[allow(
     clippy::trivially_copy_pass_by_ref,
-    reason = "Serde passes field predicates a shared reference"
+    reason = "Serde passes predicates a reference, and Clippy varies by target ABI"
 )]
 const fn zero(value: &u64) -> bool {
     *value == 0

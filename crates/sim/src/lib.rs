@@ -27,6 +27,7 @@ mod grammar_second;
 mod history;
 mod history_text;
 mod memory;
+pub mod observer;
 mod policy;
 mod profession;
 mod rng;

@@ -2,6 +2,8 @@
 
 **A village that lives on its own, in code.**
 
+[Play Society in your browser](https://nicolas-found42.github.io/society/play/).
+
 [Society documentation](https://nicolas-found42.github.io/society/) covers setup,
 the simulation model, troubleshooting, and the CLI and HTTP interfaces.
 
