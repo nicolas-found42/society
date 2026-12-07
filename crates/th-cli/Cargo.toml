@@ -1,0 +1,20 @@
+[package]
+name = "th-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "twelve-humans-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+th-core = { path = "../th-core" }
+th-materials = { path = "../th-materials" }
+th-objects = { path = "../th-objects" }
+th-sim = { path = "../th-sim" }
