@@ -1,0 +1,419 @@
+mod render;
+
+use clap::Parser;
+use eframe::egui;
+use render::{OverlayMode, patch_rgb, render_offscreen_png};
+use std::path::PathBuf;
+use th_core::{AgentId, AssemblyId, ScenarioConfig};
+use th_materials::MaterialTable;
+use th_objects::describe_assembly;
+use th_sim::{SaveFile, Simulation};
+
+#[derive(Parser)]
+#[command(name = "twelve-humans-viewer", about = "Detailed 2D observer viewer for Twelve Humans")]
+struct Args {
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    #[arg(long)]
+    scenario: Option<PathBuf>,
+    #[arg(long)]
+    load_save: Option<PathBuf>,
+    /// Render an offscreen reference PNG after running `--offscreen-days` and exit (PRD 11.1).
+    #[arg(long)]
+    render_offscreen: Option<PathBuf>,
+    #[arg(long, default_value_t = 10.0)]
+    offscreen_days: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorTab {
+    Person,
+    Object,
+    Patch,
+    CauseTracer,
+    HowFarReport,
+}
+
+struct ViewerApp {
+    sim: Simulation,
+    paused: bool,
+    steps_per_frame: usize,
+    overlay: OverlayMode,
+    layer: i8,
+    show_dev_names: bool,
+    auto_pause_firsts: bool,
+    auto_pause_stall: bool,
+    auto_pause_extinction: bool,
+    last_first_count: usize,
+    selected_agent: Option<AgentId>,
+    selected_assembly: Option<AssemblyId>,
+    selected_patch: (u16, u16),
+    tab: InspectorTab,
+    zoom: f32,
+    pan: egui::Vec2,
+    status_msg: String,
+}
+
+impl ViewerApp {
+    fn new(sim: Simulation) -> Self {
+        let first_agent = sim.humans.first().map(|h| h.id);
+        let first_asm = sim.assemblies.first().map(|a| a.instance_id);
+        let center = sim.region.size / 2;
+        Self {
+            sim,
+            paused: true,
+            steps_per_frame: 2,
+            overlay: OverlayMode::Terrain,
+            layer: 0,
+            show_dev_names: false,
+            auto_pause_firsts: true,
+            auto_pause_stall: true,
+            auto_pause_extinction: true,
+            last_first_count: 0,
+            selected_agent: first_agent,
+            selected_assembly: first_asm,
+            selected_patch: (center, center),
+            tab: InspectorTab::HowFarReport,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            status_msg: "Observer mode active — zero intervention enforced.".into(),
+        }
+    }
+
+    fn advance_steps(&mut self, n: usize) {
+        for _ in 0..n {
+            let res = self.sim.step();
+            if let Some(v) = res.violation {
+                self.paused = true;
+                self.status_msg = format!("Paused: invariant violation {v}");
+                break;
+            }
+            if self.auto_pause_extinction && self.sim.living_count() == 0 {
+                self.paused = true;
+                self.status_msg = "Auto-paused: last human died (extinction).".into();
+                break;
+            }
+            if self.auto_pause_stall && self.sim.stall_detector.stalled {
+                self.paused = true;
+                self.status_msg = format!("Auto-paused: stall detected ({:?}).", self.sim.stall_detector.diagnosis);
+                break;
+            }
+            let firsts = self.sim.causal_log.len();
+            if self.auto_pause_firsts && firsts > self.last_first_count {
+                self.last_first_count = firsts;
+                self.paused = true;
+                if let Some(ev) = self.sim.causal_log.last() {
+                    self.status_msg = format!("Auto-paused on event: {}", ev.summary);
+                }
+                break;
+            }
+        }
+    }
+}
+
+impl eframe::App for ViewerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.paused {
+            self.advance_steps(self.steps_per_frame);
+            ctx.request_repaint();
+        }
+
+        let table = MaterialTable::builtin().expect("builtin table");
+
+        // Top controls bar (PRD 8.4: pause, step, jump, speed, save, load, fork, auto-pause)
+        egui::TopBottomPanel::top("controls").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(if self.paused { "▶ Play" } else { "⏸ Pause" }).clicked() {
+                    self.paused = !self.paused;
+                }
+                if ui.button("Step").clicked() {
+                    self.paused = true;
+                    self.advance_steps(1);
+                }
+                if ui.button("+30d").clicked() {
+                    self.paused = true;
+                    let _ = self.sim.run_for_days(30.0, false);
+                }
+                if ui.button("+1yr").clicked() {
+                    self.paused = true;
+                    let _ = self.sim.run_for_days(365.0, false);
+                }
+                ui.add(egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed"));
+                ui.separator();
+                if ui.button("Save").clicked() {
+                    let path = format!("save_seed_{}_tick_{}.bin", self.sim.config.seed, self.sim.time.tick);
+                    match SaveFile::from_sim(&self.sim, None, None).save_to_path(std::path::Path::new(&path)) {
+                        Ok(()) => self.status_msg = format!("Saved snapshot to {path}"),
+                        Err(e) => self.status_msg = format!("Save failed: {e}"),
+                    }
+                }
+                if ui.button("Fork (+Curiosity)").clicked() {
+                    let mut c = self.sim.config.constants;
+                    c.curiosity_w_max *= 1.25;
+                    let save = SaveFile::from_sim(&self.sim, None, None)
+                        .fork_with_constants(c, "Viewer fork: +25% curiosity".into());
+                    self.sim = save.sim;
+                    self.status_msg = "Forked run with +25% curiosity_w_max.".into();
+                }
+                ui.separator();
+                ui.checkbox(&mut self.show_dev_names, "Dev names");
+                ui.checkbox(&mut self.auto_pause_firsts, "Auto-pause firsts");
+                ui.checkbox(&mut self.auto_pause_stall, "Stall");
+                ui.checkbox(&mut self.auto_pause_extinction, "Extinction");
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Day {:.1} (Yr {:.2}) | Tick {} | Living: {} | Births: {} | Max T: {:.0} K | Min Edge: {:.2} um | Max V: {:.1} V",
+                    self.sim.time.total_days(),
+                    self.sim.time.total_years(),
+                    self.sim.time.tick,
+                    self.sim.living_count(),
+                    self.sim.births_cum,
+                    self.sim.capabilities.max_controlled_temp_k,
+                    self.sim.capabilities.min_edge_radius_um,
+                    self.sim.capabilities.max_controlled_voltage_v,
+                ));
+            });
+        });
+
+        // Right inspector panel (PRD 8.3: all 5 tools)
+        egui::SidePanel::right("inspector").min_width(320.0).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.tab, InspectorTab::HowFarReport, "How Far");
+                ui.selectable_value(&mut self.tab, InspectorTab::Person, "Person");
+                ui.selectable_value(&mut self.tab, InspectorTab::Object, "Object");
+                ui.selectable_value(&mut self.tab, InspectorTab::Patch, "Patch");
+                ui.selectable_value(&mut self.tab, InspectorTab::CauseTracer, "Causes");
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                InspectorTab::HowFarReport => {
+                    ui.heading("How Far Did They Get");
+                    let c = &self.sim.capabilities;
+                    ui.label(format!("Living: {} | Births: {}", self.sim.living_count(), self.sim.births_cum));
+                    ui.label(format!("Deaths [S/D/T/I/W/H/A]: {:?}", self.sim.deaths_by_cause));
+                    ui.separator();
+                    ui.label(format!("Max Controlled Temp: {:.1} K", c.max_controlled_temp_k));
+                    ui.label(format!("Sharpest Made Edge: {:.2} um", c.min_edge_radius_um));
+                    ui.label(format!("Max Non-Muscle Power: {:.1} W", c.max_mechanical_power_w));
+                    ui.label(format!("Max Voltage / Current: {:.2} V / {:.2} A", c.max_controlled_voltage_v, c.max_controlled_current_a));
+                    ui.label(format!("Peak Switching Freq: {:.0} Hz", c.max_switching_freq_hz));
+                    ui.label(format!("Max Signal Range / Bitrate: {:.0} m / {:.0} bps", c.max_signal_range_m, c.max_channel_bitrate_bps));
+                    ui.label(format!("Cultivated Harvests: {} | Tamed Births: {}", self.sim.ecology.cultivated_harvests, self.sim.ecology.tamed_births));
+                    ui.separator();
+                    ui.heading("Physical Firsts (No Era Labels)");
+                    for ev in &self.sim.causal_log {
+                        ui.label(format!("t={}: {}", ev.tick, ev.summary));
+                    }
+                }
+                InspectorTab::Person => {
+                    ui.heading("Person Inspector");
+                    if let Some(aid) = self.selected_agent
+                        && let Some(h) = self.sim.humans.iter().find(|h| h.id == aid)
+                    {
+                        ui.label(format!("Agent #{} ({:?}) | Gen {} | Age {:.1} yr | Alive: {}", h.id.raw(), h.sex, h.generation, h.age_days / 365.0, h.alive));
+                        ui.label(format!("Energy: {:.0} kcal | Water: {:.2} L | Body T: {:.2} K", h.energy_kcal, h.water_liters, h.body_temp_k));
+                        ui.label(format!("Health: {:.2} | Injury: {:.2} | Illness: {:.2} | Surplus: {:.2}", h.health_0_1, h.injury_0_1, h.illness_load_0_1, h.drives.survival_surplus));
+                        ui.label(format!("Strategy: {:?} | Last Action: {:?}", h.mind.last_strategy, h.mind.last_action));
+                        ui.label(format!("Learned Rules: {} / 256 | Lexicon: {} words ({} shared)", h.mind.rule_bank.active_count(), h.mind.lexicon.entries.len(), h.mind.lexicon.shared_word_count()));
+                        ui.separator();
+                        ui.label("Sensory Precision (6 bare + 4 hidden):");
+                        ui.label(format!("{:.2?}", h.mind.senses.precision));
+                        ui.separator();
+                        ui.label("Known Words (villager speech):");
+                        for w in h.mind.lexicon.entries.iter().take(12) {
+                            ui.label(format!("  \"{}\" (agree {:.2}, uses {})", w.phonetic_str(), w.shared_agreement, w.usage_count));
+                        }
+                    }
+                }
+                InspectorTab::Object => {
+                    ui.heading("Object Inspector");
+                    if let Some(oid) = self.selected_assembly
+                        && let Some(a) = self.sim.assemblies.iter().find(|a| a.instance_id == oid)
+                    {
+                        ui.label(format!("Assembly #{} — {}", a.instance_id.raw(), describe_assembly(a, table)));
+                        ui.label(format!("Parts: {} | Joints: {} | Mass: {:.3} kg | Marks: {}", a.parts.len(), a.joints.len(), a.total_mass_kg(), a.marks.len()));
+                        if let Some(p) = a.primary_part() {
+                            if self.show_dev_names {
+                                ui.label(format!("[DEV] Primary material: {}", table.get(p.mix.primary_id()).dev_name));
+                            }
+                            ui.label(format!("Edge: {:.2} um | Temp: {:.1} K | Moisture: {:.2} | Microbes: {:.2} | Chem: {:.2}", p.geom.edge_radius_um, p.temp_k, p.moisture, p.microbe_load, p.chem_change));
+                        }
+                        if let Some(enc) = &a.enclosure {
+                            ui.label(format!("Enclosure: vol {:.2} m3, R={:.2}, shield={:.2}", enc.interior_vol_m3, enc.insulation_r, enc.rain_shield_0_1));
+                        }
+                        if let Some(cache) = &a.cache {
+                            ui.label(format!("Behavior Cache: {} ({:?})", cache.functional_tag, cache.status));
+                        }
+                    }
+                }
+                InspectorTab::Patch => {
+                    let (gx, gy) = self.selected_patch;
+                    let p = &self.sim.region.patches[self.sim.region.patch_index(gx, gy)];
+                    ui.heading(format!("Patch ({gx}, {gy})"));
+                    ui.label(format!("Elevation: {:.1} m | Temp: {:.1} K | Pressure: {:.0} Pa", p.ground.elevation_m, p.air.temp_k, p.air.pressure_pa));
+                    ui.label(format!("Humidity: {:.2} | Rain: {:.1} mm/h | Snow: {:.1} mm/h | Smoke: {:.2} kg", p.air.humidity_0_1, p.air.rain_mm_hr, p.air.snow_mm_hr, p.air.smoke_kg));
+                    ui.label(format!("Soil Moisture: {:.2} | Fertility: {:.2} | Water: {:.0} kg (foul {:.2})", p.ground.soil_moisture_0_1, p.ground.soil_fertility_0_1, p.ground.total_water_kg(), p.ground.water_foulness_0_1));
+                    ui.label(format!("Fire: {:.0} K (fuel {:.2} kg) | Airflow: {:.2} m/s | Enclosure R: {:.2}", p.active_fire_temp_k, p.active_fire_fuel_kg, p.forced_airflow_m_s, p.enclosure_insulation_r));
+                    if self.show_dev_names {
+                        ui.label(format!("[DEV] Surface: {} | Subsoil: {} | Deep Ore: {}", table.get(p.ground.surface_mat_id).dev_name, table.get(p.ground.subsoil_mat_id).dev_name, table.get(p.ground.deep_ore_mat_id).dev_name));
+                    }
+                }
+                InspectorTab::CauseTracer => {
+                    ui.heading("Cause Tracer & Flight Recorder");
+                    for ev in self.sim.flight_recorder.recent(40) {
+                        ui.label(format!("{ev:?}"));
+                    }
+                }
+            });
+        });
+
+        // Left overlay & layer selector
+        egui::SidePanel::left("overlays").min_width(180.0).show(ctx, |ui| {
+            ui.heading("Overlays");
+            for mode in OverlayMode::ALL {
+                ui.selectable_value(&mut self.overlay, mode, mode.label());
+            }
+            ui.separator();
+            ui.heading("Vertical Layer");
+            for (l, name) in [(-2, "-2 Deep Ore"), (-1, "-1 Subsoil"), (0, "0 Surface"), (1, "+1 Interior/Air"), (2, "+2 Canopy/Roof")] {
+                ui.selectable_value(&mut self.layer, l, name);
+            }
+            ui.separator();
+            ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
+            ui.label(&self.status_msg);
+        });
+
+        // Center 2D Map Canvas
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let avail = ui.available_size();
+            let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+            if response.dragged() {
+                self.pan += response.drag_delta();
+            }
+            let painter = ui.painter_at(rect);
+            let n = self.sim.region.size;
+            let base_cell = (rect.width().min(rect.height()) / f32::from(n)) * self.zoom;
+            let origin = rect.min + self.pan;
+
+            for gy in 0..n {
+                for gx in 0..n {
+                    let rgb = patch_rgb(&self.sim, gx, gy, self.overlay, self.layer);
+                    let cell_rect = egui::Rect::from_min_size(
+                        origin + egui::vec2(f32::from(gx) * base_cell, f32::from(gy) * base_cell),
+                        egui::vec2(base_cell + 0.5, base_cell + 0.5),
+                    );
+                    painter.rect_filled(cell_rect, 0.0, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                }
+            }
+
+            let world_span = f64::from(n) * self.sim.region.patch_size_m;
+            let map_px = f32::from(n) * base_cell;
+            let to_screen = |x_m: f64, y_m: f64| -> egui::Pos2 {
+                origin + egui::vec2(((x_m / world_span) as f32) * map_px, ((y_m / world_span) as f32) * map_px)
+            };
+
+            // Draw assemblies
+            for asm in &self.sim.assemblies {
+                let p = to_screen(asm.pos.x_m, asm.pos.y_m);
+                let col = if asm.enclosure.is_some() {
+                    egui::Color32::from_rgb(235, 195, 110)
+                } else {
+                    egui::Color32::from_rgb(200, 200, 210)
+                };
+                painter.circle_filled(p, (base_cell * 0.28).max(2.5), col);
+            }
+
+            // Draw living humans
+            for h in &self.sim.humans {
+                if !h.alive {
+                    continue;
+                }
+                let p = to_screen(h.pos.x_m, h.pos.y_m);
+                let col = if self.selected_agent == Some(h.id) {
+                    egui::Color32::from_rgb(255, 90, 90)
+                } else {
+                    egui::Color32::from_rgb(255, 242, 95)
+                };
+                painter.circle_filled(p, (base_cell * 0.4).max(3.5), col);
+            }
+
+            // Click selection for patch / nearest human / nearest object
+            if response.clicked()
+                && let Some(click) = response.interact_pointer_pos()
+            {
+                let rel = click - origin;
+                let gx = ((rel.x / base_cell).floor() as i32).clamp(0, i32::from(n) - 1) as u16;
+                let gy = ((rel.y / base_cell).floor() as i32).clamp(0, i32::from(n) - 1) as u16;
+                self.selected_patch = (gx, gy);
+                let click_xm = (f64::from(rel.x) / f64::from(map_px)) * world_span;
+                let click_ym = (f64::from(rel.y) / f64::from(map_px)) * world_span;
+                let click_pos = th_core::WorldPos::new(click_xm, click_ym, 0);
+                if let Some(h) = self
+                    .sim
+                    .humans
+                    .iter()
+                    .filter(|h| h.alive)
+                    .min_by(|a, b| a.pos.distance_2d_m(click_pos).total_cmp(&b.pos.distance_2d_m(click_pos)))
+                    && h.pos.distance_2d_m(click_pos) < 35.0
+                {
+                    self.selected_agent = Some(h.id);
+                    self.tab = InspectorTab::Person;
+                } else if let Some(a) = self
+                    .sim
+                    .assemblies
+                    .iter()
+                    .min_by(|a, b| a.pos.distance_2d_m(click_pos).total_cmp(&b.pos.distance_2d_m(click_pos)))
+                    && a.pos.distance_2d_m(click_pos) < 35.0
+                {
+                    self.selected_assembly = Some(a.instance_id);
+                    self.tab = InspectorTab::Object;
+                } else {
+                    self.tab = InspectorTab::Patch;
+                }
+            }
+        });
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let mut sim = if let Some(save_path) = args.load_save {
+        SaveFile::load_from_path(&save_path)?.sim
+    } else if let Some(scen_path) = args.scenario {
+        let src = std::fs::read_to_string(scen_path)?;
+        Simulation::new(ScenarioConfig::from_toml(&src)?)?
+    } else {
+        let cfg = ScenarioConfig {
+            seed: args.seed,
+            ..Default::default()
+        };
+        Simulation::new(cfg)?
+    };
+
+    if let Some(png_path) = args.render_offscreen {
+        let _ = sim.run_for_days(args.offscreen_days, false);
+        let img = render_offscreen_png(&sim, OverlayMode::Terrain, 0, 8);
+        img.save(&png_path)?;
+        println!(
+            "Rendered offscreen reference frame {}x{} to {}",
+            img.width(),
+            img.height(),
+            png_path.display()
+        );
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1360.0, 860.0])
+            .with_title("Twelve Humans — Deep Simulator Observer"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Twelve Humans",
+        options,
+        Box::new(|_cc| Ok(Box::new(ViewerApp::new(sim)))),
+    )?;
+    Ok(())
+}
