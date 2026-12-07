@@ -1,0 +1,12 @@
+[package]
+name = "th-mind"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+th-core = { path = "../th-core" }
+th-materials = { path = "../th-materials" }
