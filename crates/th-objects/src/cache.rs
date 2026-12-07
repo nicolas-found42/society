@@ -157,3 +157,34 @@ impl BehaviorCache {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn behavior_cache_matches_uncached_and_invalidates_on_disturbance() {
+        let mut lut = [0u8; 16];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = (!(i as u8)) & 0x0F;
+        }
+        let mut cache = BehaviorCache::new(
+            "voltage-controlled switch 1".into(),
+            BehaviorCacheKind::LookupTable {
+                table: lut,
+                switching_freq_hz: 1000.0,
+            },
+            295.0,
+            0.0,
+            3,
+        );
+        for inp in 0..16u8 {
+            assert_eq!(cache.eval_lut(inp), Some((!inp) & 0x0F));
+        }
+        assert!(cache.check_valid(300.0, 0.01, 3));
+        // Thermal disturbance invalidates the cache immediately (PRD 5.3 Subsystem G).
+        assert!(!cache.check_valid(340.0, 0.01, 3));
+        assert_eq!(cache.status, CacheStatus::Invalidated);
+        assert_eq!(cache.eval_lut(0), None);
+    }
+}

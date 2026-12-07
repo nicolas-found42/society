@@ -51,6 +51,8 @@ struct ViewerApp {
     tab: InspectorTab,
     zoom: f32,
     pan: egui::Vec2,
+    save_path_input: String,
+    fork_curiosity_scale: f32,
     status_msg: String,
 }
 
@@ -76,6 +78,8 @@ impl ViewerApp {
             tab: InspectorTab::HowFarReport,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            save_path_input: "save_checkpoint.bin".into(),
+            fork_curiosity_scale: 1.25,
             status_msg: "Observer mode active — zero intervention enforced.".into(),
         }
     }
@@ -147,13 +151,25 @@ impl eframe::App for ViewerApp {
                         Err(e) => self.status_msg = format!("Save failed: {e}"),
                     }
                 }
-                if ui.button("Fork (+Curiosity)").clicked() {
+                if ui.button("Load").clicked() {
+                    match SaveFile::load_from_path(std::path::Path::new(&self.save_path_input)) {
+                        Ok(loaded) => {
+                            self.sim = loaded.sim;
+                            self.paused = true;
+                            self.status_msg = format!("Loaded snapshot from {}", self.save_path_input);
+                        }
+                        Err(e) => self.status_msg = format!("Load failed: {e}"),
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.save_path_input).desired_width(130.0));
+                ui.add(egui::Slider::new(&mut self.fork_curiosity_scale, 0.5..=2.5).text("Fork W"));
+                if ui.button("Fork").clicked() {
                     let mut c = self.sim.config.constants;
-                    c.curiosity_w_max *= 1.25;
+                    c.curiosity_w_max *= self.fork_curiosity_scale;
                     let save = SaveFile::from_sim(&self.sim, None, None)
-                        .fork_with_constants(c, "Viewer fork: +25% curiosity".into());
+                        .fork_with_constants(c, format!("Viewer fork: curiosity x{:.2}", self.fork_curiosity_scale));
                     self.sim = save.sim;
-                    self.status_msg = "Forked run with +25% curiosity_w_max.".into();
+                    self.status_msg = format!("Forked run with curiosity x{:.2}.", self.fork_curiosity_scale);
                 }
                 ui.separator();
                 ui.checkbox(&mut self.show_dev_names, "Dev names");
@@ -260,8 +276,16 @@ impl eframe::App for ViewerApp {
                     }
                 }
                 InspectorTab::CauseTracer => {
-                    ui.heading("Cause Tracer & Flight Recorder");
-                    for ev in self.sim.flight_recorder.recent(40) {
+                    ui.heading("Cause Tracer (Backward Chain)");
+                    for ev in self.sim.causal_log.iter().rev().take(25) {
+                        let parent_tag = ev
+                            .parent_event_id
+                            .map_or_else(|| "root".into(), |pid| format!("<- ev#{pid}"));
+                        ui.label(format!("ev#{} (t={}, {parent_tag}): {}", ev.event_id, ev.tick, ev.summary));
+                    }
+                    ui.separator();
+                    ui.heading("Flight Recorder (Recent Events)");
+                    for ev in self.sim.flight_recorder.recent(20) {
                         ui.label(format!("{ev:?}"));
                     }
                 }

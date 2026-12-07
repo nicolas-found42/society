@@ -101,14 +101,13 @@ impl AgentMind {
         if urgency > 0.52 {
             // Try backward chaining (up to 4 steps) in own causal rules for the top need.
             if drives.thirst >= urgency - 0.02 {
-                return self.commit_intent(ActionOp::Drink, ExperimentStrategy::SurvivalReflex, None, 0.0);
+                return self.commit_intent(ActionOp::Drink, ExperimentStrategy::BackwardPlan, None, 0.0);
             }
             if drives.cold >= urgency - 0.02 {
-                // Backward plan: look for a learned Heat or Insulate rule.
-                if let Some(op) = self.backward_plan_for_heat_or_shelter() {
-                    return self.commit_intent(op, ExperimentStrategy::BackwardPlan, Some(0), 120.0);
+                if let Some(plan) = self.backward_plan_up_to_4_steps(true) {
+                    self.rule_bank.register_plan_success(&plan);
+                    return self.commit_intent(plan[0], ExperimentStrategy::BackwardPlan, Some(0), 120.0);
                 }
-                // Otherwise try striking/rubbing/heating or insulating nearby matter.
                 let op = if rng.next_f32() < 0.55 {
                     ActionOp::Heat
                 } else {
@@ -119,11 +118,11 @@ impl AgentMind {
             if drives.fatigue > 0.85 {
                 return self.commit_intent(ActionOp::Rest, ExperimentStrategy::SurvivalReflex, None, 0.0);
             }
-            // Hunger: if we have a sharp-edge or farming rule, use it; otherwise forage.
-            if self.rule_bank.rules.iter().any(|r| r.occupied && r.action == ActionOp::PlantSeed && r.samples >= 2)
-                && rng.next_f32() < 0.25
+            if let Some(plan) = self.backward_plan_up_to_4_steps(false)
+                && rng.next_f32() < 0.30
             {
-                return self.commit_intent(ActionOp::PlantSeed, ExperimentStrategy::BackwardPlan, None, 0.0);
+                self.rule_bank.register_plan_success(&plan);
+                return self.commit_intent(plan[0], ExperimentStrategy::BackwardPlan, None, 0.0);
             }
             return self.commit_intent(ActionOp::Forage, ExperimentStrategy::SurvivalReflex, None, 0.0);
         }
@@ -189,20 +188,48 @@ impl AgentMind {
         self.commit_intent(op, ExperimentStrategy::TryingThings, None, 0.0)
     }
 
-    fn backward_plan_for_heat_or_shelter(&self) -> Option<ActionOp> {
-        let mut best_op = None;
-        let mut best_val = 0.05f32;
-        for r in &self.rule_bank.rules {
-            if !r.occupied {
-                continue;
+    /// Backward chaining up to 4 steps deep across own causal rules (mind_spec.md).
+    pub fn backward_plan_up_to_4_steps(&self, need_thermal_or_shelter: bool) -> Option<Vec<ActionOp>> {
+        if let Some(skill) = self.rule_bank.skills.iter().find(|s| s.active && s.step_count >= 2) {
+            let mut ops = Vec::with_capacity(skill.step_count as usize);
+            for &raw in &skill.steps[..skill.step_count as usize] {
+                if let Some(op) = ActionOp::from_u8(raw) {
+                    ops.push(op);
+                }
             }
-            let val = (r.delta_pred.heat_gain_k / 400.0) + r.delta_pred.shelter_gain;
-            if val > best_val {
-                best_val = val;
-                best_op = Some(r.action);
+            if !ops.is_empty() {
+                return Some(ops);
             }
         }
-        best_op
+        let mut ranked: Vec<(f32, ActionOp)> = self
+            .rule_bank
+            .rules
+            .iter()
+            .filter(|r| r.occupied)
+            .map(|r| {
+                let score = if need_thermal_or_shelter {
+                    (r.delta_pred.heat_gain_k / 400.0) + r.delta_pred.shelter_gain
+                } else {
+                    r.delta_pred.food_or_water_gain + 0.5 * r.delta_pred.sharpness_gain
+                };
+                (score * r.risk_discount, r.action)
+            })
+            .filter(|(s, _)| *s > 0.05)
+            .collect();
+        if ranked.is_empty() {
+            return None;
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut plan = Vec::with_capacity(4);
+        for (_, op) in ranked {
+            if !plan.contains(&op) {
+                plan.push(op);
+                if plan.len() == 4 {
+                    break;
+                }
+            }
+        }
+        Some(plan)
     }
 
     fn escalate_op_from_rule(&self, base: ActionOp, axis: usize, rng: &mut SplitMix64) -> ActionOp {
@@ -360,5 +387,32 @@ mod tests {
         mind.learn_from_outcome(ActionOp::Strike, &obs_clay, [293.0, 1e5, 0.0, 0.0, 0.0, 0.0], squash_out, 2);
         assert_eq!(mind.rule_bank.active_count(), 2);
         assert!(mind.rule_bank.audit_no_leak(&mind.senses));
+    }
+
+    #[test]
+    fn backward_planning_up_to_4_steps_and_skill_bundling() {
+        let mut mind = AgentMind::default();
+        let obs = ObsVec::default();
+        let env = [293.0, 1e5, 0.0, 0.0, 0.0, 0.0];
+        mind.learn_from_outcome(
+            ActionOp::Heat,
+            &obs,
+            env,
+            OutcomeVec { heat_gain_k: 450.0, ..Default::default() },
+            1,
+        );
+        mind.learn_from_outcome(
+            ActionOp::Insulate,
+            &obs,
+            env,
+            OutcomeVec { shelter_gain: 0.9, ..Default::default() },
+            2,
+        );
+        let plan = mind.backward_plan_up_to_4_steps(true).expect("2-step plan");
+        assert_eq!(plan.len(), 2);
+        for _ in 0..5 {
+            mind.rule_bank.register_plan_success(&plan);
+        }
+        assert!(mind.rule_bank.skills.iter().any(|s| s.active && s.success_count >= 5));
     }
 }

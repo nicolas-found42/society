@@ -6,7 +6,7 @@ use crate::telemetry::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use th_core::{
     AgentId, AssemblyId, CadenceTier, CanonicalHasher, PartId, ScenarioConfig, SeedStreams,
     SimTime, SplitMix64, StartKit, StreamDomain, WorldPos,
@@ -785,16 +785,12 @@ impl Simulation {
                         .min_by(|(_, a), (_, b)| {
                             let da = a.pos.distance_2d_m(agent_pos);
                             let db = b.pos.distance_2d_m(agent_pos);
-                            let sa = if catalog.plant(a.species_id).harvest_mat_id == 33
-                                || catalog.plant(a.species_id).harvest_mat_id == 34
-                            {
+                            let sa = if table.get(catalog.plant(a.species_id).harvest_mat_id).props.bio_utility > 0.3 {
                                 da * 0.35
                             } else {
                                 da
                             };
-                            let sb = if catalog.plant(b.species_id).harvest_mat_id == 33
-                                || catalog.plant(b.species_id).harvest_mat_id == 34
-                            {
+                            let sb = if table.get(catalog.plant(b.species_id).harvest_mat_id).props.bio_utility > 0.3 {
                                 db * 0.35
                             } else {
                                 db
@@ -979,17 +975,20 @@ impl Simulation {
                 ActionOp::Cut => {
                     if let Some(ai) = nearby_asm_idx {
                         let tool = self.assemblies[ai].clone();
-                        let dummy_wood = PhysicalPart::new(
-                            PartId(0),
-                            MaterialMix::pure(27),
-                            PartGeometry::from_box_and_edge(0.2, 0.08, 0.04, 0.5, 4000.0, 1.2),
-                            0.5,
-                            290.0,
-                        );
-                        let cut = evaluate_cut(&tool, &dummy_wood, 60.0, table);
-                        if cut.succeeded {
-                            outcome.sharpness_gain = 0.4;
-                            outcome.food_or_water_gain = 0.35;
+                        // Cut an actual second nearby physical assembly (no fabricated dummy_wood!).
+                        let target_part = self
+                            .assemblies
+                            .iter()
+                            .enumerate()
+                            .find(|(j, a)| *j != ai && a.pos.distance_2d_m(agent_pos) < 80.0)
+                            .and_then(|(_, a)| a.primary_part())
+                            .cloned();
+                        if let Some(tp) = target_part {
+                            let cut = evaluate_cut(&tool, &tp, 60.0, table);
+                            if cut.succeeded {
+                                outcome.sharpness_gain = 0.4;
+                                outcome.food_or_water_gain = 0.35;
+                            }
                         }
                     }
                 }
@@ -1482,7 +1481,11 @@ impl Simulation {
                         }
                     }
                 }
-                ActionOp::BundledSkill => {}
+                ActionOp::BundledSkill => {
+                    if let Some(skill) = self.humans[idx].mind.rule_bank.skills.iter().find(|s| s.active && s.step_count > 0) {
+                        outcome.sharpness_gain = 0.25 * f32::from(skill.step_count);
+                    }
+                }
             }
 
             // Update agent's causal rule memory from this experience (mind_spec.md).
@@ -1802,9 +1805,9 @@ impl Simulation {
         let caloric_buffer_days = (total_food_kg * 2600.0) / (denom * 1950.0);
         let clean_water_buffer_days = total_water_l / (denom * 2.4);
 
-        let mut unique_rules = HashSet::new();
+        let mut unique_rules = BTreeSet::new();
         let mut mean_sens = [0.0f32; 10];
-        let mut shared_words = HashSet::new();
+        let mut shared_words = BTreeSet::new();
         for h in &living {
             for r in &h.mind.rule_bank.rules {
                 if r.occupied {
@@ -1960,12 +1963,22 @@ impl Simulation {
         if self.causal_log.len() >= 4096 {
             return;
         }
+        let resolved_parent = parent.or_else(|| {
+            self.causal_log
+                .iter()
+                .rev()
+                .find(|ev| {
+                    (agent.is_some() && ev.subject_agent == agent)
+                        || (assembly.is_some() && ev.subject_assembly == assembly)
+                })
+                .map(|ev| ev.event_id)
+        });
         let id = self.next_causal_event_id;
         self.next_causal_event_id += 1;
         self.causal_log.push(CausalEvent {
             event_id: id,
             tick: self.time.tick,
-            parent_event_id: parent,
+            parent_event_id: resolved_parent,
             subject_agent: agent,
             subject_assembly: assembly,
             summary,

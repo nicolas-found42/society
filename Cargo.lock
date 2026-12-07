@@ -3111,6 +3111,7 @@ dependencies = [
 name = "th-cli"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "clap",
  "rayon",
  "serde_json",

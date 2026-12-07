@@ -318,3 +318,29 @@ impl EcologyState {
         hasher.write_u32(self.tamed_births);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use th_core::ClimatePreset;
+
+    #[test]
+    fn ecology_inheritance_and_cultivation_preserve_determinism() {
+        let mut rng1 = SplitMix64::new(77);
+        let mut region = FineRegion::generate(16, 16.0, ClimatePreset::Mild, 1.0, &mut rng1);
+        let mut eco = EcologyState::generate(&region, 1.0, 1.0, &mut rng1);
+        let mut prng = SplitMix64::new(88);
+        let mut arng = SplitMix64::new(99);
+        let initial_plants = eco.plants.len();
+        eco.plant_seed_cultivated(
+            SpeciesId(2),
+            WorldPos::new(128.0, 128.0, 0),
+            eco.plants[0].traits,
+            &mut prng,
+        );
+        assert_eq!(eco.plants.len(), initial_plants + 1);
+        assert!(eco.plants.last().unwrap().cultivated_by_human);
+        eco.step_ecology(&mut region, 86_400.0, &mut prng, &mut arng);
+        assert!(!eco.animals.is_empty());
+    }
+}

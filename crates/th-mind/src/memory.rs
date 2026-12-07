@@ -78,6 +78,44 @@ impl ActionOp {
         Self::Mix,
         Self::Insulate,
     ];
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Strike),
+            1 => Some(Self::Grind),
+            2 => Some(Self::Bend),
+            3 => Some(Self::Cut),
+            4 => Some(Self::Bind),
+            5 => Some(Self::Spin),
+            6 => Some(Self::Press),
+            7 => Some(Self::Heat),
+            8 => Some(Self::Cool),
+            9 => Some(Self::Insulate),
+            10 => Some(Self::Ventilate),
+            11 => Some(Self::Mix),
+            12 => Some(Self::Dissolve),
+            13 => Some(Self::Ferment),
+            14 => Some(Self::React),
+            15 => Some(Self::Refine),
+            16 => Some(Self::Conduct),
+            17 => Some(Self::Induce),
+            18 => Some(Self::Store),
+            19 => Some(Self::Switch),
+            20 => Some(Self::Radiate),
+            21 => Some(Self::Forage),
+            22 => Some(Self::Drink),
+            23 => Some(Self::Rest),
+            24 => Some(Self::Flee),
+            25 => Some(Self::PlantSeed),
+            26 => Some(Self::TendAnimal),
+            27 => Some(Self::MarkRecord),
+            28 => Some(Self::ReadRecord),
+            29 => Some(Self::ShareFood),
+            30 => Some(Self::TeachNearby),
+            31 => Some(Self::BundledSkill),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]

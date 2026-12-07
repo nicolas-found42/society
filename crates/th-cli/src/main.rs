@@ -6,8 +6,10 @@ use std::time::Instant;
 use th_core::{
     AssemblyId, ClimatePreset, PartId, ScenarioConfig, SettlementId, SplitMix64, StartKit, WorldPos,
 };
-use th_materials::{MaterialMix, MaterialTable};
-use th_objects::{AssemblyInstance, PartGeometry, PhysicalPart, evaluate_cut};
+use th_materials::{MaterialMix, MaterialTable, battery_voltage_v};
+use th_objects::{
+    AssemblyInstance, PartGeometry, PhysicalPart, evaluate_cut, evaluate_strike_fracture,
+};
 use th_sim::{RunOutcome, SaveFile, Simulation, SummarizedSettlement};
 
 #[derive(Parser)]
@@ -178,6 +180,11 @@ fn main() -> ExitCode {
                 if let Err(e) = std::fs::write(&path, lines) {
                     eprintln!("Failed to write telemetry {}: {e}", path.display());
                     return ExitCode::FAILURE;
+                }
+                // PRD 9.1: companion binary column file alongside JSONL index.
+                let bin_path = path.with_extension("cols.bin");
+                if let Ok(col_bytes) = bincode::serialize(&sim.samples) {
+                    let _ = std::fs::write(&bin_path, col_bytes);
                 }
             }
             println!(
@@ -432,15 +439,37 @@ fn main() -> ExitCode {
                 );
                 let out_a = evaluate_cut(&a, &target, 40.0, table);
                 let out_b = evaluate_cut(&b, &target, 40.0, table);
+                // 1. Cutting (INV-06)
                 if !(out_a.required_force_n < out_b.required_force_n
                     && out_a.crush_waste_frac < out_b.crush_waste_frac
                     && out_a.control_cost_j < out_b.control_cost_j)
                 {
                     failures += 1;
                 }
+                // 2. Heating: higher temperature raises thermal energy monotonically.
+                let cold_p = PhysicalPart::new(PartId(10), MaterialMix::pure(mat_id), a.parts[0].geom, light_m, 290.0);
+                let hot_p = PhysicalPart::new(PartId(11), MaterialMix::pure(mat_id), a.parts[0].geom, light_m, 650.0);
+                if hot_p.thermal_energy_j(table) <= cold_p.thermal_energy_j(table) {
+                    failures += 1;
+                }
+                // 3. Bending vs brittle fracture: brittle (B > 0.9) fractures; ductile (B < 0.15) work-hardens.
+                let striker = PhysicalPart::new(PartId(12), MaterialMix::pure(3), PartGeometry::from_box_and_edge(0.1, 0.1, 0.08, 0.8, 4000.0, 1.2), 0.8, 293.0);
+                let mut brittle = PhysicalPart::new(PartId(13), MaterialMix::pure(1), PartGeometry::from_box_and_edge(0.12, 0.08, 0.06, 0.6, 4000.0, 1.2), 0.6, 293.0);
+                let mut ductile = PhysicalPart::new(PartId(14), MaterialMix::pure(81), PartGeometry::from_box_and_edge(0.12, 0.08, 0.06, 0.6, 4000.0, 1.2), 0.6, 293.0);
+                let f_brittle = evaluate_strike_fracture(&striker, &mut brittle, 18.0, PartId(15), table);
+                let f_ductile = evaluate_strike_fracture(&striker, &mut ductile, 18.0, PartId(16), table);
+                if !(f_brittle.fractured && !f_ductile.fractured && ductile.work_hardening > 0.0) {
+                    failures += 1;
+                }
+                // 4. Conducting: larger Rx gap between conductors in electrolyte yields higher voltage.
+                let v_small = battery_voltage_v(&table.get(81).props, &table.get(82).props, &table.get(121).props);
+                let v_large = battery_voltage_v(&table.get(94).props, &table.get(81).props, &table.get(121).props);
+                if !(v_large > v_small && v_small > 0.0) {
+                    failures += 1;
+                }
             }
             if failures == 0 {
-                println!("PASS: INV-06 tool-behavior fuzzer passed {trials}/{trials} random pairs.");
+                println!("PASS: INV-06 tool-behavior fuzzer passed {trials}/{trials} random trials across cutting, heating, bending/fracture, and conducting.");
                 ExitCode::SUCCESS
             } else {
                 eprintln!("FAIL: INV-06 violated in {failures}/{trials} pairs.");
