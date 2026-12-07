@@ -1,0 +1,12 @@
+[package]
+name = "th-ecology"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+th-core = { path = "../th-core" }
+th-world = { path = "../th-world" }

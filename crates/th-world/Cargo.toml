@@ -1,0 +1,13 @@
+[package]
+name = "th-world"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+th-core = { path = "../th-core" }
+th-materials = { path = "../th-materials" }
+th-objects = { path = "../th-objects" }
