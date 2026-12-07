@@ -1,17 +1,17 @@
 :root {
-  color-scheme: light;
-  --paper: #f4f3eb;
-  --ink: #22271e;
-  --muted: #52594d;
-  --line: #d4d7ca;
-  --link: #305632;
-  --panel: #e9ebdf;
-  --terminal: #252d23;
+  color-scheme: dark;
+  --surface: #16191f;
+  --ink: #e7ebf2;
+  --muted: #b0becf;
+  --line: #404a59;
+  --link: #f0c77a;
+  --panel: #252c37;
+  --terminal: #101319;
   --serif: Georgia, serif;
   --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
   font: 100% / 1.65 system-ui, sans-serif;
   color: var(--ink);
-  background: var(--paper);
+  background: var(--surface);
 }
 
 * { box-sizing: border-box; }
@@ -19,6 +19,7 @@ body { margin: 0; }
 a { color: var(--link); text-underline-offset: .2em; }
 a:hover { text-decoration-thickness: .12em; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 4px; }
+::selection { color: var(--surface); background: var(--link); }
 [id] { scroll-margin-top: 1.5rem; }
 
 .skip {
@@ -26,7 +27,7 @@ a:hover { text-decoration-thickness: .12em; }
   z-index: 1;
   inset: .75rem auto auto .75rem;
   padding: .5rem .75rem;
-  background: var(--paper);
+  background: var(--surface);
   transform: translateY(-200%);
 }
 
@@ -80,6 +81,7 @@ a:hover { text-decoration-thickness: .12em; }
 .sidebar nav > ul > li + li { margin-top: .9rem; }
 .sidebar li ul { padding-inline-start: .75rem; margin-block-start: .2rem; }
 .sidebar a { display: block; padding-block: .08rem; text-decoration: none; }
+.sidebar li ul a { color: var(--muted); }
 .sidebar a:hover { text-decoration: underline; }
 .sidebar nav > ul > li > a { color: var(--ink); font-weight: 700; }
 
@@ -108,8 +110,9 @@ pre {
   margin: .85rem 0 1.25rem;
   padding: .9rem 1.05rem;
   overflow: auto;
-  color: #f0f3e7;
+  color: var(--ink);
   background: var(--terminal);
+  border: 1px solid var(--line);
   border-radius: .4rem;
   line-height: 1.6;
 }
