@@ -2,6 +2,9 @@
 
 **A village that lives on its own, in code.**
 
+[Society documentation](https://nicolas-found42.github.io/society/) covers setup,
+the simulation model, troubleshooting, and the CLI and HTTP interfaces.
+
 Nine founders with memory, hunger, grudges and promises start around seven
 landmarks. They tend their stores, build, and eventually support a growing town
 whose wards house and employ their own residents. The simulation uses rules to
