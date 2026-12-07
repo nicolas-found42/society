@@ -35,6 +35,7 @@ class Docs(HTMLParser):
         self.links = []
         self.examples = []
         self.entries = Counter()
+        self.entry_ids = {}
         self.entry_links = {}
         self.inline_code = []
         self.section_ids = {}
@@ -56,6 +57,7 @@ class Docs(HTMLParser):
             self.entry = (attrs["data-kind"], attrs["data-name"])
             require("id" in attrs, f"Missing anchor for {self.entry}")
             self.entries[self.entry] += 1
+            self.entry_ids[self.entry] = attrs["id"]
             self.entry_links[self.entry] = []
         if tag == "a" and "href" in attrs:
             self.link = attrs["href"]
@@ -136,10 +138,15 @@ def check_links(docs, surface, previous_urls):
     for entry, links in docs.entry_links.items():
         require(any(docs.section_ids.get(link[1:]) == "learn" for link in links if link.startswith("#")),
                 f"Reference entry lacks a link to Learn: {entry}")
-    names = surface["cli"] | surface["env"] | surface["route"] | surface["filter"]
-    names |= {route.split()[1] for route in surface["route"]}
+    targets = {}
+    for (kind, name), anchor in docs.entry_ids.items():
+        if kind != "intervention":
+            targets.setdefault(name, set()).add(f"#{anchor}")
+        if kind == "route":
+            targets.setdefault(name.split()[1], set()).add(f"#{anchor}")
     for link, code in docs.inline_code:
-        require(code not in names or link, f"Link the inline interface mention {code} to its reference")
+        require(code not in targets or link in targets[code],
+                f"Link the inline interface mention {code} to its reference")
 
 
 @contextmanager

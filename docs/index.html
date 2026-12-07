@@ -86,7 +86,7 @@ curl -fsS "$base/turn" \
   -d '{"turns":1}'</code></pre>
 
         <h3 id="quick-batch">Grow a village and exit</h3>
-        <p>Run one <a href="#turns">batch</a> with <a href="#--grow-until"><code>--grow-until</code></a>. This example uses a fresh <a href="#saves">save</a> and a small milestone. The output is one JSON summary.</p>
+        <p>Run one <a href="#turns">batch</a> with <a href="#--grow-until"><code>--grow-until</code></a>. This example uses a fresh <a href="#saves">save</a> and a small milestone. Society prints one JSON summary. The final command prints the save path for reuse.</p>
         <pre data-example="shell" data-run="first-batch"><code>batch=$(mktemp -d "${TMPDIR:-/tmp}/society-growth.XXXXXX")
 export SOCIETY_SAVE_PATH="$batch/growth.soc"
 cargo run --locked --release -p society -- \
@@ -100,7 +100,7 @@ printf 'Save: %s\n' "$SOCIETY_SAVE_PATH"</code></pre>
 
         <h3 id="sessions">Sessions and seeds</h3>
         <p>A long-running experiment needs a stable starting point and an isolated save. Society founds a village from a numeric <a href="#--seed"><code>--seed</code></a> when the file named by <a href="#SOCIETY_SAVE_PATH"><code>SOCIETY_SAVE_PATH</code></a> is absent. The same engine build, seed, and sequence of actions reproduce the founding and simulation. Reopening an existing village continues its stored state. Choose a new path to start another experiment and another <a href="#--port"><code>--port</code></a> to run it alongside the first.</p>
-        <p>The game runs locally. The website contains instructions and examples. Start the game on your computer to serve the API on loopback.</p>
+        <p>Both the desktop observer and the live headless mode serve the same loopback API on your computer. A fresh session starts with nine named villagers around seven landmarks.</p>
 
         <h3 id="observer">The desktop observer</h3>
         <p>Use the observer when you want to see decisions in context. <strong>World</strong> shows the map, named villagers, buildings, wards, and stockpiles. <strong>Council &amp; Economy</strong> shows civic and economic summaries. <strong>Feed</strong> shows spoken lines and events with filters. <strong>Inspector</strong> shows one selected villager's state, relationships, memory, and facts.</p>
@@ -137,7 +137,7 @@ printf 'Save: %s\n' "$SOCIETY_SAVE_PATH"</code></pre>
         <p>On restart, the writer verifies its checkpoint and continues the committed world. Save format compatibility depends on the encodings that build knows. Use <a href="#--export-save"><code>--export-save</code></a> for a standalone JSON copy. Preserve the original file when changing builds. A portable encoding cannot make new settlement mechanics readable by an older engine that lacks those fields.</p>
 
         <h3 id="evidence">Evidence, retention, and replay</h3>
-        <p>When a turn looks wrong, distinguish the world save from its evidence. The journal stores turn records beside the save as <code>&lt;save&gt;.journal.jsonl</code>. The audit log stores requests, outcomes and lifecycle events as <code>&lt;save&gt;.diagnostics.jsonl</code>. The identity sidecar correlates the village across process restarts. Save and journal failures are independent. A saved turn can have a missing journal row.</p>
+        <p>When a turn looks wrong, distinguish the world save from its evidence. The journal stores turn records beside the save as <code>&lt;save&gt;.journal.jsonl</code>. The audit log stores requests, outcomes and lifecycle events as <code>&lt;save&gt;.diagnostics.jsonl</code>. The <code>&lt;save&gt;.identity</code> sidecar correlates the village across process restarts. Save and journal failures are independent. A saved turn can have a missing journal row.</p>
         <p>Each log retains its head and up to four older segments. A journal segment rotates at 32 MiB and an audit segment at 8 MiB. Retention is based on bytes. The live memory log retains up to 240 turn records. Evidence queries cap disk results at 1,000 entries and 8 MiB, so a result can be clipped even below the requested entry count. Request correlation uses the <code>x-society-operation-id</code> header and the <a href="#evidence-filters">evidence filters</a>.</p>
         <p>Read <a href="#get-diagnostics"><code>/diagnostics</code></a> for request and storage outcomes. <a href="#get-verify"><code>/verify</code></a> compares retained records with the current engine replayed from founding. Its scope excludes desktop civic effects and observer interventions. A matching window proves agreement over the compared records. Preserve evidence quality fields when making comparisons.</p>
       </section>
@@ -262,7 +262,7 @@ printf 'Export: %s\n' "$portable/village.json"</code></pre>
           </article>
           <article id="--digest" data-kind="cli" data-name="--digest">
             <h4><code>--digest</code></h4>
-            <p>Print a civic and economic digest on live startup. Use it to inspect the starting <a href="#sessions">session</a> or the result of warmup.</p>
+            <p>Print a civic and economic digest for the starting <a href="#sessions">session</a>. The digest runs before warmup.</p>
           </article>
           <article id="--help" data-kind="cli" data-name="--help">
             <h4><code>-h, --help</code></h4>
