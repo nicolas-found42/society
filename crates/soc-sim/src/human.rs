@@ -166,6 +166,9 @@ pub struct HumanAgent {
     /// the heat of digestion is released gradually rather than all at the moment of eating.
     #[serde(default)]
     pub gut: Vec<(u16, f64)>,
+    /// Swallowed 24-element digestible matter from [`PhysicalPart`]s (conserved identically).
+    #[serde(default)]
+    pub gut_matter: soc_matter::MatterSample,
 
     // --- Derived from the stores by `sync` ---
     /// Usable energy reserve above the starvation floor (kcal).
@@ -219,6 +222,7 @@ impl HumanAgent {
             heat_j: 0.0,
             fetus_kg: 0.0,
             gut: Vec::new(),
+            gut_matter: soc_matter::MatterSample::default(),
             energy_kcal: 0.0,
             water_liters: 0.0,
             body_temp_k: CORE_SET_POINT_K as f32,
@@ -340,7 +344,7 @@ impl HumanAgent {
 
     /// Mass of food in the gut (kg).
     pub fn gut_kg(&self) -> f64 {
-        self.gut.iter().map(|g| g.1).sum()
+        self.gut.iter().map(|g| g.1).sum::<f64>() + self.gut_matter.total_kg()
     }
 
     /// Room left in the gut for more food (kg).
@@ -350,7 +354,11 @@ impl HumanAgent {
 
     /// Chemical energy of the food in the gut (J).
     pub fn gut_energy_j(&self, table: &MaterialTable) -> f64 {
-        self.gut.iter().map(|&(id, kg)| kg * chem::chemical_energy_j_per_kg(&table.get(id).props)).sum()
+        self.gut
+            .iter()
+            .map(|&(id, kg)| kg * chem::chemical_energy_j_per_kg(&table.get(id).props))
+            .sum::<f64>()
+            + self.gut_matter.chemical_energy_j()
     }
 
     /// How fed the body feels: tissue plus the tissue the gut's contents will become, as a
@@ -396,12 +404,13 @@ impl HumanAgent {
             return;
         }
         for (id, f) in TISSUE {
-            inv.add(id, (self.tissue_kg + self.fetus_kg) * f);
+            inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(id), (self.tissue_kg + self.fetus_kg) * f);
         }
         for &(id, kg) in &self.gut {
-            inv.add(id, kg);
+            inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(id), kg);
         }
-        inv.add(chem::pool::WATER, self.water_kg);
+        self.gut_matter.add_to_inventory(inv);
+        inv.add_scaled_elements(&soc_matter::FRACS_WATER, self.water_kg);
     }
 
     pub fn chemical_energy_j(&self, table: &MaterialTable) -> f64 {
@@ -459,6 +468,7 @@ impl HumanAgent {
             hasher.write_u16(id);
             hasher.write_f64(kg);
         }
+        self.gut_matter.hash_into(hasher);
         hasher.write_f32(self.health_0_1);
         hasher.write_f32(self.injury_0_1);
         hasher.write_f32(self.fatigue_0_1);

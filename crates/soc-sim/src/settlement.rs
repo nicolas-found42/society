@@ -89,11 +89,11 @@ impl SummarizedSettlement {
         }
         let shelter = self.goods.iter()
             .filter(|a| a.holder.is_none())
-            .filter_map(|a| a.enclosure)
-            .filter(|e| e.can_shelter_person())
+            .filter_map(|a| a.cavity)
+            .filter(|c| c.can_shelter_person())
             .max_by(|a, b| a.insulation_r.total_cmp(&b.insulation_r));
         let wind = if shelter.is_some() { 0.0 } else { f64::from(patch.air.wind_speed_m_s()) };
-        let wet = patch.air.rain_mm_hr > 0.5 && shelter.is_none_or(|e| e.rain_shield_0_1 < 0.5);
+        let wet = patch.air.rain_mm_hr > 0.5 && shelter.is_none_or(|c| c.overhead_cover_0_1 < 0.5);
         let shelter_r = shelter.map_or(0.0, |e| f64::from(e.insulation_r) * 0.5);
         for i in 0..self.people.len() {
             if !self.people[i].alive {
@@ -143,6 +143,8 @@ impl SummarizedSettlement {
             for (id, kg) in h.gut.drain(..) {
                 patch.ground.add_deposit(id, kg);
             }
+            patch.ground.add_loose_matter(&h.gut_matter);
+            h.gut_matter = soc_matter::MatterSample::default();
             patch.ground.soil_water_kg += h.water_kg;
             patch.add_heat(h.heat_j);
             h.tissue_kg = 0.0;
@@ -178,11 +180,8 @@ impl SummarizedSettlement {
                 let part = &mut self.goods[ai].parts[k];
                 let frac = (room.min(0.3) / part.total_kg().max(1e-9)).min(1.0);
                 let slice = part.take_fraction(frac);
-                let food: Vec<(u16, f64)> = slice.comp.iter().copied().filter(|&(id, kg)| id != 0 && kg > 0.0).collect();
-                let meal = body::eat(&mut self.people[i], &food, slice.water_kg, slice.heat_j, table);
-                for &(id, kg) in &meal.waste {
-                    patch.ground.add_deposit(id, kg);
-                }
+                let meal = body::eat_slice_with_room(&mut self.people[i], slice, room, table);
+                patch.ground.add_loose_matter(&meal.waste_matter);
             }
         }
         if self.people[i].water_ratio() < 0.97 {

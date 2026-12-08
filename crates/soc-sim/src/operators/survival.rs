@@ -144,7 +144,7 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
         .nearby_loose_assemblies(pos, 2.0 * step)
         .into_iter()
         .map(|i| &sim.assemblies[i])
-        .filter(|a| a.holder.is_none() && a.enclosure.is_some_and(|e| e.can_shelter_person()))
+        .filter(|a| a.holder.is_none() && a.cavity.is_some_and(|c| c.can_shelter_person()))
         .map(|a| a.pos)
         .take(6);
     let company = nearby_peer_positions.iter().copied().take(6);
@@ -300,28 +300,21 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
             if frac > 0.0 {
                 let microbes = part.microbe_load;
                 let slice = part.take_fraction(frac);
-                let food: smallvec::SmallVec<[(u16, f64); 4]> =
-                    slice.comp.into_iter().filter(|&(id, m)| id != 0 && m > 0.0).collect();
-                let meal = sim.eat_food(idx, pi, &food, slice.water_kg, slice.heat_j, microbes, table);
+                let meal = sim.eat_food_slice(idx, pi, slice, microbes, table);
                 outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
                 outcome.pain_incurred += (meal.toxic_dose * 4.0).min(1.0) as f32;
             }
             if part.dry_kg() < 0.05 {
-                // Return tiny remaining crumbs to patch ground (exact mass + heat conservation).
-                for s in 0..4 {
-                    if part.mix.mat_ids[s] != 0 && part.comp_kg[s] > 0.0 {
-                        sim.region.patches[pi].ground.add_deposit(part.mix.mat_ids[s], part.comp_kg[s]);
-                    }
-                }
+                // Return tiny remaining crumbs to patch ground (exact 24-element + heat conservation).
+                sim.region.patches[pi].ground.add_loose_matter(&part.matter);
                 sim.region.patches[pi].ground.soil_water_kg += part.water_kg;
                 sim.region.patches[pi].add_heat(part.heat_j);
-                part.comp_kg = [0.0; 4];
+                part.matter = soc_matter::MatterSample::default();
                 part.water_kg = 0.0;
                 part.heat_j = 0.0;
             }
         }
-        // Pocket remaining harvested matter: merge into an existing pure held bundle of the same
-        // edible material when possible (conserves exact mass & heat and prevents scrap proliferation).
+        // Pocket remaining harvested matter: merge into an existing soft edible held bundle when possible.
         if part.dry_kg() > 1e-9 {
             let mut merged = false;
             if soft && can_carry(sim, idx, part.total_kg()) {
@@ -329,12 +322,17 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
                 for ai in held_list {
                     if sim.assemblies[ai].parts.len() == 1 {
                         let dst = &mut sim.assemblies[ai].parts[0];
-                        if dst.mix.mat_ids[0] == mat && dst.mix.mat_ids[1] == 0 && dst.total_kg() + part.total_kg() <= 9.0 {
-                            dst.comp_kg[0] += part.comp_kg[0];
-                            dst.water_kg += part.water_kg;
-                            dst.heat_j += part.heat_j;
+                        let same_bond = (dst.matter.bonds.carbohydrate > 0.95 && part.matter.bonds.carbohydrate > 0.95)
+                            || (dst.matter.bonds.protein > 0.95 && part.matter.bonds.protein > 0.95)
+                            || (dst.matter.bonds.lipid > 0.95 && part.matter.bonds.lipid > 0.95);
+                        if same_bond
+                            && body::chewable(&dst.props())
+                            && !body::tastes_bitter(dst, table)
+                            && dst.total_kg() + part.total_kg() <= 9.0
+                        {
+                            let slice = part.take_fraction(1.0);
+                            dst.absorb(&slice);
                             dst.microbe_load = dst.microbe_load.max(part.microbe_load);
-                            dst.sync();
                             merged = true;
                             break;
                         }
@@ -391,8 +389,7 @@ fn taste_bite(sim: &mut Simulation, idx: usize, ai: usize, part: usize, dt_s: f6
     let bite = (meal_cap.min(sim.humans[idx].gut_room_kg()) / p.total_kg().max(1e-9)).min(1.0);
     let microbes = p.microbe_load;
     let slice = p.take_fraction(bite);
-    let food: Vec<_> = slice.comp.into_iter().filter(|&(id, kg)| id != 0 && kg > 0.0).collect();
-    let meal = sim.eat_food(idx, pi, &food, slice.water_kg, slice.heat_j, microbes, table);
+    let meal = sim.eat_food_slice(idx, pi, slice, microbes, table);
     outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
     outcome.pain_incurred += (meal.toxic_dose * 4.0).min(1.0) as f32;
 }
@@ -498,23 +495,26 @@ fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable,
         return;
     }
     let pos = sim.humans[idx].pos;
-    // A held piece of some plant's harvest (fruit, grain, nut) is pressed into the soil.
+    // A held piece of edible carbohydrate/seed matter is pressed into the soil.
     let mut found = None;
     'outer: for ai in held_by_mass(sim, idx) {
         for (k, p) in sim.assemblies[ai].parts.iter().enumerate() {
-            for slot in 0..4 {
-                let id = p.mix.mat_ids[slot];
-                if id == 0 || p.comp_kg[slot] < 0.005 {
-                    continue;
-                }
-                if let Some(sp) = catalog.plants.iter().find(|s| s.harvest_mat_id == id) {
-                    found = Some((ai, k, slot, sp.id, sp.base_traits));
-                    break 'outer;
-                }
+            let dry = p.dry_kg();
+            let c_frac = if dry > 0.0 { p.matter.elem_kg[soc_matter::Element::C as usize] / dry } else { 0.0 };
+            let n_frac = if dry > 0.0 { p.matter.elem_kg[soc_matter::Element::N as usize] / dry } else { 0.0 };
+            if dry >= 0.005
+                && p.matter.bonds.carbohydrate > 0.98
+                && (c_frac - 0.444_466).abs() < 1e-3
+                && n_frac < 1e-6
+                && p.props().bio_utility > 0.2
+                && let Some(sp) = catalog.plants.first()
+            {
+                found = Some((ai, k, sp.id, sp.base_traits));
+                break 'outer;
             }
         }
     }
-    let Some((ai, k, slot, species, base)) = found else { return };
+    let Some((ai, k, species, base)) = found else { return };
     let traits = sim
         .ecology
         .plants
@@ -524,13 +524,15 @@ fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable,
         .map_or(base, |p| p.traits);
     exert_into_patch(sim, idx, 2000.0 * ctx.effort(), table);
     sim.check_for_pruning(ai);
-    let (kg, q) = sim.assemblies[ai].parts[k].take_component(slot, 0.05);
+    let frac = (0.05 / sim.assemblies[ai].parts[k].dry_kg().max(1e-9)).min(1.0);
+    let slice = sim.assemblies[ai].parts[k].take_fraction(frac);
+    let kg = slice.dry_kg();
     let pi = patch_index(sim, pos);
-    sim.region.patches[pi].add_heat(q);
+    sim.region.patches[pi].ground.soil_water_kg += slice.water_kg;
+    sim.region.patches[pi].add_heat(slice.heat_j);
     let mut rng = SplitMix64::new(sim.humans[idx].rng.next_u64());
     if !sim.ecology.plant_seed_cultivated(species, pos, traits, kg, capacity, &mut rng) {
-        let mat = sim.assemblies[ai].parts[k].mix.mat_ids[slot];
-        sim.region.patches[pi].ground.add_deposit(mat, kg);
+        sim.region.patches[pi].ground.add_loose_matter(&slice.matter);
     }
 }
 

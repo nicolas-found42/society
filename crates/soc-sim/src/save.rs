@@ -7,9 +7,9 @@ use soc_core::observability::{EventLevel, OpContext, build_version, events, reco
 use soc_core::{RunMode, SimulationConstants};
 use thiserror::Error;
 
-/// Version 3: Society v2 schema (`ScenarioConfig` v2, multi-band founders, planetary physics,
-/// explicit `RunMode` persistence in header). Rejects legacy v1/v2 saves cleanly.
-pub const SAVE_SCHEMA_VERSION: u32 = 3;
+/// Version 4: Phase 2 24-element matter basis, 6-strata MaCE world, 3D flood-fill cavities,
+/// Port-Hamiltonian/MNA physics, and embodied operators. Rejects earlier save versions cleanly.
+pub const SAVE_SCHEMA_VERSION: u32 = 4;
 pub const ENGINE_BUILD_TAG: &str = "society-0.1.0";
 
 fn hex_hash(h: &[u8; 32]) -> String {

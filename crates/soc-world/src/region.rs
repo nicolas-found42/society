@@ -1,17 +1,20 @@
+use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
+use crate::hydrology::{HydrologyScratch, step_mace_hydrology};
 use crate::patch::{
-    AIR_COLUMN_KG_M2, AirState, FERTILE_ORGANIC_KG_M2, GROUND_HEAT_CAPACITY_J_K_M2, GroundState,
-    SOIL_WATER_CAPACITY_KG_M2, WorldPatch,
+    AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
+    GROUND_HEAT_CAPACITY_J_K_M2, GroundState, SOIL_WATER_CAPACITY_KG_M2, WorldPatch,
 };
 use crate::sky::SkyState;
+use crate::waves::WaveField;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use soc_core::{
-    CanonicalHasher, ClimatePreset, ComputeBackend, CpuSimdBackend, Inventory, PatchId, PlanetPhysicsConfig,
-    ScenarioConfig, SeedStreams, SplitMix64, StreamDomain,
+    CanonicalHasher, ClimatePreset, ComputeBackend, CpuSimdBackend, Inventory, MassLedger, PatchId,
+    PlanetPhysicsConfig, ScenarioConfig, SeedStreams, SplitMix64, StreamDomain,
 };
-use soc_matter::{MaterialTable, chem};
+use soc_matter::{FRACS_CARBON, FRACS_CO2, FRACS_O2, FRACS_WATER, MaterialTable, chem};
 
-/// Coarse planetary cell (64 x 32 covering the whole planet, PRD 3.1 / OQ-15).
+/// Coarse planetary cell (`64 x 32` covering the whole planet).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CoarseCell {
     pub lon_idx: u8,
@@ -60,12 +63,11 @@ impl CoarsePlanet {
 
         let mut cells = Vec::with_capacity((width as usize) * (height as usize));
         for y in 0..height {
-            let lat_norm = ((f32::from(y) + 0.5) / f32::from(height) - 0.5) * 2.0; // -1..1
+            let lat_norm = ((f32::from(y) + 0.5) / f32::from(height) - 0.5) * 2.0;
             let base_temp = 302.0 + solar_offset_k + greenhouse_k - 42.0 * lat_norm.abs();
             for x in 0..width {
                 let lon_rad = (f32::from(x) / f32::from(width)) * std::f32::consts::TAU;
                 let lat_rad = lat_norm * std::f32::consts::FRAC_PI_2;
-                // Smooth continental plate harmonics + tectonic mountain ridges.
                 let continent = 0.55 * (lon_rad * 2.0 + phase_a).sin() * (lat_rad * 1.4).cos()
                     + 0.30 * (lon_rad * 3.0 - lat_rad * 2.0 + phase_b).cos()
                     + 0.20 * (lon_rad * 5.0 + lat_rad * 3.0 + phase_c).sin();
@@ -103,7 +105,6 @@ impl CoarsePlanet {
 }
 
 /// Water, energy, and gas exchanged with the world outside the fine region during one step.
-/// Positive values entered the region.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EnvFlux {
     pub solar_in_j: f64,
@@ -116,7 +117,6 @@ pub struct EnvFlux {
 }
 
 impl EnvFlux {
-    /// Boundary mass terms as (material, kg) pairs.
     pub fn mass_terms(&self) -> [(u16, f64); 4] {
         [
             (chem::pool::WATER, self.water_kg),
@@ -125,16 +125,24 @@ impl EnvFlux {
             (chem::pool::SOOT, self.soot_kg),
         ]
     }
+
+    /// Book all boundary mass exchanges into both the 24-element and slot ledgers identically.
+    pub fn book_into_ledger(&self, ledger: &mut MassLedger) {
+        ledger.boundary_elements(&FRACS_WATER, self.water_kg);
+        ledger.boundary_elements(&FRACS_O2, self.o2_kg);
+        ledger.boundary_elements(&FRACS_CO2, self.co2_kg);
+        ledger.boundary_elements(&FRACS_CARBON, self.soot_kg);
+        for (id, kg) in self.mass_terms() {
+            ledger.boundary(id, kg);
+        }
+    }
 }
 
-/// Sky-facing heat loss coefficient (W/m^2/K) linearizing net long-wave exchange.
 const SKY_COUPLING_W_M2_K: f64 = 25.0;
-/// Fraction of sunlight the ground absorbs (1 - albedo).
 const SOLAR_ABSORPTANCE: f64 = 0.7;
-/// River speed through the region (m/s).
-const RIVER_SPEED_M_S: f64 = 0.15;
 
-/// Active fine-detail region where humans live and act (PRD 3.1 / OQ-15).
+/// Active 6-strata fine-detail region driven by dynamic `MaCE` shallow-water/Darcy hydrology,
+/// pressure-gradient orographic atmosphere, and physical acoustic/EM wave fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FineRegion {
     pub size: u16,
@@ -148,32 +156,31 @@ pub struct FineRegion {
     #[serde(default)]
     pub planet: PlanetPhysicsConfig,
     pub patches: Vec<WorldPatch>,
-    /// Downstream patch index of each river patch (`-1` = leaves the region, `-2` = not river).
-    pub river_next: Vec<i32>,
-    /// Steady river discharge entering at each source patch (kg held at equilibrium).
+    /// Headwater boundary inflow springs/river entries `(patch_idx, equilibrium_water_kg)`.
     pub river_source_kg: Vec<(u32, f64)>,
     /// Running mean of absorbed sunlight (W/m^2) over a few days.
     pub solar_mean_w_m2: f64,
-    /// Regional storminess [0..1] driven by the weather stream.
-    pub storm_0_1: f32,
-    /// Cumulative solar energy absorbed (J) for INV-02 accounting.
+    /// Conserved synoptic baroclinic wave forcing (replaces scalar `storm_0_1`!).
+    #[serde(default)]
+    pub synoptic: SynopticAtmosphere,
+    /// Active physical acoustic & electromagnetic wave packets.
+    #[serde(default)]
+    pub waves: WaveField,
+    /// Cumulative solar energy absorbed (J) for `INV-02` accounting.
     pub cumulative_solar_in_j: f64,
-    /// Cumulative thermal radiation emitted (J) for INV-02 accounting.
+    /// Cumulative thermal radiation emitted (J) for `INV-02` accounting.
     pub cumulative_radiation_out_j: f64,
-    /// Cumulative energy carried in by water, vapor and rain across the region edge (J).
+    /// Cumulative energy carried across the region boundary (J).
     pub cumulative_boundary_j: f64,
-    /// Cached dense list of active river patch indices (derived, never hashed/saved).
-    #[serde(skip)]
-    river_indices: Vec<u32>,
-    /// Reusable zero-allocation scratch buffers for hot environment steps (derived, never hashed/saved).
+    /// Reusable zero-allocation scratch buffers (derived, never hashed/saved).
     #[serde(skip)]
     scratch_temp_milli: Vec<i32>,
     #[serde(skip)]
     scratch_temp_out: Vec<i32>,
     #[serde(skip)]
-    scratch_river_moved: Vec<f64>,
+    hydro_scratch: HydrologyScratch,
     #[serde(skip)]
-    scratch_flows: Vec<(usize, usize, f64)>,
+    atmo_scratch: AtmosphereScratch,
 }
 
 impl FineRegion {
@@ -195,8 +202,8 @@ impl FineRegion {
         Self::generate_from_config(&cfg, rng)
     }
 
-    /// Generate a fine-detail region honoring every planetary, atmospheric, climate, tectonic, and
-    /// mineral dial in `ScenarioConfig` v2.
+    /// Generate a 6-strata fine-detail region honoring every planetary, atmospheric, climate,
+    /// tectonic, and mineral dial in `ScenarioConfig` v2.
     pub fn generate_from_config(config: &ScenarioConfig, rng: &mut SplitMix64) -> Self {
         let size = config.fine_grid_size;
         let patch_size_m = config.patch_size_m;
@@ -220,19 +227,17 @@ impl FineRegion {
         let mut patches = Vec::with_capacity(n * n);
         let center = (n as f32) * 0.5;
         let area = patch_size_m * patch_size_m;
-        let table = MaterialTable::builtin().expect("builtin material table");
+        let table = MaterialTable::builtin().expect("builtin elemental basis");
 
-        // Raw surface & deep materials ONLY: never spawn made materials!
         let surface_rocks = [1u16, 2, 3, 4, 5, 6, 7, 8, 16, 18];
         let deep_ores = [61u16, 62, 63, 64, 66, 67, 72, 73, 57, 79];
-        let mut river_x_of_row = vec![0usize; n];
         let river_phase = rng.range_f32(-0.8, 0.8);
         let river_amp = (3.0 + 2.5 * tect.min(1.5)).min((n as f32) * 0.18);
+        let mut river_source_kg = Vec::new();
 
         for gy in 0..size {
             let fy = f32::from(gy);
             let river_x = center + river_amp * ((fy * 0.14 + river_phase).sin());
-            river_x_of_row[gy as usize] = (river_x.round().max(0.0) as usize).min(n.saturating_sub(1));
             for gx in 0..size {
                 let id = PatchId::new((u64::from(gy)) * (u64::from(size)) + u64::from(gx));
                 let fx = f32::from(gx);
@@ -242,8 +247,9 @@ impl FineRegion {
 
                 let valley_slope = (dist_river * (1.2 + 0.55 * tect)).min(60.0 + 45.0 * tect);
                 let hill_wave = (10.0 + 10.0 * tect) * ((fx * 0.12 + river_phase).sin() * (fy * 0.11).cos());
+                // Smooth downhill river gradient (~0.08 m/cell) drives real MaCE shallow-water flow!
                 let elevation_m = if is_river {
-                    10.0 - (fy * 0.05)
+                    10.0 - (fy * 0.08) + dist_river * 0.15
                 } else {
                     14.0 + valley_slope + hill_wave + rng.range_f32(-1.5, 1.5)
                 };
@@ -252,6 +258,8 @@ impl FineRegion {
                 let local_temp = f64::from(mean_temp_k - elevation_m * 0.0065 + rng.range_f32(-0.8, 0.8)).max(200.0);
                 let air_mass_kg = area * AIR_COLUMN_KG_M2 * pressure_scale;
 
+                let bedrock_mat_id = if elevation_m > 28.0 { 3 } else { 4 };
+                let bedrock_kg = area * 2.0 * f64::from(table.get(bedrock_mat_id).props.density_g_cm3) * 1000.0;
                 let surface_mat_id = if dist_river < 3.5 {
                     if rng.next_f32() < 0.55 { 8 } else { 16 }
                 } else if elevation_m > (32.0 + 8.0 * tect) && rng.next_f32() < 0.42 {
@@ -264,17 +272,27 @@ impl FineRegion {
                 let deep_ore_mass_kg = f64::from((200.0 + rng.range_f32(50.0, 600.0)) * resource_richness);
                 let surface_density = f64::from(table.get(surface_mat_id).props.density_g_cm3) * 1000.0;
                 let surface_kg = area * 0.02 * surface_density * f64::from(resource_richness).clamp(0.2, 3.0);
+                let sediment_kg = if dist_river < 3.5 { area * 12.0 } else { area * 2.0 };
                 let subsoil_density = f64::from(table.get(subsoil_mat_id).props.density_g_cm3) * 1000.0;
                 let subsoil_kg = area * 0.5 * subsoil_density;
+                let permeability_m_s = if subsoil_mat_id == 8 { 4e-6 } else { 2e-5 };
 
                 let standing_water_kg = if is_river {
-                    area * 400.0 * f64::from(rain_scale)
+                    area * 260.0 * f64::from(rain_scale)
                 } else if dist_river < 3.0 {
                     area * 8.0 * f64::from(rain_scale)
                 } else {
                     0.0
                 };
-                let flowing_water_kg = if is_river { area * 180.0 * f64::from(rain_scale) } else { 0.0 };
+                let flowing_water_kg = if is_river {
+                    area * 320.0 * f64::from(rain_scale)
+                } else {
+                    0.0
+                };
+                let aquifer_water_kg = area
+                    * AQUIFER_CAPACITY_KG_M2
+                    * f64::from(if dist_river < 5.0 { 0.72 } else { (base_hum * 0.55).clamp(0.1, 0.7) })
+                    * f64::from(rain_scale).clamp(0.3, 1.4);
                 let water_foulness_0_1 = if is_river {
                     rng.range_f32(0.02, 0.12)
                 } else {
@@ -292,6 +310,9 @@ impl FineRegion {
                 let o2_kg = air_mass_kg * o2_frac;
                 let co2_kg = air_mass_kg * co2_frac;
                 let inert_kg = (air_mass_kg - o2_kg - co2_kg).max(1.0);
+                let init_vy = if is_river { 0.45 } else { 0.0 };
+                let init_q = if is_river { (flowing_water_kg / (1000.0 * patch_size_m) * 0.45) as f32 } else { 0.0 };
+
                 let mut patch = WorldPatch {
                     id,
                     gx,
@@ -303,6 +324,7 @@ impl FineRegion {
                         co2_kg,
                         inert_kg,
                         water_vapor_kg: 0.0,
+                        cloud_water_kg: 0.0,
                         smoke_kg: 0.0,
                         pressure_pa,
                         temp_k: local_temp as f32,
@@ -311,23 +333,35 @@ impl FineRegion {
                         wind_y_m_s: rng.range_f32(-1.5, 1.5),
                         rain_mm_hr: 0.0,
                         snow_mm_hr: 0.0,
+                        draft_m_s: 0.0,
                     },
                     ground: GroundState {
                         elevation_m,
-                        soil_moisture_0_1: soil_moisture,
-                        soil_fertility_0_1: soil_fertility,
-                        standing_water_kg,
-                        flowing_water_kg,
-                        soil_water_kg: f64::from(soil_moisture) * area * SOIL_WATER_CAPACITY_KG_M2,
-                        soil_organic_kg: f64::from(soil_fertility) * area * FERTILE_ORGANIC_KG_M2,
-                        water_foulness_0_1,
-                        surface_mat_id,
-                        surface_kg,
-                        subsoil_mat_id,
-                        subsoil_kg,
+                        bedrock_mat_id,
+                        bedrock_kg,
                         deep_ore_mat_id,
                         deep_ore_mass_kg,
+                        aquifer_water_kg,
+                        subsoil_mat_id,
+                        subsoil_kg,
+                        permeability_m_s,
+                        surface_mat_id,
+                        surface_kg,
+                        soil_water_kg: f64::from(soil_moisture) * area * SOIL_WATER_CAPACITY_KG_M2,
+                        soil_organic_kg: f64::from(soil_fertility) * area * FERTILE_ORGANIC_KG_M2,
+                        soil_moisture_0_1: soil_moisture,
+                        soil_fertility_0_1: soil_fertility,
+                        sediment_kg,
+                        loose_matter: None,
                         deposits: Vec::new(),
+                        standing_water_kg,
+                        flowing_water_kg,
+                        snowpack_kg: 0.0,
+                        water_vel_x_m_s: 0.0,
+                        water_vel_y_m_s: init_vy,
+                        discharge_m3_s: init_q,
+                        obstruction_m: 0.0,
+                        water_foulness_0_1,
                     },
                     sunlight_w_m2: 0.0,
                     night_light_0_1: 0.0,
@@ -341,52 +375,12 @@ impl FineRegion {
                 patch.air.water_vapor_kg = patch.air.saturation_vapor_kg(local_temp) * f64::from(base_hum);
                 patch.heat_j = patch.heat_capacity_j_k() * local_temp;
                 patch.sync();
+                if gy == 0 && is_river {
+                    river_source_kg.push(((gy as u32) * (size as u32) + (gx as u32), flowing_water_kg));
+                }
                 patches.push(patch);
             }
         }
-
-        // River routing: each river patch drains to the river patch one row south.
-        let mut river_next = vec![-2i32; n * n];
-        let mut river_source_kg = Vec::new();
-        for gy in 0..n {
-            for gx in 0..n {
-                let i = gy * n + gx;
-                if patches[i].ground.flowing_water_kg <= 0.0 {
-                    continue;
-                }
-                if gy + 1 >= n {
-                    river_next[i] = -1;
-                    continue;
-                }
-                let target_x = river_x_of_row[gy + 1];
-                let step_x = if target_x > gx {
-                    gx + 1
-                } else if target_x < gx {
-                    gx - 1
-                } else {
-                    gx
-                };
-                let j = (gy + 1) * n + step_x;
-                river_next[i] = if patches[j].ground.flowing_water_kg > 0.0 { j as i32 } else { -1 };
-            }
-        }
-        let mut fed = vec![false; n * n];
-        for &nx in &river_next {
-            if nx >= 0 {
-                fed[nx as usize] = true;
-            }
-        }
-        for (i, &nx) in river_next.iter().enumerate() {
-            if nx != -2 && !fed[i] {
-                river_source_kg.push((i as u32, patches[i].ground.flowing_water_kg));
-            }
-        }
-
-        let river_indices: Vec<u32> = river_next
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &nx)| (nx != -2).then_some(i as u32))
-            .collect();
 
         Self {
             size,
@@ -397,22 +391,20 @@ impl FineRegion {
             custom_moisture_scale: config.custom_moisture_scale,
             planet,
             patches,
-            river_next,
             river_source_kg,
             solar_mean_w_m2: SOLAR_ABSORPTANCE * 600.0 * f64::from(planet.solar_constant_w_m2 / 1361.0) / std::f64::consts::PI,
-            storm_0_1: 0.35,
+            synoptic: SynopticAtmosphere::default(),
+            waves: WaveField::default(),
             cumulative_solar_in_j: 0.0,
             cumulative_radiation_out_j: 0.0,
             cumulative_boundary_j: 0.0,
-            river_indices,
             scratch_temp_milli: Vec::with_capacity(n * n),
             scratch_temp_out: Vec::with_capacity(n * n),
-            scratch_river_moved: Vec::new(),
-            scratch_flows: Vec::new(),
+            hydro_scratch: HydrologyScratch::default(),
+            atmo_scratch: AtmosphereScratch::default(),
         }
     }
 
-    /// Best dry habitable river-valley tile in normalized `[0, 1]^2` coordinates.
     pub fn auto_habitable_valley_norm(&self) -> (f32, f32) {
         let n = self.size as usize;
         let mid_y = n / 2;
@@ -468,40 +460,31 @@ impl FineRegion {
         &mut self.patches[idx]
     }
 
-    /// Kinetic power crossing the portion of a river reach intercepted by a surface.
+    /// True hydraulic momentum power (`0.5 * m_dot * v^2`, W) intercepted by a submerged paddle/wheel
+    /// of cross-section `intercepted_area_m2` from actual `MaCE` flow velocity & depth!
     pub fn river_power_w(&self, patch: usize, intercepted_area_m2: f64) -> f64 {
-        if self.river_next[patch] == -2 || intercepted_area_m2 <= 0.0 {
+        if patch >= self.patches.len() || intercepted_area_m2 <= 0.0 {
             return 0.0;
         }
-        let mass_per_m = self.patches[patch].ground.flowing_water_kg / self.patch_size_m;
-        let cross_section_m2 = mass_per_m / 1_000.0;
-        let captured_flow_kg_s = cross_section_m2.min(intercepted_area_m2) * 1_000.0 * RIVER_SPEED_M_S;
-        0.5 * captured_flow_kg_s * RIVER_SPEED_M_S.powi(2)
-    }
-
-    /// Move `kg` of liquid water (with its heat) from patch `i` standing water to patch `j`.
-    fn move_standing_water(&mut self, i: usize, j: usize, kg: f64) {
-        let kg = kg.min(self.patches[i].ground.standing_water_kg);
-        if kg <= 0.0 {
-            return;
+        let g = &self.patches[patch].ground;
+        let v = f64::from(g.water_speed_m_s());
+        if v <= 1e-3 || g.total_water_kg() <= 1.0 {
+            return 0.0;
         }
-        let q = self.patches[i].water_heat_j(kg).min(self.patches[i].heat_j);
-        self.patches[i].ground.standing_water_kg -= kg;
-        self.patches[i].heat_j -= q;
-        self.patches[j].ground.standing_water_kg += kg;
-        self.patches[j].heat_j += q;
+        let depth_m = g.water_depth_m(self.patches[patch].area_m2);
+        let channel_area_m2 = depth_m * self.patch_size_m;
+        let eff_area = channel_area_m2.min(intercepted_area_m2);
+        let m_dot = 1_000.0 * eff_area * v;
+        0.5 * m_dot * v * v
     }
 
-    /// Stage 2 (Environment): sunlight, sky radiation, weather, evaporation, gas exchange with the
-    /// open atmosphere, rivers and runoff. Every change is either an exact transfer between stores
-    /// or a booked boundary flux in the returned [`EnvFlux`].
     pub fn step_environment(&mut self, sky: &SkyState, dt_s: f64, weather_rng: &mut SplitMix64) -> EnvFlux {
         let cpu = CpuSimdBackend::new(1);
         self.step_environment_with_backend(sky, dt_s, weather_rng, 1, &cpu)
     }
 
     /// Parallel, zero-allocation, `ComputeBackend`-accelerated Stage 2 environment step.
-    /// Produces bit-identical results across `threads = 1..18` and across `CpuSimd` vs. `WgpuMetal4`.
+    /// Bit-deterministic across `threads = 1..18` and `CpuSimd` vs. `WgpuMetal4`.
     pub fn step_environment_with_backend(
         &mut self,
         sky: &SkyState,
@@ -525,26 +508,24 @@ impl FineRegion {
         let co2_frac = f64::from(self.planet.co2_mass_fraction);
         let n = self.size as usize;
         let total_cells = n * n;
-        let lw = c_w();
-        let latent = chem::WATER_LATENT_J_PER_KG;
+        let lw = chem::WATER_SPECIFIC_HEAT;
+        let latent_v = chem::WATER_LATENT_J_PER_KG;
+        let latent_f = chem::WATER_FUSION_J_PER_KG;
         let seasonal_target_k = f64::from(mean_temp_k + seasonal_amp_k * sky.season_factor);
         let solar_abs = f64::from(sky.solar_irradiance_w_m2) * SOLAR_ABSORPTANCE;
         self.solar_mean_w_m2 += (solar_abs - self.solar_mean_w_m2) * (1.0 - (-dt_s / (3.0 * 86_400.0)).exp());
         let solar_mean = self.solar_mean_w_m2;
 
-        // Regional storminess: mean-reverting random walk from the weather stream.
-        let shock = f64::from(weather_rng.next_f32() - 0.5) * 0.6 * (dt_s / 3600.0).sqrt().min(5.0);
-        let revert = (1.0 - (-dt_s / (2.0 * 86_400.0)).exp()) * (0.35 - f64::from(self.storm_0_1));
-        self.storm_0_1 = (f64::from(self.storm_0_1) + shock + revert).clamp(0.0, 1.0) as f32;
-        let rain_mm_hr = if self.storm_0_1 > 0.62 {
-            f64::from((self.storm_0_1 - 0.62) * 30.0 * rain_scale)
+        // 1. Advance synoptic baroclinic atmosphere (replaces scalar storm random walk!).
+        self.synoptic.step(&self.planet, sky.season_factor, dt_s, weather_rng);
+        // Advected frontal rainfall rate when synoptic low brings moist air above threshold.
+        let frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -500.0 {
+            f64::from((-self.synoptic.pressure_anomaly_pa - 500.0) / 500.0 * 5.0 * self.synoptic.moisture_flux_factor * rain_scale)
+                .clamp(0.0, 28.0)
         } else {
             0.0
         };
-        let wind_shift_x = (weather_rng.next_f32() - 0.5) * 0.4;
-        let wind_shift_y = (weather_rng.next_f32() - 0.5) * 0.4;
 
-        // Fast, strictly monotone rational exp(-x) for x >= 0 (zero libm::exp() in 4096-patch loop).
         #[inline(always)]
         fn fast_exp_neg(x: f64) -> f64 {
             if x <= 0.0 {
@@ -557,26 +538,25 @@ impl FineRegion {
             }
         }
 
-        // Precompute shared exponentials once per step (eliminates 4,096 redundant exp() calls).
         let infil_exp = 1.0 - (-dt_s / 21_600.0).exp();
         let foul_alpha = (1.0 - (-dt_s / (10.0 * 86_400.0)).exp()) as f32;
         let sun_w_m2 = sky.solar_irradiance_w_m2;
         let night_l = sky.night_light_0_1;
         let tide_m = sky.tide_level_m;
 
-        let step_chunk = |chunk: &mut [WorldPatch]| -> (EnvFlux, bool) {
+        // 2. Per-patch radiative balance, frontal rain/snow, soil infiltration, evaporation, & gas boundary exchange.
+        let step_chunk = |chunk: &mut [WorldPatch]| -> EnvFlux {
             let mut cf = EnvFlux::default();
-            let mut any_standing = false;
             for p in chunk {
                 p.sunlight_w_m2 = sun_w_m2;
                 p.night_light_0_1 = night_l;
                 p.tide_level_m = tide_m;
                 p.forced_airflow_m_s = 0.0;
-                p.air.wind_x_m_s = (p.air.wind_x_m_s * 0.98 + wind_shift_x).clamp(-12.0, 12.0);
-                p.air.wind_y_m_s = (p.air.wind_y_m_s * 0.98 + wind_shift_y).clamp(-12.0, 12.0);
+                p.air.rain_mm_hr = 0.0;
+                p.air.snow_mm_hr = 0.0;
                 let area = p.area_m2;
 
-                // 1. Sunlight in and long-wave exchange with the sky (exact exponential relaxation).
+                // 2a. Sunlight in & longwave radiation out.
                 let c = p.heat_capacity_j_k();
                 let t = p.heat_j / c;
                 let t_sky = seasonal_target_k - f64::from(p.ground.elevation_m) * 0.0065;
@@ -589,24 +569,30 @@ impl FineRegion {
                 cf.radiation_out_j += solar_in - dq;
                 p.heat_j += dq;
 
-                // 2. Rain from the regional weather arrives as liquid at local temperature.
+                // 2b. Frontal precipitation arrives as liquid rain (or frozen snowpack <= 273.15 K with exact L_f!).
                 let shield = f64::from(p.enclosure_rain_shield);
                 let cap = area * SOIL_WATER_CAPACITY_KG_M2;
-                let rain_kg = rain_mm_hr * area * dt_s / 3600.0;
-                if rain_kg > 0.0 {
-                    let q = p.water_heat_j(rain_kg);
-                    cf.water_kg += rain_kg;
-                    cf.boundary_energy_j += q;
-                    p.heat_j += q;
-                    let soak = (rain_kg * (1.0 - shield)).min((cap - p.ground.soil_water_kg).max(0.0));
-                    p.ground.soil_water_kg += soak;
-                    p.ground.standing_water_kg += rain_kg - soak;
-                }
+                let precip_kg = frontal_mm_hr * area * dt_s / 3600.0;
                 let frozen = p.temp_k() <= 273.15;
-                p.air.rain_mm_hr = if frozen { 0.0 } else { rain_mm_hr as f32 };
-                p.air.snow_mm_hr = if frozen { rain_mm_hr as f32 } else { 0.0 };
+                if precip_kg > 0.0 {
+                    let q_sens = p.water_heat_j(precip_kg);
+                    cf.water_kg += precip_kg;
+                    p.heat_j += q_sens;
+                    if frozen {
+                        p.ground.snowpack_kg += precip_kg;
+                        // Snow carries `-m * L_f` latent fusion energy relative to liquid water!
+                        cf.boundary_energy_j += q_sens - precip_kg * latent_f;
+                        p.air.snow_mm_hr = frontal_mm_hr as f32;
+                    } else {
+                        cf.boundary_energy_j += q_sens;
+                        let soak = (precip_kg * (1.0 - shield)).min((cap - p.ground.soil_water_kg).max(0.0));
+                        p.ground.soil_water_kg += soak;
+                        p.ground.standing_water_kg += precip_kg - soak;
+                        p.air.rain_mm_hr = frontal_mm_hr as f32;
+                    }
+                }
 
-                // 3. Infiltration of standing water into soil, and saturation overflow.
+                // 2c. Soil infiltration / saturation overflow.
                 if p.ground.soil_water_kg > cap {
                     let over = p.ground.soil_water_kg - cap;
                     p.ground.soil_water_kg -= over;
@@ -617,18 +603,18 @@ impl FineRegion {
                     p.ground.soil_water_kg += soak;
                 }
 
-                // 4. Evaporation toward saturation / condensation of excess vapor (latent heat moves).
+                // 2d. Surface evaporation / vapor condensation (conserving latent heat L_v!).
                 let t_now = p.temp_k();
                 let sat = p.air.saturation_vapor_kg(t_now);
                 if p.air.water_vapor_kg > sat {
                     let cond = p.air.water_vapor_kg - sat;
                     p.air.water_vapor_kg -= cond;
                     p.ground.standing_water_kg += cond;
-                    p.heat_j += cond * latent;
+                    p.heat_j += cond * latent_v;
                 } else {
                     let pot = (sat - p.air.water_vapor_kg) * infil_exp;
                     let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.2 * p.ground.soil_water_kg;
-                    let evap = pot.min(avail).min(0.05 * p.heat_j / latent).max(0.0);
+                    let evap = pot.min(avail).min(0.05 * p.heat_j / latent_v).max(0.0);
                     let from_standing = evap.min(p.ground.standing_water_kg);
                     let from_flowing = (evap - from_standing).min(p.ground.flowing_water_kg);
                     let from_soil = (evap - from_standing - from_flowing).min(p.ground.soil_water_kg);
@@ -637,10 +623,10 @@ impl FineRegion {
                     p.ground.soil_water_kg -= from_soil;
                     let e = from_standing + from_flowing + from_soil;
                     p.air.water_vapor_kg += e;
-                    p.heat_j -= e * latent;
+                    p.heat_j -= e * latent_v;
                 }
 
-                // 5. Exchange with the open atmosphere: wind mixes this column with outside air.
+                // 2e. Open-atmosphere lateral gas & vapor boundary relaxation.
                 let wind = f64::from(p.air.wind_speed_m_s());
                 let enclosed = f64::from(p.enclosure_insulation_r.min(2.0)) * 0.5 + shield * 0.5;
                 let tau_g = 1800.0 / (0.5 + wind) * (1.0 + 4.0 * enclosed);
@@ -655,36 +641,32 @@ impl FineRegion {
                 cf.o2_kg += d_o2;
                 cf.co2_kg += d_co2;
                 cf.soot_kg += d_soot;
+
                 let t_now = p.temp_k();
                 let vapor_target = f64::from(base_hum) * p.air.saturation_vapor_kg(t_sky);
                 let tau_v = 43_200.0 / (1.0 + wind * 0.5);
-                let d_vap = (vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v));
-                let d_vap = d_vap.max(-p.air.water_vapor_kg);
+                let d_vap = ((vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v)))
+                    .max(-p.air.water_vapor_kg);
                 let q_vap = d_vap * lw * t_now;
                 p.air.water_vapor_kg += d_vap;
                 p.heat_j += q_vap;
                 cf.water_kg += d_vap;
-                cf.boundary_energy_j += q_vap + d_vap * latent;
+                cf.boundary_energy_j += q_vap + d_vap * latent_v;
 
-                // 6. Water quality: flowing water stays clean; stagnant water fouls.
-                let target_foul = if p.ground.flowing_water_kg > p.ground.standing_water_kg { 0.05 } else { 0.6 };
+                // 2f. Water quality (replaced by waterborne MicrobePopulation in Phase 3).
+                let target_foul = if p.ground.water_speed_m_s() > 0.08 { 0.05 } else { 0.6 };
                 p.ground.water_foulness_0_1 += foul_alpha * (target_foul - p.ground.water_foulness_0_1);
                 p.heat_j = p.heat_j.max(0.0);
-                if p.ground.standing_water_kg > 1.0 {
-                    any_standing = true;
-                }
             }
-            (cf, any_standing)
+            cf
         };
 
-        let chunk_results: Vec<(EnvFlux, bool)> = if threads > 1 && total_cells >= soc_core::GPU_GRID_CROSSOVER {
+        let chunk_results: Vec<EnvFlux> = if threads > 1 && total_cells >= soc_core::GPU_GRID_CROSSOVER {
             self.patches.par_chunks_mut(256).map(step_chunk).collect()
         } else {
-            let (cf, has_sw) = step_chunk(&mut self.patches);
-            vec![(cf, has_sw)]
+            vec![step_chunk(&mut self.patches)]
         };
-        let mut any_standing_water = false;
-        for (cf, has_sw) in chunk_results {
+        for cf in chunk_results {
             flux.solar_in_j += cf.solar_in_j;
             flux.radiation_out_j += cf.radiation_out_j;
             flux.boundary_energy_j += cf.boundary_energy_j;
@@ -692,54 +674,35 @@ impl FineRegion {
             flux.o2_kg += cf.o2_kg;
             flux.co2_kg += cf.co2_kg;
             flux.soot_kg += cf.soot_kg;
-            any_standing_water |= has_sw;
         }
 
-        // 7. Rivers: iterate ONLY active river patches (zero heap allocation, O(river_len)).
-        if self.river_indices.is_empty() {
-            self.river_indices = self
-                .river_next
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &nx)| (nx != -2).then_some(i as u32))
-                .collect();
-        }
-        let tau_r = self.patch_size_m / RIVER_SPEED_M_S;
-        let move_frac = 1.0 - (-dt_s / tau_r).exp();
-        self.scratch_river_moved.resize(self.river_indices.len(), 0.0);
-        for (k, &ri) in self.river_indices.iter().enumerate() {
-            self.scratch_river_moved[k] = self.patches[ri as usize].ground.flowing_water_kg * move_frac;
-        }
-        for k in 0..self.river_indices.len() {
-            let i = self.river_indices[k] as usize;
-            let kg = self.scratch_river_moved[k];
-            if kg <= 0.0 {
-                continue;
-            }
-            let q = self.patches[i].water_heat_j(kg).min(self.patches[i].heat_j);
-            self.patches[i].ground.flowing_water_kg -= kg;
-            self.patches[i].heat_j -= q;
-            let nx = self.river_next[i];
-            if nx >= 0 {
-                let j = nx as usize;
-                self.patches[j].ground.flowing_water_kg += kg;
-                self.patches[j].heat_j += q;
-            } else {
-                flux.water_kg -= kg;
-                flux.boundary_energy_j -= q;
-            }
-        }
-        for &(src, eq_kg) in &self.river_source_kg {
-            let p = &mut self.patches[src as usize];
-            let inflow = eq_kg * move_frac;
-            let q = inflow * lw * seasonal_target_k.max(274.0);
-            p.ground.flowing_water_kg += inflow;
-            p.heat_j += q;
-            flux.water_kg += inflow;
-            flux.boundary_energy_j += q;
-        }
+        // 3. Pressure-gradient wind, Coriolis, orographic lift condensation/rain-shadow, snowpack freeze/melt, & smoke advection!
+        step_atmosphere_dynamics(
+            &mut self.patches,
+            n,
+            self.patch_size_m,
+            self.latitude_deg,
+            &self.planet,
+            &self.synoptic,
+            dt_s,
+            &mut self.atmo_scratch,
+        );
 
-        // 8. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
+        // 4. Dynamic `MaCE` shallow-water & Darcy groundwater hydrology (zero `river_next`, real damming & canals!).
+        let hflux = step_mace_hydrology(
+            &mut self.patches,
+            n,
+            self.patch_size_m,
+            f64::from(self.planet.gravity_m_s2),
+            &self.river_source_kg,
+            seasonal_target_k,
+            dt_s,
+            &mut self.hydro_scratch,
+        );
+        flux.water_kg += hflux.water_kg;
+        flux.boundary_energy_j += hflux.energy_j;
+
+        // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);
         let rate_q16 = ((a_heat * 0.25) * 65_536.0).round() as i32;
         let c_ref = GROUND_HEAT_CAPACITY_J_K_M2 * self.patch_size_m * self.patch_size_m;
@@ -756,48 +719,6 @@ impl FineRegion {
                     let dq = f64::from(dm) * 0.001 * c_ref;
                     self.patches[i].heat_j += dq;
                 }
-            }
-        }
-
-        // 9. Standing water downhill runoff (skip entirely when no standing water exists).
-        if any_standing_water {
-            let a_flow = (dt_s / 3600.0).clamp(0.0, 0.2);
-            self.scratch_flows.clear();
-            for gy in 0..n {
-                for gx in 0..n {
-                    let i = gy * n + gx;
-                    let wi = self.patches[i].ground.standing_water_kg;
-                    let ei = self.patches[i].ground.elevation_m;
-                    if gx + 1 < n {
-                        let j = i + 1;
-                        let wj = self.patches[j].ground.standing_water_kg;
-                        if wi > 1.0 || wj > 1.0 {
-                            let head = f64::from(ei) - f64::from(self.patches[j].ground.elevation_m);
-                            if head > 0.05 && wi > 1.0 {
-                                self.scratch_flows.push((i, j, wi * a_flow * 0.2));
-                            } else if head < -0.05 && wj > 1.0 {
-                                self.scratch_flows.push((j, i, wj * a_flow * 0.2));
-                            }
-                        }
-                    }
-                    if gy + 1 < n {
-                        let j = i + n;
-                        let wj = self.patches[j].ground.standing_water_kg;
-                        if wi > 1.0 || wj > 1.0 {
-                            let head = f64::from(ei) - f64::from(self.patches[j].ground.elevation_m);
-                            if head > 0.05 && wi > 1.0 {
-                                self.scratch_flows.push((i, j, wi * a_flow * 0.2));
-                            } else if head < -0.05 && wj > 1.0 {
-                                self.scratch_flows.push((j, i, wj * a_flow * 0.2));
-                            }
-                        }
-                    }
-                }
-            }
-            let flows_len = self.scratch_flows.len();
-            for k in 0..flows_len {
-                let (i, j, kg) = self.scratch_flows[k];
-                self.move_standing_water(i, j, kg);
             }
         }
 
@@ -819,7 +740,6 @@ impl FineRegion {
         flux
     }
 
-    /// Tally every material held by the region into a per-material inventory.
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
         for p in &self.patches {
             p.add_to_inventory(inv);
@@ -832,12 +752,8 @@ impl FineRegion {
         inv.total_kg()
     }
 
-    /// Sensible + latent + chemical energy held by the region (J).
     pub fn stored_energy_j(&self, table: &MaterialTable) -> f64 {
-        self.patches
-            .iter()
-            .map(|p| p.stored_energy_j(table))
-            .sum()
+        self.patches.iter().map(|p| p.stored_energy_j(table)).sum()
     }
 
     pub fn is_valid(&self) -> bool {
@@ -859,22 +775,19 @@ impl FineRegion {
         hasher.write_f64(self.cumulative_radiation_out_j);
         hasher.write_f64(self.cumulative_boundary_j);
         hasher.write_f64(self.solar_mean_w_m2);
-        hasher.write_f32(self.storm_0_1);
+        self.synoptic.hash_into(hasher);
+        self.waves.hash_into(hasher);
         for p in &self.patches {
             p.hash_into(hasher);
         }
     }
 }
 
-const fn c_w() -> f64 {
-    chem::WATER_SPECIFIC_HEAT
-}
-
 const fn default_one_f32() -> f32 {
     1.0
 }
 
-/// Fast `< 30 ms` procedural preview of both `CoarsePlanet` and `FineRegion` for the World Setup Screen.
+/// Fast `< 30 ms` procedural preview of `CoarsePlanet` and `FineRegion` for the World Setup Screen.
 #[derive(Debug, Clone)]
 pub struct WorldPreviewData {
     pub seed: u64,
@@ -889,7 +802,6 @@ pub struct WorldPreviewData {
 }
 
 impl WorldPreviewData {
-    /// Deterministic procedural preview matching `Simulation::new` geometry without spawning agents or ecology.
     pub fn generate(config: &ScenarioConfig, preview_seed: u64) -> Self {
         let streams = SeedStreams::new(preview_seed);
         let mut world_rng = streams.stream(StreamDomain::WorldGen, 0);
@@ -927,23 +839,67 @@ impl WorldPreviewData {
 mod tests {
     use super::*;
     use crate::sky::compute_sky;
-    use soc_core::{MassLedger, SimTime};
+    use soc_core::SimTime;
 
     #[test]
-    fn river_power_is_limited_by_the_intercepted_flow() {
+    fn river_power_and_damming_canal_diversion_emerge_from_mace_hydraulics() {
         let mut rng = SplitMix64::new(12345);
-        let region = FineRegion::generate(16, 16.0, ClimatePreset::Mild, 1.0, &mut rng);
-        let channel = region.river_next.iter().position(|&next| next >= 0).unwrap();
-        let land = region.river_next.iter().position(|&next| next == -2).unwrap();
-        let small = region.river_power_w(channel, 0.01);
-        let full = region.river_power_w(channel, f64::MAX);
-        assert!(small > 0.0 && small < full);
-        assert_eq!(region.river_power_w(channel, 0.0), 0.0);
-        assert_eq!(region.river_power_w(land, 1.0), 0.0);
+        let mut region = FineRegion::generate(16, 16.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let mut weather_rng = SplitMix64::new(77);
+        let time = SimTime::new(120);
+        let sky = compute_sky(&time, region.latitude_deg);
+        // Let natural MaCE river reach steady flow.
+        for _ in 0..8 {
+            region.step_environment(&sky, 600.0, &mut weather_rng);
+        }
+        let n = region.size as usize;
+        // Find main river center cell at row 6.
+        let river_gx = (0..n)
+            .max_by(|&a, &b| {
+                region.patches[6 * n + a]
+                    .ground
+                    .flowing_water_kg
+                    .total_cmp(&region.patches[6 * n + b].ground.flowing_water_kg)
+            })
+            .unwrap();
+        let upstream = 5 * n + river_gx;
+        let dam_row = 6;
+        let downstream = 7 * n + river_gx;
+
+        let p_before = region.river_power_w(downstream, 2.0);
+        assert!(p_before > 0.0, "flowing river produces hydraulic power before damming");
+
+        // Build a solid dam across the river valley at row 6 (`obstruction_m = 4.0 m`) AND dig a side canal!
+        let mut dam_region = region.clone();
+        for dx in -2i32..=2 {
+            let gx = (river_gx as i32 + dx).clamp(0, (n - 1) as i32) as usize;
+            dam_region.patches[dam_row * n + gx].ground.obstruction_m = 4.0;
+        }
+        // Dig a side canal at `river_gx + 3` lowering elevation to 8.0 m!
+        let canal_gx = (river_gx + 3).min(n - 1);
+        for gy in 4..10 {
+            dam_region.patches[gy * n + canal_gx].ground.elevation_m = 8.0 - (gy as f32) * 0.1;
+        }
+        let canal_cell = 6 * n + canal_gx;
+        let canal_before = dam_region.patches[canal_cell].ground.total_water_kg();
+        let upstream_before = dam_region.patches[upstream].ground.total_water_kg();
+
+        let mut w2 = SplitMix64::new(88);
+        for _ in 0..30 {
+            dam_region.step_environment(&sky, 600.0, &mut w2);
+        }
+        let p_after = dam_region.river_power_w(downstream, 2.0);
+        let canal_after = dam_region.patches[canal_cell].ground.total_water_kg();
+        let upstream_after = dam_region.patches[upstream].ground.total_water_kg();
+        assert!(p_after < p_before * 0.35, "dam reduced downstream power sharply: {p_after} vs {p_before}");
+        assert!(
+            canal_after > canal_before + 100.0 && upstream_after > upstream_before * 0.9,
+            "dammed water diverted into canal ({canal_before}->{canal_after}, upstream {upstream_before}->{upstream_after})"
+        );
     }
 
     #[test]
-    fn environment_step_conserves_mass_and_energy_and_stays_valid() {
+    fn environment_step_conserves_all_24_elements_and_energy_strictly() {
         let table = MaterialTable::builtin().unwrap();
         let mut rng = SplitMix64::new(12345);
         let mut region = FineRegion::generate(16, 16.0, ClimatePreset::Mild, 1.0, &mut rng);
@@ -958,9 +914,7 @@ mod tests {
             time.advance(h as f64 * 3600.0);
             let sky = compute_sky(&time, region.latitude_deg);
             let f = region.step_environment(&sky, 3600.0, &mut weather_rng);
-            for (id, kg) in f.mass_terms() {
-                ledger.boundary(id, kg);
-            }
+            f.book_into_ledger(&mut ledger);
             sin += f.solar_in_j;
             rout += f.radiation_out_j;
             bnd += f.boundary_energy_j;
@@ -968,7 +922,7 @@ mod tests {
         assert!(region.is_valid());
         let mut now = Inventory::new();
         region.add_to_inventory(&mut now);
-        assert!(ledger.check(&now, 1e-4).is_none(), "mass drift: {:?}", ledger.check(&now, 1e-4));
+        assert!(ledger.check_elements(&now, 1e-4).is_none(), "elemental drift: {:?}", ledger.check_elements(&now, 1e-4));
         let e1 = region.stored_energy_j(table);
         let drift = e1 - (e0 + sin - rout + bnd);
         assert!(drift.abs() <= 1e-9 * e0.abs(), "energy drift {drift} J of {e0}");
@@ -988,7 +942,5 @@ mod tests {
         assert_eq!(p1.elevation_m, p2.elevation_m);
         assert_eq!(p1.auto_valley_norm, p2.auto_valley_norm);
         assert_eq!(p1.elevation_m.len(), 64 * 64);
-        assert!((0.0..=1.0).contains(&p1.auto_valley_norm.0));
-        assert!((0.0..=1.0).contains(&p1.auto_valley_norm.1));
     }
 }

@@ -1111,8 +1111,8 @@ fn main() -> ExitCode {
                     }
                 }
                 // 2. Heating: higher temperature raises thermal energy monotonically.
-                let cold_p = PhysicalPart::new(PartId(10), MaterialMix::pure(mat_id), a.parts[0].geom, light_m, 290.0);
-                let hot_p = PhysicalPart::new(PartId(11), MaterialMix::pure(mat_id), a.parts[0].geom, light_m, 650.0);
+                let cold_p = PhysicalPart::new(PartId(10), MaterialMix::pure(mat_id), a.parts[0].geom.clone(), light_m, 290.0);
+                let hot_p = PhysicalPart::new(PartId(11), MaterialMix::pure(mat_id), a.parts[0].geom.clone(), light_m, 650.0);
                 if hot_p.thermal_energy_j(table) <= cold_p.thermal_energy_j(table) {
                     failures += 1;
                     if logged_failures < MAX_LOGGED_FUZZ_FAILURES {
@@ -1131,7 +1131,7 @@ fn main() -> ExitCode {
                 let mut ductile = PhysicalPart::new(PartId(14), MaterialMix::pure(81), PartGeometry::from_box_and_edge(0.12, 0.08, 0.06, 0.6, 4000.0, 1.2), 0.6, 293.0);
                 let f_brittle = evaluate_strike_fracture(&striker, &mut brittle, 18.0, PartId(15), table);
                 let f_ductile = evaluate_strike_fracture(&striker, &mut ductile, 18.0, PartId(16), table);
-                if !(f_brittle.fractured && !f_ductile.fractured && ductile.work_hardening > 0.0) {
+                if !(f_brittle.fractured && !f_ductile.fractured && ductile.matter.work_hardening > 0.0) {
                     failures += 1;
                     if logged_failures < MAX_LOGGED_FUZZ_FAILURES {
                         logged_failures += 1;

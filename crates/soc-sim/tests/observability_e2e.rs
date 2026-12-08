@@ -42,8 +42,8 @@ fn injected_inv01_violation_and_settlement_transitions_are_reconstructible_from_
     let idx = sim.summarize_group(SettlementId(7), &group);
     sim.expand_settlement(idx);
 
-    // Inject an unbooked mass drift into a conserved component store to trigger INV-01 (>= 60 sim s).
-    sim.assemblies[0].parts[0].comp_kg[0] += 1.5;
+    // Inject an unbooked mass drift into a conserved elemental store to trigger INV-01.
+    sim.assemblies[0].parts[0].matter.elem_kg[soc_matter::Element::Si as usize] += 1.5;
     let mut viol = None;
     for _ in 0..10 {
         let res = sim.step();

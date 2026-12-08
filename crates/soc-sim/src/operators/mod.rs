@@ -6,12 +6,9 @@
 //! stores; nothing is created or deleted. Outcomes are what the person's body and senses register
 //! afterward, never a verdict from the operator about what "worked".
 
-pub mod chemical;
-pub mod electromagnetic;
-pub mod mechanical;
+pub mod embodied;
 pub mod social;
 pub mod survival;
-pub mod thermal;
 
 use crate::body;
 use crate::engine::{REACH_M, Simulation};
@@ -86,12 +83,13 @@ pub fn execute_operator(
         | ActionOp::SeekCompany
         | ActionOp::PlantSeed
         | ActionOp::TendAnimal => survival::execute(sim, op, ctx, table, catalog, &mut outcome),
-        ActionOp::Strike | ActionOp::Grind | ActionOp::Cut | ActionOp::Spin | ActionOp::Press | ActionOp::Bend => {
-            mechanical::execute(sim, op, ctx, table, &mut outcome);
+        ActionOp::ApplyImpulse
+        | ActionOp::ApplySustainedForce
+        | ActionOp::TransferMatter
+        | ActionOp::BlowAir => {
+            embodied::execute(sim, op, ctx, table, &mut outcome);
         }
         ActionOp::BundledSkill => {
-            // A learned chain of operators run back to back in the same step.
-            // The skill for the goal the person is working toward.
             let goal = sim.humans[ctx.idx].mind.plan_goal;
             let skill = sim.humans[ctx.idx]
                 .mind
@@ -126,15 +124,6 @@ pub fn execute_operator(
                     outcome.pain_incurred += o.pain_incurred;
                 }
             }
-        }
-        ActionOp::Heat | ActionOp::Ventilate | ActionOp::Insulate | ActionOp::Bind | ActionOp::Cool => {
-            thermal::execute(sim, op, ctx, table, &mut outcome);
-        }
-        ActionOp::Refine | ActionOp::React | ActionOp::Mix | ActionOp::Dissolve | ActionOp::Ferment => {
-            chemical::execute(sim, op, ctx, table, &mut outcome);
-        }
-        ActionOp::Conduct | ActionOp::Induce | ActionOp::Store | ActionOp::Switch | ActionOp::Radiate => {
-            electromagnetic::execute(sim, op, ctx, table, &mut outcome);
         }
         ActionOp::MarkRecord | ActionOp::ReadRecord | ActionOp::ShareFood | ActionOp::TeachNearby => {
             social::execute(sim, op, ctx, obs_a, table, &mut outcome);
@@ -338,15 +327,12 @@ pub(crate) fn make_part(
     Some(p)
 }
 
-/// Put a sliced-off share of a part back on the ground: matter as loose deposits, water into
-/// the soil, heat into the patch.
+/// Put a sliced-off share of a part back on the ground: 24-element matter into loose_matter,
+/// water into soil, heat into the patch.
+#[allow(dead_code)]
 pub(crate) fn dump_slice(sim: &mut Simulation, pi: usize, slice: &PartSlice) {
     let patch = &mut sim.region.patches[pi];
-    for &(id, kg) in &slice.comp {
-        if id != 0 && kg > 0.0 {
-            patch.ground.add_deposit(id, kg);
-        }
-    }
+    patch.ground.add_loose_matter(&slice.matter);
     patch.ground.soil_water_kg += slice.water_kg;
     patch.add_heat(slice.heat_j);
 }
@@ -398,7 +384,25 @@ pub(crate) fn thirst(sim: &Simulation, idx: usize) -> f64 {
     (1.0 - sim.humans[idx].water_ratio()).max(0.0)
 }
 
-/// Two distinct assemblies borrowed mutably at once.
+/// Turn a slice cut from a part into a new part of its own (same 24-element matter, water and heat).
+#[allow(dead_code)]
+pub(crate) fn part_from_slice(sim: &mut Simulation, slice: &PartSlice, shape: (f32, f32, f32), edge_um: f32, _table: &MaterialTable) -> Option<PhysicalPart> {
+    let dry = slice.dry_kg();
+    if dry <= 0.0 && slice.water_kg <= 0.0 {
+        return None;
+    }
+    let density = slice.matter.derive_props().density_g_cm3;
+    let total = dry + slice.water_kg;
+    let (l, w, t) = lump_dims(total, density, shape);
+    let geom = PartGeometry::from_box_and_edge(l, w, t, total as f32, edge_um, 0.6);
+    let id = sim.next_part();
+    let mut p = PhysicalPart::from_matter(id, slice.matter, slice.water_kg, geom);
+    p.heat_j = slice.heat_j;
+    p.sync();
+    Some(p)
+}
+
+#[allow(dead_code)]
 pub(crate) fn two_asms_mut(v: &mut [AssemblyInstance], a: usize, b: usize) -> (&mut AssemblyInstance, &mut AssemblyInstance) {
     assert_ne!(a, b);
     if a < b {
@@ -410,37 +414,8 @@ pub(crate) fn two_asms_mut(v: &mut [AssemblyInstance], a: usize, b: usize) -> (&
     }
 }
 
-/// Turn a slice cut from a part into a new part of its own (same matter, water and heat).
-pub(crate) fn part_from_slice(sim: &mut Simulation, slice: &PartSlice, shape: (f32, f32, f32), edge_um: f32, table: &MaterialTable) -> Option<PhysicalPart> {
-    let dry = slice.dry_kg();
-    if dry <= 0.0 && slice.water_kg <= 0.0 {
-        return None;
-    }
-    let mut ids = [0u16; 4];
-    let mut kg = [0.0f64; 4];
-    for (i, &(id, m)) in slice.comp.iter().enumerate() {
-        ids[i] = id;
-        kg[i] = m;
-    }
-    let density = if dry > 0.0 {
-        (0..4)
-            .filter(|&i| ids[i] != 0)
-            .map(|i| table.get(ids[i]).props.density_g_cm3 * (kg[i] / dry) as f32)
-            .sum::<f32>()
-    } else {
-        1.0
-    };
-    let total = dry + slice.water_kg;
-    let (l, w, t) = lump_dims(total, density, shape);
-    let geom = PartGeometry::from_box_and_edge(l, w, t, total as f32, edge_um, 0.6);
-    let id = sim.next_part();
-    let mut p = PhysicalPart::from_components(id, ids, kg, slice.water_kg, geom, 300.0);
-    p.heat_j = slice.heat_j;
-    p.sync();
-    Some(p)
-}
-
 /// Note a new sharpest edge or finest surface, and the first edge fine enough to cut.
+#[allow(dead_code)]
 pub(crate) fn record_edge(sim: &mut Simulation, agent: AgentId, edge_um: f32, roughness_um: f32) {
     let c = &mut sim.capabilities;
     c.min_edge_radius_um = c.min_edge_radius_um.min(edge_um);

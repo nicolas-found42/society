@@ -345,21 +345,25 @@ impl RunningView {
                         ));
                         if let Some(p) = a.primary_part() {
                             if self.show_dev_names {
-                                ui.label(format!("[DEV] Primary material: {}", table.get(p.mix.primary_id()).dev_name));
+                                ui.label(format!("[DEV] Material: {}", soc_matter::describe_material_props(&p.props())));
                             }
                             ui.label(format!(
                                 "Edge: {:.2} um | Temp: {:.1} K | Moisture: {:.2} | Microbes: {:.2} | Chem: {:.2}",
                                 p.geom.edge_radius_um, p.temp_k, p.moisture, p.microbe_load, p.chem_change
                             ));
                         }
-                        if let Some(enc) = &a.enclosure {
+                        if let Some(cav) = &a.cavity {
                             ui.label(format!(
-                                "Enclosure: vol {:.2} m3, R={:.2}, shield={:.2}",
-                                enc.interior_vol_m3, enc.insulation_r, enc.rain_shield_0_1
+                                "Cavity: vol {:.2} m3, R={:.2}, roof={:.2}, walls={:.2}, liq={:.2} L",
+                                cav.interior_vol_m3,
+                                cav.insulation_r,
+                                cav.overhead_cover_0_1,
+                                cav.lateral_enclosure_0_1,
+                                cav.liquid_capacity_m3 * 1000.0
                             ));
                         }
                         if let Some(cache) = &a.cache {
-                            ui.label(format!("Behavior Cache: {} ({:?})", cache.functional_tag, cache.status));
+                            ui.label(format!("Solver Memo: {:?} (stable {} steps)", cache.status, cache.stable_steps));
                         }
                     }
                 }
@@ -500,7 +504,7 @@ impl RunningView {
             // Draw assemblies
             for asm in &self.sim.assemblies {
                 let p = to_screen(asm.pos.x_m, asm.pos.y_m);
-                let col = if asm.enclosure.is_some() {
+                let col = if asm.cavity.is_some_and(|c| c.can_shelter_person()) {
                     egui::Color32::from_rgb(235, 195, 110)
                 } else {
                     egui::Color32::from_rgb(200, 200, 210)

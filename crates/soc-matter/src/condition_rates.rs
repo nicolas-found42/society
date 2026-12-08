@@ -83,4 +83,23 @@ impl ConditionRates {
             thermal_change_onset_k,
         }
     }
+
+    /// Derive condition rates directly from a continuous 24-element [`crate::elements::MatterSample`].
+    pub fn from_sample(sample: &crate::elements::MatterSample) -> Self {
+        let props = sample.derive_props();
+        Self::from_props_and_sample(&props, sample)
+    }
+
+    /// Zero-recomputation variant using pre-derived [`MaterialProps`] cached on [`PhysicalPart`].
+    #[inline]
+    pub fn from_props_and_sample(props: &MaterialProps, sample: &crate::elements::MatterSample) -> Self {
+        let group_no = if sample.bonds.organic_frac() > 0.3 {
+            3
+        } else if sample.bonds.metallic > 0.5 {
+            5
+        } else {
+            1
+        };
+        Self::derive(props, group_no)
+    }
 }

@@ -84,29 +84,66 @@ pub fn chewable(props: &soc_matter::MaterialProps) -> bool {
     props.hardness_mohs < 2.0 && props.tensile_mpa < 20.0
 }
 
-/// Whether a morsel tastes bitter or foul enough to be spat out: its toxicity-weighted share of
-/// dry matter (from each material's negative biological value) exceeds a tenth.
-pub fn tastes_bitter(part: &soc_objects::PhysicalPart, table: &MaterialTable) -> bool {
-    let dry = part.dry_kg();
-    if dry <= 0.0 {
-        return false;
-    }
-    let bad: f64 = (0..4)
-        .filter(|&s| part.mix.mat_ids[s] != 0)
-        .map(|s| part.comp_kg[s] * f64::from(-table.get(part.mix.mat_ids[s]).props.bio_utility).max(0.0))
-        .sum();
-    bad / dry > 0.1
+/// Whether a morsel tastes bitter or foul enough to be spat out: negative bio-utility.
+pub fn tastes_bitter(part: &soc_objects::PhysicalPart, _table: &MaterialTable) -> bool {
+    part.dry_kg() > 0.0 && part.props().bio_utility < -0.1
 }
 
 /// Outcome of eating a piece of matter.
 #[derive(Debug, Default, Clone)]
 pub struct Meal {
-    /// Matter that passed through undigested (material, kg); the caller drops it on the patch.
+    /// Legacy archetype waste (material, kg).
     pub waste: Vec<(u16, f64)>,
+    /// Conserved 24-element indigestible waste from a `PartSlice` (dropped directly to patch loose_matter).
+    pub waste_matter: soc_matter::MatterSample,
     /// Digestible food energy taken in (J).
     pub food_energy_j: f64,
     /// Total mass of toxic matter swallowed weighted by its toxicity (kg).
     pub toxic_dose: f64,
+}
+
+/// Swallow a conserved 24-element [`soc_objects::PartSlice`] into `gut_matter` up to `room_kg`,
+/// returning any indigestible fraction in `meal.waste_matter` (`0 µg` drift!).
+pub fn eat_slice_with_room(
+    h: &mut HumanAgent,
+    mut slice: soc_objects::PartSlice,
+    room_kg: f64,
+    table: &MaterialTable,
+) -> Meal {
+    let mut meal = Meal::default();
+    h.water_kg += slice.water_kg.max(0.0);
+    h.heat_j += slice.heat_j.max(0.0);
+    let dry = slice.dry_kg();
+    if dry <= 0.0 {
+        h.sync(table);
+        return meal;
+    }
+    let props = slice.matter.derive_props();
+    let bio = f64::from(props.bio_utility);
+    if bio < 0.0 {
+        meal.toxic_dose += dry * (-bio);
+    }
+    let dig_kg = (dry * bio.clamp(0.0, 1.0)).min(room_kg.max(0.0));
+    let dig_frac = (dig_kg / dry).clamp(0.0, 1.0);
+    if dig_frac > 0.0 {
+        let dig = slice.matter.split_fraction(dig_frac);
+        meal.food_energy_j += dig.chemical_energy_j();
+        if h.gut_matter.total_kg() <= 1e-15 {
+            h.gut_matter = dig;
+            h.gut_matter.enthalpy_j = 0.0;
+        } else {
+            let mut d = dig;
+            d.enthalpy_j = 0.0;
+            h.gut_matter.merge_from(&d);
+        }
+        h.since_meal_s = 0.0;
+    }
+    if slice.matter.total_kg() > 0.0 {
+        meal.waste_matter = slice.matter;
+        meal.waste_matter.enthalpy_j = 0.0;
+    }
+    h.sync(table);
+    meal
 }
 
 /// Swallow `food` (material, kg) together with `water_kg` of water and `heat_j` of heat it held.
@@ -323,7 +360,7 @@ pub fn exchange_with_part(h: &mut HumanAgent, part: &mut PhysicalPart, g_w_k: f6
     let q = pair_exchange_j(h.heat_j, c_b, part.heat_j, c_p, g_w_k, dt_s);
     h.heat_j += q;
     part.heat_j -= q;
-    part.sync();
+    part.sync_thermal();
     h.sync(table);
     q
 }
@@ -366,8 +403,8 @@ pub fn step_thermal_coupled_into_ledger(
     let air_temp_k = patch.temp_k();
     let t0 = f64::from(h.body_temp_k);
 
-    // 1. Zero-alloc digestion directly booked into `mass_ledger`.
-    if !h.gut.is_empty() && dt_s > 0.0 {
+    // 1. Zero-alloc digestion directly booked into `mass_ledger` (supports both legacy `gut` and 24-element `gut_matter`).
+    if (!h.gut.is_empty() || h.gut_matter.total_kg() > 1e-9) && dt_s > 0.0 {
         let frac = 1.0 - (-dt_s / DIGESTION_TAU_S).exp();
         let mut stack_dig = [(0u16, 0.0f64); 12];
         let mut n_dig = 0usize;
@@ -382,6 +419,16 @@ pub fn step_thermal_coupled_into_ledger(
                 e_food += take * chem::chemical_energy_j_per_kg(&table.get(id).props);
             }
         }
+        let gm_tot = h.gut_matter.total_kg();
+        let gm_frac = if gm_tot > 1e-9 {
+            if gm_tot < 1e-6 { 1.0 } else { frac }
+        } else {
+            0.0
+        };
+        let gm_mass = gm_tot * gm_frac;
+        let gm_energy = h.gut_matter.chemical_energy_j() * gm_frac;
+        m_f += gm_mass;
+        e_food += gm_energy;
         if m_f > 0.0 {
             let e_t = tissue_energy_j_per_kg(table).max(1.0);
             let room = (h.nominal_kg().0 * 1.35 - h.tissue_kg).max(0.0);
@@ -395,6 +442,11 @@ pub fn step_thermal_coupled_into_ledger(
                     }
                 }
                 h.gut.retain(|g| g.1 > 0.0);
+                let gm_taken = if gm_frac > 0.0 {
+                    Some(h.gut_matter.split_fraction(gm_frac))
+                } else {
+                    None
+                };
                 let products = m_f - m_t + o2;
                 let co2 = products * chem::CO2_PRODUCT_SHARE;
                 let h2o = products - co2;
@@ -403,23 +455,24 @@ pub fn step_thermal_coupled_into_ledger(
                 h.heat_j += heat;
                 patch.air.o2_kg -= o2;
                 patch.air.co2_kg += co2;
-                let mut terms = [(0u16, 0.0f64); 17];
-                let mut nt = 0usize;
+                // Book exact elemental conservation into `mass_ledger`:
                 for &(id, take) in &stack_dig[..n_dig] {
-                    terms[nt] = (id, -take);
-                    nt += 1;
+                    mass_ledger.react_elements(&soc_matter::archetype_elem_fracs(id), -take);
+                }
+                if let Some(gm) = gm_taken {
+                    for (ei, &ekg) in gm.elem_kg.iter().enumerate() {
+                        if ekg != 0.0 {
+                            mass_ledger.reacted_elem_kg[ei] -= ekg;
+                            mass_ledger.reacted_elem_ug[ei] -= soc_core::kg_to_ug(ekg);
+                        }
+                    }
                 }
                 for (id, f) in TISSUE {
-                    terms[nt] = (id, m_t * f);
-                    nt += 1;
+                    mass_ledger.react_elements(&soc_matter::archetype_elem_fracs(id), m_t * f);
                 }
-                terms[nt] = (chem::pool::OXYGEN, -o2);
-                nt += 1;
-                terms[nt] = (chem::pool::CARBON_DIOXIDE, co2);
-                nt += 1;
-                terms[nt] = (chem::pool::WATER, h2o);
-                nt += 1;
-                mass_ledger.react(&mut terms[..nt]);
+                mass_ledger.react_elements(&soc_matter::FRACS_O2, -o2);
+                mass_ledger.react_elements(&soc_matter::FRACS_CO2, co2);
+                mass_ledger.react_elements(&soc_matter::FRACS_WATER, h2o);
             }
         }
     }
@@ -470,7 +523,7 @@ pub fn step_thermal_coupled_into_ledger(
             nt += 1;
             terms[nt] = (chem::pool::WATER, ox.h2o_kg);
             nt += 1;
-            mass_ledger.react(&mut terms[..nt]);
+            chem::book_reaction(mass_ledger, &mut terms[..nt]);
         }
     }
 
@@ -669,6 +722,7 @@ mod tests {
         let food = [(33u16, 0.5), (36u16, 0.05)];
         // The food comes from outside the two-store system in this test: book it as boundary.
         for &(id, kg) in &food {
+            ledger.boundary_elements(&soc_matter::archetype_elem_fracs(id), kg);
             ledger.boundary(id, kg);
         }
         let food_e: f64 = food.iter().map(|&(id, kg)| kg * chem::chemical_energy_j_per_kg(&table.get(id).props)).sum();
@@ -680,17 +734,17 @@ mod tests {
         // Digestion is gradual: a third of a time constant absorbs only part of the meal.
         let t0 = h.body_temp_k;
         let mut r = digest(&mut h, p, 600.0, table).unwrap();
-        ledger.react(&mut r);
+        chem::book_reaction(&mut ledger, &mut r);
         assert!(h.gut_kg() > 0.3, "most of the meal is still in the gut");
         assert!(h.body_temp_k - t0 < 0.5, "digestion heat is spread out");
         for _ in 0..48 {
             if let Some(mut r) = digest(&mut h, p, 1800.0, table) {
-                ledger.react(&mut r);
+                chem::book_reaction(&mut ledger, &mut r);
             }
         }
         assert!(h.gut_kg() < 0.01);
         let (r, _) = metabolize(&mut h, p, 2.0e6, table);
-        ledger.react(&mut r.unwrap());
+        chem::book_reaction(&mut ledger, &mut r.unwrap());
         drink_from_patch(&mut h, p, 1.0, table);
         evaporate(&mut h, p, 0.3, table);
         excrete_water(&mut h, p, 0.2, table);

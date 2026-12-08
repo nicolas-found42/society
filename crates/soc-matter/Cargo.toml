@@ -7,7 +7,6 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-csv.workspace = true
 serde.workspace = true
 soc-core = { path = "../soc-core" }
 thiserror.workspace = true

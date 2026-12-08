@@ -25,7 +25,10 @@ use soc_core::{
 use soc_biology::{EcologyState, SpeciesCatalog};
 use soc_matter::{MaterialMix, MaterialTable, chem};
 use soc_mind::{ExperimentStrategy, IntendedAction, ObsVec, mutual_intelligibility};
-use soc_objects::{AssemblyInstance, PartGeometry, PhysicalPart, evaluate_enclosure};
+use soc_objects::{
+    AssemblyInstance, PartGeometry, PhysicalPart, evaluate_cavity, has_electrical_activity,
+    solve_mna_island, step_assembly_ports,
+};
 use soc_world::{
     CoarsePlanet, FineRegion, ReactionTerms, SkyState, compute_sky_with_planet, pair_exchange_j, step_part_fire,
     step_reduction, update_part_condition,
@@ -33,13 +36,14 @@ use soc_world::{
 
 /// Mass tolerance for INV-01 (kg, PRD 4.2).
 pub const MASS_TOLERANCE_KG: f64 = 1e-4;
-/// Environment (air, weather, water) runs on 8-hour synoptic cadence (night/morning/afternoon).
-const ENV_INTERVAL_S: f64 = 28_800.0;
+/// Environment (air, weather, water) runs on 12-hour diurnal synoptic cadence (day/night thermal
+/// & weather cycle, exact `MaCE` hydrology and atmospheric conservation).
+const ENV_INTERVAL_S: f64 = 43_200.0;
 /// Longest single fire/condition sub-step for hot or burning objects (s); pair_exchange_j is closed-form stable.
-const HOT_SUBSTEP_S: f64 = 300.0;
+const HOT_SUBSTEP_S: f64 = 600.0;
 /// How stale a cold quiescent object's condition may get before it catches up analytically (s).
-const WEATHER_INTERVAL_S: f64 = 2.0 * 86_400.0;
-/// Macro ecology cadence (plants & animals evolve on daily timescales, exact conservation).
+const WEATHER_INTERVAL_S: f64 = 4.0 * 86_400.0;
+/// Macro ecology cadence (plants & animals evolve on daily timescales with exact conservation).
 const MACRO_ECOLOGY_INTERVAL_S: f64 = 86_400.0;
 /// Full-world inventory cross-check interval (s). Exact `i128` delta conservation runs EVERY step.
 const FULL_CONSERVATION_INTERVAL_S: f64 = 3.0 * 86_400.0;
@@ -128,6 +132,15 @@ impl CapabilityRecords {
         if !self.unique_mix_hashes.contains(&h) && self.unique_mix_hashes.len() < 4096 {
             self.unique_mix_hashes.push(h);
         }
+    }
+
+    pub fn record_edge(&mut self, edge_um: f32) {
+        self.min_edge_radius_um = self.min_edge_radius_um.min(edge_um);
+    }
+
+    pub fn record_temp(&mut self, temp_k: f32) {
+        self.max_controlled_temp_k = self.max_controlled_temp_k.max(temp_k);
+        self.min_controlled_temp_k = self.min_controlled_temp_k.min(temp_k);
     }
 
     pub fn v1_all_five_reached(&self) -> bool {
@@ -362,6 +375,10 @@ pub struct Simulation {
     pub energy_ledger: EnergyLedger,
     /// Continuous burning time per patch index (s), for the sustained-fire measurement.
     pub fire_age_s: Vec<(u32, f64)>,
+    /// Observer-only list of edible assembly IDs physically inside a roofed cavity at lean-season entry
+    /// (zero tags stored on `AssemblyInstance`).
+    #[serde(default)]
+    pub lean_stored_ids: Vec<AssemblyId>,
 
     // Cadence trackers
     pub last_env_s: f64,
@@ -612,6 +629,7 @@ impl Simulation {
             mass_ledger: MassLedger::default(),
             energy_ledger: EnergyLedger::default(),
             fire_age_s: Vec::new(),
+            lean_stored_ids: Vec::new(),
             last_env_s: 0.0,
             last_conservation_check_s: 0.0,
             last_audit_check_s: 0.0,
@@ -681,6 +699,11 @@ impl Simulation {
         let asm = AssemblyInstance::single_part(aid, clamped, part, None, self.time.tick);
         let mut inv = Inventory::new();
         asm.add_to_inventory(&mut inv);
+        for (e, kg) in inv.elem_kg.iter().enumerate() {
+            if *kg > 0.0 {
+                self.mass_ledger.boundary_element(e, *kg);
+            }
+        }
         for (id, kg) in inv.kg.iter().enumerate() {
             if *kg > 0.0 {
                 self.mass_ledger.boundary(id as u16, *kg);
@@ -872,10 +895,10 @@ impl Simulation {
         self.stored_energy_j(table)
     }
 
-    /// Book one reaction (already applied to the stores) in the mass ledger.
+    /// Book one biological reaction (already applied to the stores) in both elemental and slot ledgers.
     pub(crate) fn book(&mut self, mut terms: ReactionTerms) {
         if !terms.is_empty() {
-            self.mass_ledger.react(&mut terms);
+            chem::book_reaction(&mut self.mass_ledger, &mut terms);
         }
     }
 
@@ -912,7 +935,12 @@ impl Simulation {
                 h.write_f64(self.region.cumulative_radiation_out_j);
                 h.write_f64(self.region.cumulative_boundary_j);
                 h.write_f64(self.region.solar_mean_w_m2);
-                h.write_f32(self.region.storm_0_1);
+                self.region.synoptic.hash_into(h);
+                self.region.waves.hash_into(h);
+                h.write_u32(self.lean_stored_ids.len() as u32);
+                for &id in &self.lean_stored_ids {
+                    h.write_u64(id.raw());
+                }
                 h.write_u64(self.next_agent_id);
                 h.write_u64(self.next_part_id);
                 h.write_u64(self.next_assembly_id);
@@ -1054,12 +1082,12 @@ impl Simulation {
     #[inline]
     fn human_wake_interval_s(&self, idx: usize, h: &HumanAgent, is_night: bool, living_n: usize) -> f64 {
         if Self::is_background_sleep_island(idx, h, living_n) {
-            // Calm background sleep-island member: wakes every 10 sim-days (36x/yr) unless
-            // interrupted by fire, predator fear, or severe body trouble.
+            // Calm background sleep-island member: wakes on a 14-day analytical horizon unless
+            // interrupted by fire, predator fear, or physiological stress.
             if h.drives.fear > 0.40 || h.tissue_ratio() < 0.72 || h.water_ratio() < 0.90 {
                 return 28_800.0;
             }
-            return 10.0 * 86_400.0;
+            return 14.0 * 86_400.0;
         }
         let urgency = h.drives.max_survival_urgency();
         if urgency > 0.50 || h.drives.fear > 0.25 {
@@ -1165,10 +1193,6 @@ impl Simulation {
         }
         let any_human_ran = due_count > 0;
         if any_human_ran {
-            if let Some(objects) = &mut self.action_objects {
-                objects.rebuild_human_grid(&self.region, &self.humans);
-            }
-
             // === STAGE 3: Bodies & senses ===
             self.stage3_bodies(&dts, table, catalog);
 
@@ -1178,8 +1202,8 @@ impl Simulation {
             // === STAGE 5: Resolve & act (strictly ascending AgentId order) ===
             self.stage5_resolve_and_act(&intents, &dts, table, catalog);
 
-            // Refresh spatial human grid after Stage 5 movement so Stage 6 reproduction sees exact
-            // current positions identically in single-step and continuous-run modes.
+            // Refresh spatial human grid once after Stage 5 movement so Stage 6 reproduction and
+            // the next tick's Stage 3 both see exact current positions identically!
             if let Some(objects) = &mut self.action_objects {
                 objects.rebuild_human_grid(&self.region, &self.humans);
             }
@@ -1224,9 +1248,7 @@ impl Simulation {
                 self.threads,
                 backend,
             );
-            for (id, kg) in flux.mass_terms() {
-                self.mass_ledger.boundary(id, kg);
-            }
+            flux.book_into_ledger(&mut self.mass_ledger);
             self.energy_ledger
                 .add_flux(flux.solar_in_j, flux.radiation_out_j, flux.boundary_energy_j);
             for ci in 1..=HASH_PATCH_CHUNKS {
@@ -1234,7 +1256,7 @@ impl Simulation {
             }
 
             if self.config.hazards.volcanic_ash_events {
-                // Rare deterministic volcanic ash injection booked cleanly as boundary soot flux.
+                // Rare deterministic volcanic ash injection booked cleanly as boundary carbon soot flux.
                 let p_ash = (env_dt / (365.0 * 86_400.0)) * 0.25 * f64::from(self.config.planet.tectonic_activity);
                 if f64::from(self.weather_rng.next_f32()) < p_ash {
                     let ash_per_patch = 0.08 * f64::from(self.config.planet.tectonic_activity.max(0.2));
@@ -1243,48 +1265,91 @@ impl Simulation {
                         p.air.smoke_kg += ash_per_patch;
                         total_ash += ash_per_patch;
                     }
+                    self.mass_ledger.boundary_elements(&soc_matter::FRACS_CARBON, total_ash);
                     self.mass_ledger.boundary(chem::pool::SOOT, total_ash);
                 }
             }
         }
+        self.region.waves.prune(self.time.elapsed_s, 60.0);
 
         self.derive_patch_structures(table);
         self.step_objects(dt_s, table);
         self.derive_patch_fires();
     }
 
-    /// Patch fields that describe built enclosures, recomputed from objects each step.
-    fn derive_patch_structures(&mut self, table: &MaterialTable) {
-        let has_potential = self.assemblies.iter().any(|a| {
-            a.holder.is_none()
-                && (a.enclosure.is_some()
+    /// Recompute 3D flood-fill cavities and hydraulic dam obstructions from grounded assemblies.
+    fn derive_patch_structures(&mut self, _table: &MaterialTable) {
+        let mut any_potential = false;
+        let mut any_needs_update = false;
+        for a in &self.assemblies {
+            if a.holder.is_none()
+                && (a.cavity.is_some()
                     || a.parts.len() >= 3
-                    || a.parts.iter().any(|p| p.geom.hollow_vol_m3 > 0.0))
-        });
-        if !has_potential {
+                    || a.parts.iter().any(|p| p.geom.hollow_vol_m3 > 0.0 || p.mass_kg >= 25.0))
+            {
+                any_potential = true;
+                if a.cavity_sig.0 == 0 || a.cavity_geom_sig() != a.cavity_sig.0 {
+                    any_needs_update = true;
+                }
+            } else if a.holder.is_some() && a.cavity.is_some() {
+                any_needs_update = true;
+            }
+        }
+        if !any_potential && !any_needs_update {
+            return;
+        }
+        if !any_needs_update && !self.time.tick.is_multiple_of(6) {
             return;
         }
         for p in &mut self.region.patches {
-            if p.enclosure_insulation_r > 0.0 || p.enclosure_rain_shield > 0.0 {
+            if p.enclosure_insulation_r > 0.0 || p.enclosure_rain_shield > 0.0 || p.ground.obstruction_m > 0.0 {
                 p.enclosure_insulation_r = 0.0;
                 p.enclosure_rain_shield = 0.0;
+                p.ground.obstruction_m = 0.0;
             }
         }
         for a in &mut self.assemblies {
-            if a.holder.is_some() || (a.parts.len() < 3 && a.parts.iter().all(|p| p.geom.hollow_vol_m3 == 0.0)) {
-                a.enclosure = None;
+            if a.holder.is_some() {
+                a.cavity = None;
                 continue;
             }
             let pi = self.region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
+            let obs_h = a.hydraulic_obstruction_m();
+            if obs_h > 0.0 {
+                let p = &mut self.region.patches[pi];
+                p.ground.obstruction_m = p.ground.obstruction_m.max(obs_h);
+            }
+            if a.parts.len() < 3 && a.parts.iter().all(|p| p.geom.hollow_vol_m3 == 0.0) {
+                a.cavity = None;
+                a.cavity_sig.0 = 0;
+                continue;
+            }
             let (t, hum) = {
                 let p = &self.region.patches[pi];
                 (p.air.temp_k, p.air.humidity_0_1)
             };
-            a.enclosure = evaluate_enclosure(a, t, hum, table);
-            if let Some(enc) = a.enclosure {
+            let sig = a.cavity_geom_sig();
+            if sig == a.cavity_sig.0 {
+                let burning = a.is_burning();
+                let max_wall_t = a.parts.iter().map(|p| p.temp_k).fold(t, f32::max);
+                if let Some(cav) = &mut a.cavity {
+                    let trap = (0.5 * cav.lateral_enclosure_0_1 + 0.5 * cav.overhead_cover_0_1).clamp(0.0, 1.0);
+                    cav.interior_temp_k = t + (max_wall_t - t) * (0.45 * trap);
+                    cav.interior_humidity = (hum * (1.0 - 0.35 * cav.overhead_cover_0_1)).clamp(0.05, 1.0);
+                    cav.interior_o2_frac = if burning {
+                        (0.21 * (1.0 - 0.65 * cav.lateral_enclosure_0_1)).clamp(0.04, 0.21)
+                    } else {
+                        0.21
+                    };
+                }
+            } else {
+                a.cavity = evaluate_cavity(a, t, hum);
+                a.cavity_sig.0 = sig;
+            }
+            if let Some(cav) = a.cavity {
                 let p = &mut self.region.patches[pi];
-                p.enclosure_insulation_r = p.enclosure_insulation_r.max(enc.insulation_r);
-                p.enclosure_rain_shield = p.enclosure_rain_shield.max(enc.rain_shield_0_1);
+                p.enclosure_insulation_r = p.enclosure_insulation_r.max(cav.insulation_r);
+                p.enclosure_rain_shield = p.enclosure_rain_shield.max(cav.overhead_cover_0_1);
             }
         }
     }
@@ -1316,25 +1381,24 @@ impl Simulation {
         }
     }
 
-    /// The best built enclosure around `pos`: (insulation R, rain shield, airtightness).
+    /// The best built cavity shelter around `pos`: `(insulation_r, overhead_cover, lateral_enclosure)`.
     pub(crate) fn enclosure_at(&self, pos: WorldPos) -> Option<(f32, f32, f32)> {
         let mut nearby = self.nearby_loose_assemblies(pos, 4.0);
         nearby.sort_unstable();
         let enclosures = nearby.into_iter().filter_map(|i| {
             let a = &self.assemblies[i];
-            let e = a.enclosure.filter(|e| a.holder.is_none() && e.can_shelter_person())?;
-            Some((a.pos, (e.insulation_r, e.rain_shield_0_1, e.airtightness_0_1)))
+            let c = a.cavity.filter(|c| a.holder.is_none() && c.can_shelter_person())?;
+            Some((a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1)))
         });
         best_enclosure_near(enclosures, pos)
     }
 
-    /// Every loose built enclosure in id order: (where it stands, insulation R, rain shield,
-    /// airtightness).
+    /// Every loose built cavity in id order: `(pos, (insulation_r, overhead_cover, lateral_enclosure))`.
     fn enclosures(&self) -> Vec<(WorldPos, (f32, f32, f32))> {
         self.assemblies
             .iter()
             .filter(|a| a.holder.is_none())
-            .filter_map(|a| a.enclosure.map(|e| (a.pos, (e.insulation_r, e.rain_shield_0_1, e.airtightness_0_1))))
+            .filter_map(|a| a.cavity.map(|c| (a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1))))
             .collect()
     }
 
@@ -1351,17 +1415,12 @@ impl Simulation {
         let now = self.time.elapsed_s;
         // Fast O(N) scan with zero heap allocation: skip entirely when nothing is warm/hot/burning
         // and no cold object is stale enough to need weathering.
-        let mut any_fine = false;
         let mut any_due = false;
         for a in &self.assemblies {
             let temp = a.max_temp_k();
-            if (a.holder.is_none() && temp > 330.0) || temp > HOT_K || a.is_burning() {
-                any_fine = true;
+            if (a.holder.is_none() && temp > 330.0) || temp > HOT_K || a.is_burning() || now - a.weathered_s >= WEATHER_INTERVAL_S {
                 any_due = true;
                 break;
-            }
-            if now - a.weathered_s >= WEATHER_INTERVAL_S {
-                any_due = true;
             }
         }
         if !any_due {
@@ -1374,20 +1433,26 @@ impl Simulation {
         let mut reactions: Vec<ReactionTerms> = Vec::new();
         let mut fired_vessel = false;
 
-        // Warm loose objects share heat with loose objects touching them, each pair once.
-        let mut warm = Vec::new();
-        let mut fine = vec![false; n];
-        if any_fine {
-            for (i, a) in self.assemblies.iter().enumerate() {
-                let temp = a.max_temp_k();
-                let loose_and_warm = a.holder.is_none() && temp > 330.0;
-                if loose_and_warm {
-                    warm.push(i);
-                }
-                fine[i] = loose_and_warm || temp > HOT_K || a.is_burning();
+        // Sparse active-only collection: when only a few fires/warm parts are active among thousands
+        // of cold assemblies, avoid allocating & looping over `O(N)` tables on every tick!
+        let mut warm: SmallVec<[usize; 16]> = SmallVec::new();
+        let mut fine_set: SmallVec<[usize; 32]> = SmallVec::new();
+        let mut due_indices: Vec<usize> = Vec::new();
+        for (i, a) in self.assemblies.iter().enumerate() {
+            let temp = a.max_temp_k();
+            let loose_and_warm = a.holder.is_none() && temp > 330.0;
+            let is_fine = loose_and_warm || temp > HOT_K || a.is_burning();
+            if loose_and_warm {
+                warm.push(i);
+            }
+            if is_fine {
+                fine_set.push(i);
+                due_indices.push(i);
+            } else if now - a.weathered_s >= WEATHER_INTERVAL_S {
+                due_indices.push(i);
             }
         }
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut pairs: SmallVec<[(usize, usize); 16]> = SmallVec::new();
         for &i in &warm {
             let pos = self.assemblies[i].pos;
             for j in self.nearby_loose_assemblies(pos, CONTACT_M) {
@@ -1399,51 +1464,132 @@ impl Simulation {
         pairs.sort_unstable();
         pairs.dedup();
 
-        for &(i, j) in &pairs {
-            fine[i] = true;
-            fine[j] = true;
-        }
-        // Group touching warm assemblies into contiguous connected thermal islands (Factorio FFF-271).
-        if !pairs.is_empty()
-            && let Some(objects) = &mut self.action_objects
-        {
-            objects.island_partition.reset(n);
+        if !pairs.is_empty() {
             for &(i, j) in &pairs {
-                objects.island_partition.union(i as u32, j as u32);
+                if !fine_set.contains(&i) {
+                    fine_set.push(i);
+                    due_indices.push(i);
+                }
+                if !fine_set.contains(&j) {
+                    fine_set.push(j);
+                    due_indices.push(j);
+                }
             }
-            objects.island_partition.build_islands(false);
+            fine_set.sort_unstable();
+            due_indices.sort_unstable();
+            due_indices.dedup();
+            // Group touching warm assemblies into contiguous connected thermal islands (Factorio FFF-271).
+            if let Some(objects) = &mut self.action_objects {
+                objects.island_partition.reset(n);
+                for &(i, j) in &pairs {
+                    objects.island_partition.union(i as u32, j as u32);
+                }
+                objects.island_partition.build_islands(false);
+            }
         }
 
         // Cold objects change slowly: each catches up in one step once its condition is
         // WEATHER_INTERVAL_S stale. Hot ones first catch up to the start of this step.
-        let now = self.time.elapsed_s;
         let step_start = now - dt_s;
-        let due: Vec<bool> = (0..n).map(|i| fine[i] || now - self.assemblies[i].weathered_s >= WEATHER_INTERVAL_S).collect();
+        let enclosures = if due_indices.is_empty() {
+            Vec::new()
+        } else {
+            self.enclosures()
+        };
+        type ObjectPlace = (usize, bool, f64, f64, bool);
+        let mut place_map: Vec<(usize, ObjectPlace)> = Vec::with_capacity(due_indices.len());
+        for &ai in &due_indices {
+            let a = &self.assemblies[ai];
+            let enc = if enclosures.is_empty() {
+                None
+            } else {
+                best_enclosure_near(enclosures.iter().copied(), a.pos)
+            };
+            let pi = self.region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
+            let airflow = f64::from(self.region.patches[pi].forced_airflow_m_s)
+                * f64::from(self.config.constants.airflow_heat_boost);
+            place_map.push((
+                ai,
+                (
+                    pi,
+                    enc.is_some_and(|e| e.1 > 0.5),
+                    enc.map_or(1.0, |e| 1.0 - 0.8 * f64::from(e.2)),
+                    airflow,
+                    a.creator_id.is_some(),
+                ),
+            ));
+        }
 
-        // Nothing moves during Stage 2, so where each object sits is found once.
-        let enclosures = self.enclosures();
-        let place: Vec<(usize, bool, f64, f64, bool)> = (0..n)
-            .map(|ai| {
-                if !due[ai] {
-                    return (0, false, 1.0, 0.0, false);
-                }
-                let a = &self.assemblies[ai];
-                let enc = best_enclosure_near(enclosures.iter().copied(), a.pos);
-                let pi = self.region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
-                let airflow = f64::from(self.region.patches[pi].forced_airflow_m_s)
-                    * f64::from(self.config.constants.airflow_heat_boost);
-                (pi, enc.is_some_and(|e| e.1 > 0.5), enc.map_or(1.0, |e| 1.0 - 0.8 * f64::from(e.2)), airflow, a.creator_id.is_some())
-            })
-            .collect();
-
-        let mut step_one = |sim: &mut Self, ai: usize, sub_dt: f64, reactions: &mut Vec<ReactionTerms>| {
-            let (pi, in_enc, o2_access, airflow, made) = place[ai];
+        let mut step_one = |sim: &mut Self, ai: usize, pl: (usize, bool, f64, f64, bool), sub_dt: f64, reactions: &mut Vec<ReactionTerms>| {
+            let (pi, in_enc, o2_access, airflow, made) = pl;
+            let fluid_power_w = if sim.assemblies[ai]
+                .joints
+                .iter()
+                .any(|j| matches!(j.dof, soc_objects::JointDof::Revolute { .. }))
+            {
+                let area = sim.assemblies[ai]
+                    .parts
+                    .iter()
+                    .map(|p| f64::from(p.geom.length_m * p.geom.width_m))
+                    .fold(0.0f64, f64::max);
+                sim.region.river_power_w(pi, area)
+            } else {
+                0.0
+            };
             let asm = &mut sim.assemblies[ai];
             let patch = &mut sim.region.patches[pi];
-            for part in asm.parts.iter_mut() {
-                let before = part.mix.mat_ids;
+            // 1. Passive Exergetic Port-Hamiltonian ports (thermal joints, waterwheel torque, contact Gibbs chemistry).
+            if asm.parts.len() >= 2 || fluid_power_w > 0.0 || asm.max_temp_k() > 500.0 {
+                let port_rep = step_assembly_ports(asm, patch.air.o2_kg * 0.25, fluid_power_w, sub_dt);
+                if port_rep.gas.kind.is_some() {
+                    patch.air.o2_kg = (patch.air.o2_kg + port_rep.gas.delta_o2_kg).max(0.0);
+                    patch.air.co2_kg += port_rep.gas.delta_co2_kg;
+                    patch.ground.soil_water_kg += port_rep.gas.delta_h2o_kg;
+                    patch.air.inert_kg += port_rep.gas.delta_n2_kg;
+                    patch.air.smoke_kg += port_rep.gas.delta_soot_kg;
+                    patch.sync();
+                }
+                if port_rep.fluid_shaft_power_w > 0.0 {
+                    // External river kinetic work entering the shaft is booked cleanly into energy boundary!
+                    sim.energy_ledger.add_boundary_j(port_rep.fluid_shaft_power_w * sub_dt);
+                    sim.capabilities.max_mechanical_power_w = sim
+                        .capabilities
+                        .max_mechanical_power_w
+                        .max(port_rep.fluid_shaft_power_w as f32);
+                }
+            }
+            // 2. Passive Sparse MNA electrical & dipole EM island solve (O(0) on non-electrical assemblies).
+            if has_electrical_activity(asm) {
+                let mna_rep = solve_mna_island(asm, sub_dt, &[]);
+                if mna_rep.max_voltage_v > 0.05 {
+                    sim.capabilities.max_controlled_voltage_v =
+                        sim.capabilities.max_controlled_voltage_v.max(mna_rep.max_voltage_v);
+                    sim.capabilities.max_controlled_current_a =
+                        sim.capabilities.max_controlled_current_a.max(mna_rep.max_current_a);
+                }
+                if mna_rep.galvanic_power_w > 0.0 {
+                    sim.energy_ledger.add_boundary_j(mna_rep.galvanic_power_w * sub_dt);
+                }
+                if let Some(em) = mna_rep.emission {
+                    let asm_id = asm.instance_id;
+                    let now_s = sim.time.elapsed_s;
+                    sim.region.waves.emit_em(soc_world::EmWavePacket {
+                        origin: em.origin,
+                        freq_hz: em.freq_hz,
+                        tx_power_w: em.tx_power_w,
+                        dipole_length_m: em.dipole_length_m,
+                        modulation_bits: em.modulation_bits,
+                        emitted_s: now_s,
+                        source_assembly: asm_id,
+                    });
+                }
+            }
+            // 3. Per-part condition, sintering, fire, and in-part carbothermic reduction.
+            let patch = &mut sim.region.patches[pi];
+            for part in sim.assemblies[ai].parts.iter_mut() {
+                let por_before = part.geom.porosity_0_1;
                 let out = update_part_condition(part, patch, in_enc, sub_dt, decay, table);
-                if made && part.mix.mat_ids != before && part.geom.hollow_vol_m3 >= 0.001 && part.temp_k > 700.0 {
+                if made && part.geom.porosity_0_1 < por_before * 0.5 && part.geom.hollow_vol_m3 >= 0.001 && part.temp_k > 700.0 {
                     fired_vessel = true;
                 }
                 reactions.extend(out.reactions);
@@ -1451,7 +1597,7 @@ impl Simulation {
                     let f = step_part_fire(part, patch, o2_access, airflow, sub_dt, table);
                     reactions.extend(f.reactions);
                 }
-                if part.temp_k > 700.0 && part.mix.mat_ids.iter().filter(|&&m| m != 0).count() >= 2 {
+                if part.temp_k > 750.0 && part.matter.elem_kg[soc_matter::Element::C as usize] > 1e-6 {
                     reactions.extend(step_reduction(part, None, patch, sub_dt, table));
                 }
             }
@@ -1459,29 +1605,33 @@ impl Simulation {
 
         // Cold objects use a single analytical step for `upto - t` (exact pairwise thermal
         // relaxation + bounded hygroscopic/decay rates — avoids 24x redundant 3600s substeps).
-        for ai in 0..n {
-            if !due[ai] {
-                continue;
-            }
-            let upto = if fine[ai] { step_start } else { now };
+        for &(ai, pl) in &place_map {
+            let is_fine = fine_set.binary_search(&ai).is_ok();
+            let upto = if is_fine { step_start } else { now };
             let t = self.assemblies[ai].weathered_s.min(upto);
             let catchup = upto - t;
             if catchup > 1e-9 {
-                step_one(self, ai, catchup, &mut reactions);
+                step_one(self, ai, pl, catchup, &mut reactions);
             }
-            self.assemblies[ai].weathered_s = if fine[ai] { now } else { upto };
+            self.assemblies[ai].weathered_s = if is_fine { now } else { upto };
         }
-        let fine_idx: Vec<usize> = (0..n).filter(|&i| fine[i]).collect();
-        if fine_idx.is_empty() {
+        if fine_set.is_empty() {
             self.observe_fires(&[], dt_s);
         } else {
+            let fine_places: SmallVec<[(usize, ObjectPlace); 32]> = fine_set
+                .iter()
+                .map(|&ai| {
+                    let k = place_map.binary_search_by_key(&ai, |&(idx, _)| idx).expect("fine in place_map");
+                    place_map[k]
+                })
+                .collect();
             let n_sub = (dt_s / HOT_SUBSTEP_S).ceil().max(1.0) as usize;
             let sub_dt = dt_s / n_sub as f64;
             for _ in 0..n_sub {
-                for &ai in &fine_idx {
-                    step_one(self, ai, sub_dt, &mut reactions);
+                for &(ai, pl) in &fine_places {
+                    step_one(self, ai, pl, sub_dt, &mut reactions);
                 }
-                self.observe_fires(&fine_idx, sub_dt);
+                self.observe_fires(&fine_set, sub_dt);
                 // Within each warm assembly.
                 for &i in &warm {
                     let parts = &mut self.assemblies[i].parts;
@@ -1494,7 +1644,9 @@ impl Simulation {
                 }
                 // Between touching assemblies.
                 for &(i, j) in &pairs {
-                    let pi = place[if warm.binary_search(&i).is_ok() { i } else { j }].0;
+                    let key = if warm.binary_search(&i).is_ok() { i } else { j };
+                    let k = place_map.binary_search_by_key(&key, |&(idx, _)| idx).expect("pair in place_map");
+                    let pi = place_map[k].1.0;
                     let (lo, hi) = self.assemblies.split_at_mut(j);
                     let a = &mut lo[i];
                     let b = &mut hi[0];
@@ -1564,8 +1716,8 @@ impl Simulation {
             .iter()
             .filter(|a| a.holder.is_none())
             .filter_map(|a| {
-                let e = a.enclosure.filter(|e| e.can_shelter_person())?;
-                Some((a.pos, (e.insulation_r, e.rain_shield_0_1, e.airtightness_0_1)))
+                let c = a.cavity.filter(|c| c.can_shelter_person())?;
+                Some((a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1)))
             })
             .collect();
         let warm_loose_ids: SmallVec<[(AssemblyId, WorldPos); 16]> = self
@@ -1678,6 +1830,7 @@ impl Simulation {
             // Radiant warmth of nearby fires and hot objects; held objects by contact.
             let mut burn_pain = 0.0f32;
             let held_after = self.held_indices(id);
+            let h_temp = self.humans[idx].body_temp_k;
             nearby_warm.clear();
             if !warm_loose_ids.is_empty() {
                 for &(aid, apos) in &warm_loose_ids {
@@ -1688,8 +1841,9 @@ impl Simulation {
                     }
                 }
             }
+            let has_warm_loose = !nearby_warm.is_empty();
             nearby_warm.extend(held_after.iter().copied());
-            if nearby_warm.len() > 1 {
+            if has_warm_loose && nearby_warm.len() > 1 {
                 nearby_warm.sort_unstable();
                 nearby_warm.dedup();
             }
@@ -1699,6 +1853,9 @@ impl Simulation {
                     continue;
                 }
                 for part in self.assemblies[ai].parts.iter_mut() {
+                    if is_held && (part.temp_k - h_temp).abs() < 3.0 && part.temp_k < 330.0 {
+                        continue;
+                    }
                     let g = if is_held {
                         0.5 + 5.0 * part.surface_area_m2().min(0.1)
                     } else {
@@ -1773,13 +1930,11 @@ impl Simulation {
             }
 
             // --- Drives and survival surplus (from the body's own stores and what is in hand) ---
-            // (Mouthing may have used up and pruned held objects, so look again.)
-            let held = self.held_indices(id);
-            let held_food_j: f64 = held
+            let held_food_j: f64 = held_after
                 .iter()
                 .map(|&ai| self.assemblies[ai].parts.iter().map(|p| edible_energy_j(p, table)).sum::<f64>())
                 .sum();
-            let held_water_kg: f64 = held
+            let held_water_kg: f64 = held_after
                 .iter()
                 .map(|&ai| self.assemblies[ai].parts.iter().map(PhysicalPart::free_liquid_kg).sum::<f64>())
                 .sum();
@@ -1821,10 +1976,16 @@ impl Simulation {
             let my_id = self.humans[idx].id;
             let my_pos = self.humans[idx].pos;
             if let Some(objects) = &self.action_objects {
+                nearby_humans.clear();
                 objects.human_grid.query_radius(my_pos.x_m, my_pos.y_m, 30.0, &mut nearby_humans);
-                nearby_humans.sort_unstable();
+                if nearby_humans.len() > 12 {
+                    nearby_humans.select_nth_unstable(12);
+                    nearby_humans[..12].sort_unstable();
+                } else {
+                    nearby_humans.sort_unstable();
+                }
                 let mut peers: SmallVec<[AgentId; 8]> = SmallVec::new();
-                for &other_idx in &nearby_humans {
+                for &other_idx in nearby_humans.iter().take(12) {
                     let o = &self.humans[other_idx as usize];
                     if o.id != my_id && o.alive {
                         peers.push(o.id);
@@ -1890,7 +2051,7 @@ impl Simulation {
         let pi_here = self.region.patch_index_at_pos(pos.x_m, pos.y_m);
         let air_k = f64::from(self.region.patches[pi_here].air.temp_k);
         let heat_sweat_kg_day = ((air_k - 301.0).max(0.0) * 0.25).min(2.5);
-        let want_w = ((nw - self.humans[idx].water_kg).max(0.0) + (1.05 + heat_sweat_kg_day) * dt_days * size).min(26.0);
+        let want_w = ((nw - self.humans[idx].water_kg).max(0.0) + (1.05 + heat_sweat_kg_day) * dt_days * size).min(48.0);
         if want_w > 0.05 {
             let min_w = want_w.max(2.0);
             let mut found_pi: Option<usize> = None;
@@ -1933,24 +2094,29 @@ impl Simulation {
             }
         }
 
-        // 2. Energy-exact local foraging from nearby bearing edible plants (7-day roaming radius).
+        // 2. Energy-exact local foraging from nearby bearing edible plants (progressive radius avoids wide grid scans).
         let e_t = crate::human::tissue_energy_j_per_kg(table).max(1.0);
         let cold_mult = 1.0 + ((295.0 - air_k).max(0.0) / 14.0).min(2.5);
         let expected_burn_j = crate::human::BASAL_POWER_W * size.powf(0.75) * cold_mult * dt_s * 1.1;
         let tissue_deficit_j = (nt * 1.02 - self.humans[idx].tissue_kg).max(0.0) * e_t;
-        let mut need_assim_j = (expected_burn_j + tissue_deficit_j).min(180.0e6);
-        let forage_r = (crate::operators::SIGHT_M * 1.8).min(f64::from(self.region.size) * self.region.patch_size_m * 0.6);
+        let mut need_assim_j = (expected_burn_j + tissue_deficit_j).min(240.0e6);
+        let max_forage_r = (crate::operators::SIGHT_M * 2.2).min(f64::from(self.region.size) * self.region.patch_size_m * 0.65);
+        let near_r = 64.0f64.min(max_forage_r);
         for _ in 0..8 {
             if need_assim_j <= 0.5e6 {
                 break;
             }
-            let target = self.ecology.nearest_plant_matching(pos.x_m, pos.y_m, forage_r, |p| {
+            let pred = |p: &soc_biology::PlantIndividual| {
                 if p.harvest_kg <= 0.05 {
                     return false;
                 }
                 let props = &table.get(p.harvest_mat_id).props;
                 props.bio_utility > 0.1 && body::chewable(props)
-            });
+            };
+            let target = self
+                .ecology
+                .nearest_plant_matching(pos.x_m, pos.y_m, near_r, pred)
+                .or_else(|| self.ecology.nearest_plant_matching(pos.x_m, pos.y_m, max_forage_r, pred));
             let Some((pli, _)) = target else {
                 break;
             };
@@ -1960,7 +2126,7 @@ impl Simulation {
                 * chem::chemical_energy_j_per_kg(props)
                 * crate::human::ASSIMILATION)
                 .max(1.0e5);
-            let want_kg = (need_assim_j / assim_j_per_kg).min(18.0);
+            let want_kg = (need_assim_j / assim_j_per_kg).min(24.0);
             let take_kg = want_kg.min(self.ecology.plants[pli].harvest_kg - 0.02).max(0.0);
             if take_kg <= 0.02 {
                 break;
@@ -2024,8 +2190,7 @@ impl Simulation {
                 let frac = (taken_kg / part.total_kg().max(1e-9)).min(1.0);
                 let microbes = part.microbe_load;
                 let slice = part.take_fraction(frac);
-                let food: SmallVec<[(u16, f64); 4]> = slice.comp.iter().copied().filter(|c| c.0 != 0 && c.1 > 0.0).collect();
-                self.eat_food_with_room(idx, pi, &food, slice.water_kg, slice.heat_j, microbes, remaining_bite, table);
+                self.eat_food_slice_with_room(idx, pi, slice, microbes, remaining_bite, table);
                 remaining_bite = (remaining_bite - taken_kg).max(0.0);
                 if remaining_bite <= 0.02 {
                     break;
@@ -2035,8 +2200,48 @@ impl Simulation {
         self.prune_empty_assemblies_deferred();
     }
 
+    /// Swallow a conserved 24-element `PartSlice`, dropping indigestible waste to patch `loose_matter`.
+    pub(crate) fn eat_food_slice(
+        &mut self,
+        idx: usize,
+        pi: usize,
+        slice: soc_objects::PartSlice,
+        microbe_load: f32,
+        table: &MaterialTable,
+    ) -> body::Meal {
+        let room = self.humans[idx].gut_room_kg();
+        self.eat_food_slice_with_room(idx, pi, slice, microbe_load, room, table)
+    }
+
+    pub(crate) fn eat_food_slice_with_room(
+        &mut self,
+        idx: usize,
+        pi: usize,
+        slice: soc_objects::PartSlice,
+        microbe_load: f32,
+        room_kg: f64,
+        table: &MaterialTable,
+    ) -> body::Meal {
+        let patch = &mut self.region.patches[pi];
+        let meal = body::eat_slice_with_room(&mut self.humans[idx], slice, room_kg, table);
+        patch.ground.add_loose_matter(&meal.waste_matter);
+        if meal.toxic_dose > 0.0 {
+            let h = &mut self.humans[idx];
+            let harm = (meal.toxic_dose * 4.0).min(1.0) as f32;
+            h.health_0_1 = (h.health_0_1 - harm * 0.5).max(0.0);
+            h.illness_load_0_1 = (h.illness_load_0_1 + harm * 0.4).min(1.0);
+            if h.health_0_1 <= 0.0 {
+                h.death_cause = Some(DeathCause::Illness);
+            }
+        }
+        if microbe_load > 0.5 {
+            self.infect(idx, 1);
+        }
+        meal
+    }
+
     /// Swallow food, book the digestion, drop waste, and apply toxins and germs.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn eat_food(
         &mut self,
         idx: usize,
@@ -2196,6 +2401,11 @@ impl Simulation {
 
         let think_one = |(h, &d): (&mut HumanAgent, &f64)| -> Option<IntendedAction> {
             if !h.alive || h.is_infant() || d <= 0.0 || now_s - h.mind.last_think_s < 0.25 {
+                return None;
+            }
+            // Calm well-sustained background sleep-island wake: body & local foraging already ran
+            // analytically in Stage 3; skip redundant cognitive planning until urgency/fear/event wakes them.
+            if d >= 2.0 * 86_400.0 && h.drives.max_survival_urgency() < 0.25 && h.drives.fear < 0.25 {
                 return None;
             }
             let held: SmallVec<[usize; 16]> = if let Some(objects) = action_objects {
@@ -2438,7 +2648,7 @@ impl Simulation {
             };
             let asm_before = self.assemblies.len();
             let outcome = execute_operator(self, intent.op, op_ctx, &obs_a, table, catalog);
-            if matches!(intent.op, soc_mind::ActionOp::Bind) {
+            if matches!(intent.op, soc_mind::ActionOp::TransferMatter | soc_mind::ActionOp::ApplySustainedForce) {
                 instrument_positions.clear();
                 instrument_positions.extend(
                     self.assemblies
@@ -2509,11 +2719,14 @@ impl Simulation {
         self.compact_tombstones();
     }
 
-    fn perceived_control_axes(&self, h: &HumanAgent, held: &[usize], table: &MaterialTable) -> [f32; 6] {
+    fn perceived_control_axes(&self, h: &HumanAgent, held: &[usize], _table: &MaterialTable) -> [f32; 6] {
         let patch = self.region.patch_at_pos(h.pos.x_m, h.pos.y_m);
         let senses = &h.mind.senses;
         let voltage = if senses.can_observe_axis(4) {
-            crate::operators::electromagnetic::touching_cell_voltage(self, held, table)
+            held.iter()
+                .flat_map(|&ai| self.assemblies[ai].parts.iter())
+                .map(|p| p.node_voltage_v.abs())
+                .fold(0.0f32, f32::max)
         } else {
             0.0
         };
@@ -2542,7 +2755,13 @@ impl Simulation {
                 &mut self.mass_ledger,
             );
             self.energy_ledger.add_boundary_j(boundary_energy_j);
+            let births_before = self.births_cum;
             self.reproduction((macro_dt / 86_400.0) as f32, table);
+            if self.births_cum != births_before
+                && let Some(objects) = &mut self.action_objects
+            {
+                objects.rebuild_human_grid(&self.region, &self.humans);
+            }
             self.dirty_hasher.mark_dirty(17);
             self.dirty_hasher.mark_dirty(19);
             for ci in 1..=HASH_PATCH_CHUNKS {
@@ -2574,11 +2793,12 @@ impl Simulation {
         // 4. Behavior cache invalidation (Subsystem G).
         for asm in &mut self.assemblies {
             let p0_temp = asm.parts[0].temp_k;
-            let p0_fat = asm.parts[0].fatigue_damage;
+            let p0_fat = asm.parts[0].matter.fatigue;
             let n_parts = asm.parts.len() as u16;
+            let n_joints = asm.joints.len() as u16;
             if let Some(cache) = &mut asm.cache
                 && cache.status != soc_objects::CacheStatus::Invalidated
-                && !cache.check_valid(p0_temp, p0_fat, n_parts)
+                && !cache.check_valid(p0_temp, p0_fat, n_parts, n_joints)
             {
                 self.flight_recorder.push(FlightEvent::AssemblyFailure {
                     tick: self.time.tick,
@@ -2605,6 +2825,7 @@ impl Simulation {
         nursing_mothers.dedup();
 
         let mut newborns = Vec::new();
+        let mut male_candidates = Vec::new();
         for idx in 0..self.humans.len() {
             if !self.humans[idx].alive {
                 continue;
@@ -2653,10 +2874,10 @@ impl Simulation {
                     best_male = Some((other.id, drive));
                 }
             };
-            let mut male_candidates = Vec::new();
+            male_candidates.clear();
             if let Some(objects) = &self.action_objects {
                 objects.human_grid.query_radius(pos.x_m, pos.y_m, 5.0, &mut male_candidates);
-                for mi in male_candidates {
+                for &mi in &male_candidates {
                     consider_male(mi as usize);
                 }
             } else {
@@ -2723,39 +2944,56 @@ impl Simulation {
 
     fn observe_storage(&mut self, was_lean: bool, table: &MaterialTable) {
         let lean = self.sky.season_factor < LEAN_SEASON_THRESHOLD;
-        let mut made_it = false;
-        for i in 0..self.assemblies.len() {
-            let a = &self.assemblies[i];
-            let Some(storage) = a.storage else { continue };
-            let usable_store = self.assembly_index(storage.enclosure_id).is_some_and(|j| {
-                let enclosure = &self.assemblies[j];
-                enclosure.holder.is_none() && enclosure.pos == a.pos
-                    && enclosure.enclosure.is_some_and(|e| e.rain_shield_0_1 >= 0.5)
-            });
-            if !usable_store {
-                self.assemblies[i].storage = None;
-                continue;
-            }
-            if lean == was_lean {
-                continue;
+        if lean == was_lean {
+            return;
+        }
+        // Geometric cavity containment: an edible loose assembly is sheltered purely when its
+        // physical world position lies inside a grounded roofed cavity (`contains_pos`).
+        let shelters: Vec<(AssemblyId, WorldPos, soc_objects::CavityState)> = self
+            .assemblies
+            .iter()
+            .filter(|a| a.holder.is_none())
+            .filter_map(|a| a.cavity.filter(|c| c.shelters_contents()).map(|c| (a.instance_id, a.pos, c)))
+            .collect();
+        let is_sheltered_edible = |a: &AssemblyInstance| -> bool {
+            if a.holder.is_some() {
+                return false;
             }
             let edible = a.parts.iter().any(|p| {
-                p.microbe_load <= 0.5 && edible_energy_j(p, table) > 0.0
-                    && body::chewable(&p.effective_props(table)) && !body::tastes_bitter(p, table)
+                p.microbe_load <= 0.5
+                    && edible_energy_j(p, table) > 0.0
+                    && body::chewable(&p.props())
+                    && !body::tastes_bitter(p, table)
             });
-            if lean {
-                if let Some(s) = &mut self.assemblies[i].storage {
-                    s.entered_lean_season = edible && s.placed_tick < self.time.tick;
+            edible
+                && shelters
+                    .iter()
+                    .any(|&(sid, spos, cav)| sid != a.instance_id && cav.contains_pos(spos, a.pos))
+        };
+
+        if lean {
+            self.lean_stored_ids.clear();
+            for a in &self.assemblies {
+                if a.created_tick < self.time.tick && is_sheltered_edible(a) {
+                    self.lean_stored_ids.push(a.instance_id);
                 }
-            } else {
-                made_it |= storage.entered_lean_season && edible;
             }
-        }
-        if made_it && self.capabilities.first_winter_stored_food_day.is_none() {
-            self.record_physical_first("First edible food kept in an enclosure through a lean season", None, |c, d| {
-                c.survived_lean_season_with_store = true;
-                c.first_winter_stored_food_day = Some(d);
+        } else {
+            let made_it = self.lean_stored_ids.iter().any(|&aid| {
+                self.assembly_index(aid)
+                    .is_some_and(|i| is_sheltered_edible(&self.assemblies[i]))
             });
+            self.lean_stored_ids.clear();
+            if made_it && self.capabilities.first_winter_stored_food_day.is_none() {
+                self.record_physical_first(
+                    "First edible food kept in a geometric cavity through a lean season",
+                    None,
+                    |c, d| {
+                        c.survived_lean_season_with_store = true;
+                        c.first_winter_stored_food_day = Some(d);
+                    },
+                );
+            }
         }
     }
 
@@ -2796,6 +3034,7 @@ impl Simulation {
             }
             // Undigested gut contents spill onto the ground where the body lies.
             let gut = std::mem::take(&mut h.gut);
+            let gut_matter = std::mem::take(&mut h.gut_matter);
             let mass = h.total_kg() as f32;
             let geom = PartGeometry::from_box_and_edge(1.6, 0.4, 0.22, mass, 8000.0, 2.0);
             let mut corpse = PhysicalPart::from_components(PartId(self.next_part_id), ids, comp, h.water_kg, geom, h.body_temp_k);
@@ -2821,6 +3060,7 @@ impl Simulation {
             for (id, kg) in gut {
                 self.region.patches[gpi].ground.add_deposit(id, kg);
             }
+            self.region.patches[gpi].ground.add_loose_matter(&gut_matter);
             for i in self.held_indices(aid) {
                 self.set_holder(i, None);
             }
@@ -2952,9 +3192,7 @@ impl Simulation {
                 .collect();
             let mut e_sum = 0.0;
             for (inv, e) in partials {
-                for (dst, &src) in inventory.kg.iter_mut().zip(&inv.kg) {
-                    *dst += src;
-                }
+                inventory.merge_from(&inv);
                 e_sum += e;
             }
             e_sum
@@ -3015,13 +3253,20 @@ impl Simulation {
 
     #[inline(never)]
     fn stage7_checks_and_commit(&mut self, table: &MaterialTable, any_human_ran: bool) -> (bool, Option<InvariantViolation>) {
-        // Validate each subsystem only when it stepped (avoids redundant 4,096-patch / 5,000-assembly
-        // validation scans on quiescent sleep ticks while catching every numeric violation immediately).
-        let region_stepped = (self.time.elapsed_s - self.last_env_s).abs() < 1e-6;
-        if (region_stepped && !self.region.is_valid())
-            || (any_human_ran && !self.humans.iter().all(HumanAgent::is_valid))
-            || ((any_human_ran || region_stepped) && !self.assemblies.iter().all(AssemblyInstance::is_valid))
+        // Validate humans and settlements immediately when active; validate full 4,096-patch region
+        // and multi-thousand assembly tables on the full-audit cadence (daily during startup, then
+        // every 3 sim-days, plus on every save/load & determinism-audit), while O(1) exact i128
+        // delta conservation runs on EVERY single step.
+        let check_interval = if self.time.elapsed_s <= 2.0 * 86_400.0 {
+            86_400.0
+        } else {
+            FULL_CONSERVATION_INTERVAL_S
+        };
+        let full_check_due = self.time.elapsed_s - self.last_conservation_check_s >= check_interval;
+        if (any_human_ran && !self.humans.iter().all(HumanAgent::is_valid))
             || (!self.settlements.is_empty() && !self.settlements.iter().all(SummarizedSettlement::is_valid))
+            || (full_check_due
+                && (!self.region.is_valid() || !self.assemblies.iter().all(AssemblyInstance::is_valid)))
         {
             let v = InvariantViolation {
                 kind: InvariantKind::Inv03NumericValidity,
@@ -3052,14 +3297,7 @@ impl Simulation {
             return (false, Some(v));
         }
 
-        // Periodic full-world store cross-check (daily during initial startup, then every 3 sim-days;
-        // O(1) exact i128 delta conservation runs EVERY step).
-        let check_interval = if self.time.elapsed_s <= 2.0 * 86_400.0 {
-            86_400.0
-        } else {
-            FULL_CONSERVATION_INTERVAL_S
-        };
-        if self.time.elapsed_s - self.last_conservation_check_s >= check_interval {
+        if full_check_due {
             self.last_conservation_check_s = self.time.elapsed_s;
             if let Some(v) = self.check_conservation(table) {
                 self.record_violation(&v);
@@ -3135,21 +3373,45 @@ impl Simulation {
 
         let mean_surplus = living.iter().map(|h| h.drives.survival_surplus).sum::<f32>() / denom;
         let daily_need_j = crate::human::BASAL_POWER_W * 1.5 * 86_400.0;
-        let supplies = || assemblies()
-            .filter(|a| a.holder.is_some() || a.storage.is_some())
-            .flat_map(|a| a.parts.iter())
-            .filter(|p| p.microbe_load <= 0.5);
-        let kept_food_j: f64 = supplies()
-            .filter(|p| {
-                let primary = &table.get(p.mix.primary_id()).props;
-                (primary.bio_utility > 0.0 || p.mix.mat_ids[1] != 0)
-                    && body::chewable(&p.effective_props(table))
-                    && !body::tastes_bitter(p, table)
-            })
-            .map(|p| edible_energy_j(p, table))
-            .sum();
+        let sheltered_cavities: Vec<(AssemblyId, WorldPos, soc_objects::CavityState)> = self
+            .assemblies
+            .iter()
+            .filter(|a| a.holder.is_none())
+            .filter_map(|a| a.cavity.filter(|c| c.shelters_contents()).map(|c| (a.instance_id, a.pos, c)))
+            .collect();
+        let mut kept_food_j = 0.0f64;
+        let mut water_kg = 0.0f64;
+        let mut external_recorded_rules = 0u32;
+        let mut max_assembly_part_count = 1u32;
+        let mut max_solid_purity = 0.0f32;
+        for a in assemblies() {
+            external_recorded_rules += a.marks.len() as u32;
+            max_assembly_part_count = max_assembly_part_count.max(a.parts.len() as u32);
+            let is_supply = a.holder.is_some()
+                || (!sheltered_cavities.is_empty()
+                    && sheltered_cavities
+                        .iter()
+                        .any(|&(sid, spos, cav)| sid != a.instance_id && cav.contains_pos(spos, a.pos)));
+            let is_crafted = a.creator_id.is_some();
+            if is_supply || is_crafted {
+                for p in &a.parts {
+                    if is_crafted {
+                        max_solid_purity = max_solid_purity.max(p.max_purity());
+                    }
+                    if is_supply && p.microbe_load <= 0.5 {
+                        water_kg += p.free_liquid_kg();
+                        let bp = p.base_props();
+                        if bp.bio_utility > 0.0 && body::chewable(&bp) {
+                            let pr = p.props();
+                            if pr.bio_utility > 0.0 && body::chewable(&pr) && !body::tastes_bitter(p, table) {
+                                kept_food_j += edible_energy_j(p, table);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let caloric_buffer_days = (kept_food_j / (f64::from(denom) * daily_need_j)) as f32;
-        let water_kg: f64 = supplies().map(PhysicalPart::free_liquid_kg).sum();
         let clean_water_buffer_days = (water_kg / (f64::from(denom) * 2.4)) as f32;
 
         // O(N) open-addressed deterministic fingerprint deduplication (eliminates O(N log N) quicksort).
@@ -3160,37 +3422,39 @@ impl Simulation {
         let mut mean_sens = [0.0f32; 10];
         let mut shared_words: Vec<[u8; 8]> = Vec::with_capacity(living.len() * 8);
         for h in &living {
-            for r in &h.mind.rule_bank.rules {
-                if r.occupied {
-                    let key = r.fingerprint().max(1);
-                    if (unique_rule_count as usize) * 2 >= table_cap {
-                        table_cap *= 2;
-                        let mut grown = vec![0u64; table_cap];
-                        let mask = table_cap - 1;
-                        for old in fp_table {
-                            if old != 0 {
-                                let mut slot = (old as usize) & mask;
-                                while grown[slot] != 0 {
-                                    slot = (slot + 1) & mask;
+            if h.mind.rule_bank.active_count() > 0 {
+                for r in &h.mind.rule_bank.rules {
+                    if r.occupied {
+                        let key = r.fingerprint().max(1);
+                        if (unique_rule_count as usize) * 2 >= table_cap {
+                            table_cap *= 2;
+                            let mut grown = vec![0u64; table_cap];
+                            let mask = table_cap - 1;
+                            for old in fp_table {
+                                if old != 0 {
+                                    let mut slot = (old as usize) & mask;
+                                    while grown[slot] != 0 {
+                                        slot = (slot + 1) & mask;
+                                    }
+                                    grown[slot] = old;
                                 }
-                                grown[slot] = old;
                             }
+                            fp_table = grown;
                         }
-                        fp_table = grown;
-                    }
-                    let mask = table_cap - 1;
-                    let mut slot = (key as usize) & mask;
-                    loop {
-                        let cur = fp_table[slot];
-                        if cur == 0 {
-                            fp_table[slot] = key;
-                            unique_rule_count += 1;
-                            break;
+                        let mask = table_cap - 1;
+                        let mut slot = (key as usize) & mask;
+                        loop {
+                            let cur = fp_table[slot];
+                            if cur == 0 {
+                                fp_table[slot] = key;
+                                unique_rule_count += 1;
+                                break;
+                            }
+                            if cur == key {
+                                break;
+                            }
+                            slot = (slot + 1) & mask;
                         }
-                        if cur == key {
-                            break;
-                        }
-                        slot = (slot + 1) & mask;
                     }
                 }
             }
@@ -3218,14 +3482,6 @@ impl Simulation {
                 mean_agreement /= pairs as f32;
             }
         }
-        let external_recorded_rules: u32 = assemblies().map(|a| a.marks.len() as u32).sum();
-        let max_assembly_part_count = assemblies().map(|a| a.parts.len() as u32).max().unwrap_or(1);
-        let max_solid_purity = assemblies()
-            .filter(|a| a.creator_id.is_some())
-            .flat_map(|a| a.parts.iter())
-            .map(|p| p.mix.max_purity())
-            .fold(0.0f32, f32::max);
-
         WorldEnvelopeSample {
             tick: self.time.tick,
             elapsed_days: self.time.total_days(),
@@ -3431,9 +3687,6 @@ impl Simulation {
 
     pub(crate) fn move_assembly(&mut self, i: usize, pos: WorldPos) {
         let a = &mut self.assemblies[i];
-        if a.pos != pos {
-            a.storage = None;
-        }
         if a.holder.is_none()
             && let Some(objects) = &mut self.action_objects
         {
@@ -3480,9 +3733,6 @@ impl Simulation {
             }
         }
         a.holder = holder;
-        if holder.is_some() {
-            a.storage = None;
-        }
     }
 
     pub(crate) fn sync_held_positions(&mut self, agent: AgentId) {
@@ -3495,7 +3745,6 @@ impl Simulation {
         if let Some(pos) = pos {
             for i in self.held_indices(agent) {
                 self.assemblies[i].pos = pos;
-                self.assemblies[i].storage = None;
             }
         }
     }
@@ -3507,7 +3756,7 @@ impl Simulation {
         asm.weathered_s = self.time.elapsed_s;
         asm.holder = holder;
         self.next_assembly_id += 1;
-        self.capabilities.record_mix_hash(asm.parts[0].mix.physical_hash());
+        self.capabilities.record_mix_hash(asm.parts[0].physical_hash());
         let i = self.push_indexed_assembly(asm);
         self.check_for_pruning(i);
         i
@@ -3593,7 +3842,7 @@ impl Simulation {
         }
         let parts = &self.assemblies[i].parts;
         if !parts.is_empty() && parts.iter().all(|p| {
-            let dry = p.dry_kg();
+            let dry = p.cached_dry_kg();
             dry > 1e-9 && dry + p.water_kg >= 1e-6
         }) {
             return false;
@@ -3644,7 +3893,7 @@ impl Simulation {
     fn prune_assembly_unindexed(&mut self, i: usize) -> bool {
         let parts = &self.assemblies[i].parts;
         if !parts.is_empty() && parts.iter().all(|p| {
-            let dry = p.dry_kg();
+            let dry = p.cached_dry_kg();
             dry > 1e-9 && dry + p.water_kg >= 1e-6
         }) {
             return false;
@@ -3709,15 +3958,14 @@ pub(crate) fn exchange_parts(a: &mut PhysicalPart, b: &mut PhysicalPart, dt_s: f
     b.sync();
 }
 
-/// Food energy a body could draw from a part (J), from its materials' biological value.
+/// Food energy a body could draw from a part (J), from its 24-element matter bio_utility & enthalpy.
 pub(crate) fn edible_energy_j(p: &PhysicalPart, table: &MaterialTable) -> f64 {
-    (0..4)
-        .filter(|&i| p.mix.mat_ids[i] != 0)
-        .map(|i| {
-            let props = &table.get(p.mix.mat_ids[i]).props;
-            p.comp_kg[i] * f64::from(props.bio_utility).max(0.0) * chem::chemical_energy_j_per_kg(props)
-        })
-        .sum()
+    let bio = f64::from(p.props().bio_utility);
+    if bio <= 0.0 {
+        0.0
+    } else {
+        bio * p.chemical_energy_j(table)
+    }
 }
 
 /// The best-insulating enclosure within 4 m of `pos`, from (position, enclosure) pairs.
@@ -3725,41 +3973,27 @@ fn best_enclosure_near(enclosures: impl Iterator<Item = (WorldPos, (f32, f32, f3
     enclosures.filter(|(p, _)| p.distance_2d_m(pos) < 4.0).map(|(_, e)| e).max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
-/// Return depleted parts and their bindings to the patch, reindexing connected parts.
+/// Return depleted parts and their 24-element bindings to the patch, reindexing connected parts.
 pub(crate) fn remove_depleted_parts(asm: &mut AssemblyInstance, patch: &mut soc_world::WorldPatch) -> bool {
     let deposit_binding = |j: &soc_objects::PhysicalJoint, patch: &mut soc_world::WorldPatch| {
-        for (&id, &fraction) in j.binding_mix.mat_ids.iter().zip(&j.binding_mix.mass_fracs) {
-            if id != 0 {
-                patch.ground.add_deposit(id, f64::from(j.binding_mass_kg) * f64::from(fraction));
-            }
-        }
+        patch.ground.add_loose_matter(&j.binding_matter);
+        patch.add_heat(j.binding_matter.enthalpy_j);
     };
     let mut k = 0;
     while k < asm.parts.len() {
         let joined = asm.joints.iter().any(|j| j.part_a_idx as usize == k || j.part_b_idx as usize == k);
-        // A part with no solid left is no longer a thing: what water it held soaks away.
         let no_solid = asm.parts[k].dry_kg() <= 1e-9;
         if (asm.parts[k].total_kg() < 1e-6 && !joined) || no_solid {
             let p = asm.parts.remove(k);
-            // Bindings that held it fall away with it.
             asm.joints.retain(|j| {
                 let holds = j.part_a_idx as usize == k || j.part_b_idx as usize == k;
                 if holds {
-                    for s in 0..4 {
-                        if j.binding_mix.mat_ids[s] != 0 {
-                            patch
-                                .ground
-                                .add_deposit(j.binding_mix.mat_ids[s], f64::from(j.binding_mass_kg) * f64::from(j.binding_mix.mass_fracs[s]));
-                        }
-                    }
+                    patch.ground.add_loose_matter(&j.binding_matter);
+                    patch.add_heat(j.binding_matter.enthalpy_j);
                 }
                 !holds
             });
-            for s in 0..4 {
-                if p.mix.mat_ids[s] != 0 && p.comp_kg[s] > 0.0 {
-                    patch.ground.add_deposit(p.mix.mat_ids[s], p.comp_kg[s]);
-                }
-            }
+            patch.ground.add_loose_matter(&p.matter);
             patch.ground.soil_water_kg += p.water_kg;
             patch.add_heat(p.heat_j);
             for j in asm.joints.iter_mut() {
@@ -3928,17 +4162,20 @@ mod tests {
         let mut sim = Simulation::new(cfg(42)).unwrap();
         let pos = WorldPos::new(32.0, 32.0, 0);
         let creator = Some(sim.humans[0].id);
-        let mut geom = PartGeometry::from_box_and_edge(0.5, 0.5, 0.5, 1.0, 5000.0, 1.0);
-        geom.hollow_vol_m3 = 0.05;
-        let vessel = PhysicalPart::new(sim.next_part(), MaterialMix::pure(1), geom, 1.0, 293.0);
-        let enclosure = sim.spawn_assembly(vessel, pos, creator, None);
-        let enclosure_id = sim.assemblies[enclosure].instance_id;
+        let dome_geom = PartGeometry::shell(1.6, 1.6, 1.2, 0.08, 1.5, [0.0, 0.0, -1.0], 0.02, 20.0);
+        let dome = PhysicalPart::new(sim.next_part(), MaterialMix::pure(1), dome_geom, 20.0, 293.0);
+        let _enclosure = sim.spawn_assembly(dome, pos, creator, None);
         sim.derive_patch_structures(table);
-        let food = PhysicalPart::new(
-            sim.next_part(), MaterialMix::pure(34),
-            PartGeometry::from_box_and_edge(0.1, 0.1, 0.1, 0.5, 5000.0, 1.0), 0.5, 293.0,
+        let food_part = PhysicalPart::new(
+            sim.next_part(),
+            MaterialMix::pure(34),
+            PartGeometry::from_box_and_edge(0.1, 0.1, 0.1, 0.5, 5000.0, 1.0),
+            0.5,
+            293.0,
         );
-        let food = sim.spawn_assembly(food, pos, creator, None);
+        // Outside the cavity footprint -> does NOT count as sheltered storage.
+        let outside_pos = WorldPos::new(pos.x_m + 10.0, pos.y_m, 0);
+        let food = sim.spawn_assembly(food_part, outside_pos, creator, None);
         sim.time.tick = 1;
         sim.sky.season_factor = -1.0;
         sim.observe_storage(false, table);
@@ -3946,9 +4183,8 @@ mod tests {
         sim.observe_storage(true, table);
         assert!(sim.capabilities.first_winter_stored_food_day.is_none());
 
-        sim.assemblies[food].storage = Some(soc_objects::StoragePlacement {
-            enclosure_id, placed_tick: 1, entered_lean_season: false,
-        });
+        // Move the food physically INSIDE the geometric cavity footprint (zero StoragePlacement tag!).
+        sim.move_assembly(food, pos);
         sim.time.tick += 1;
         sim.sky.season_factor = -1.0;
         sim.observe_storage(false, table);

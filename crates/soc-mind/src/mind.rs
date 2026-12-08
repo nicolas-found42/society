@@ -73,30 +73,12 @@ const MIN_SWEEP_SCORE: f32 = 0.08;
 /// How many different things a new capability is tried on.
 const CROSS_TEST_TRIALS: u8 = 6;
 
-/// Actions a person can try on the things around them. Survival and social actions are excluded:
-/// they are driven by needs and by other people.
-const TRYABLE: [ActionOp; 24] = [
-    ActionOp::Strike,
-    ActionOp::Grind,
-    ActionOp::Bend,
-    ActionOp::Cut,
-    ActionOp::Bind,
-    ActionOp::Spin,
-    ActionOp::Press,
-    ActionOp::Heat,
-    ActionOp::Cool,
-    ActionOp::Insulate,
-    ActionOp::Ventilate,
-    ActionOp::Mix,
-    ActionOp::Dissolve,
-    ActionOp::Ferment,
-    ActionOp::React,
-    ActionOp::Refine,
-    ActionOp::Conduct,
-    ActionOp::Induce,
-    ActionOp::Store,
-    ActionOp::Switch,
-    ActionOp::Radiate,
+/// Embodied physical manipulation & exploratory actions (all 21 domain physics verbs removed!).
+const TRYABLE: [ActionOp; 7] = [
+    ActionOp::ApplyImpulse,
+    ActionOp::ApplySustainedForce,
+    ActionOp::TransferMatter,
+    ActionOp::BlowAir,
     ActionOp::PlantSeed,
     ActionOp::TendAnimal,
     ActionOp::MarkRecord,
@@ -552,11 +534,11 @@ mod tests {
         let flake_out = OutcomeVec { sharpness_gain: 0.9, ..Default::default() };
         let squash_out = OutcomeVec { shelter_gain: 0.6, ..Default::default() };
 
-        mind.learn_from_outcome(ActionOp::Strike, &obs_flint, [293.0, 1e5, 0.0, 0.0, 0.0, 0.0], flake_out, 1);
+        mind.learn_from_outcome(ActionOp::ApplyImpulse, &obs_flint, [293.0, 1e5, 0.0, 0.0, 0.0, 0.0], flake_out, 1);
         assert_eq!(mind.rule_bank.active_count(), 1);
 
         // Striking soft clay gives a very different result -> spawns sibling rule instead of overwriting!
-        mind.learn_from_outcome(ActionOp::Strike, &obs_clay, [293.0, 1e5, 0.0, 0.0, 0.0, 0.0], squash_out, 2);
+        mind.learn_from_outcome(ActionOp::ApplyImpulse, &obs_clay, [293.0, 1e5, 0.0, 0.0, 0.0, 0.0], squash_out, 2);
         assert_eq!(mind.rule_bank.active_count(), 2);
         assert!(mind.rule_bank.audit_no_leak(&mind.senses));
     }
@@ -591,20 +573,20 @@ mod tests {
         let mut mind = AgentMind::default();
         mind.senses.try_wake_hidden(ObsVec::ELECTRICAL, 1.0, 0.15);
         let cold_env = [280.0, 1e5, 0.0, 0.0, 0.0, 0.0];
-        // Heating gives heat anywhere.
-        learn_n(&mut mind, ActionOp::Heat, cold_env, OutcomeVec { heat_gain_k: 300.0, ..Default::default() }, 3);
-        // Refining gave voltage only in warm conditions, and warmth mattered.
-        learn_n(&mut mind, ActionOp::Refine, [330.0, 1e5, 0.0, 0.0, 0.0, 0.0], OutcomeVec { voltage_gain_v: 1.0, ..Default::default() }, 3);
-        let r = mind.rule_bank.rules.iter_mut().find(|r| r.occupied && r.action == ActionOp::Refine).unwrap();
+        // Sustained friction gives heat anywhere.
+        learn_n(&mut mind, ActionOp::ApplySustainedForce, cold_env, OutcomeVec { heat_gain_k: 300.0, ..Default::default() }, 3);
+        // Transferring matter gave voltage only in warm conditions, and warmth mattered.
+        learn_n(&mut mind, ActionOp::TransferMatter, [330.0, 1e5, 0.0, 0.0, 0.0, 0.0], OutcomeVec { voltage_gain_v: 1.0, ..Default::default() }, 3);
+        let r = mind.rule_bank.rules.iter_mut().find(|r| r.occupied && r.action == ActionOp::TransferMatter).unwrap();
         r.grad_hint[0] = 0.5;
         let plan = mind.backward_plan(Goal::Voltage, &cold_env).expect("two-step plan");
-        assert_eq!(plan, vec![ActionOp::Heat, ActionOp::Refine]);
+        assert_eq!(plan, vec![ActionOp::ApplySustainedForce, ActionOp::TransferMatter]);
         // Carrying the plan out five times bundles it into one skill.
         for _ in 0..5 {
             let mut m = mind.clone();
             m.start_plan(&plan, Goal::Voltage);
-            m.advance_plan(ActionOp::Heat, &OutcomeVec::default());
-            m.advance_plan(ActionOp::Refine, &OutcomeVec { voltage_gain_v: 1.0, ..Default::default() });
+            m.advance_plan(ActionOp::ApplySustainedForce, &OutcomeVec::default());
+            m.advance_plan(ActionOp::TransferMatter, &OutcomeVec { voltage_gain_v: 1.0, ..Default::default() });
             mind.rule_bank = m.rule_bank;
         }
         assert!(mind.rule_bank.skills.iter().any(|s| s.active && s.success_count >= 5 && s.goal == Goal::Voltage as u8));
@@ -617,7 +599,7 @@ mod tests {
         let outcome = OutcomeVec { voltage_gain_v: 1.2, ..Default::default() };
         let mut experienced = AgentMind::default();
         experienced.senses.try_wake_hidden(ObsVec::ELECTRICAL, 1.0, 0.15);
-        learn_n(&mut experienced, ActionOp::Conduct, environment, outcome, 3);
+        learn_n(&mut experienced, ActionOp::TransferMatter, environment, outcome, 3);
         let rule = *experienced.rule_bank.rules.iter().find(|r| r.occupied).unwrap();
         assert!(rule.env[4].active);
         assert_eq!(rule.delta_pred.voltage_gain_v, 1.2);
@@ -630,7 +612,7 @@ mod tests {
         assert_eq!(copied.delta_pred.voltage_gain_v, 0.0);
 
         let mut new = AgentMind::default();
-        learn_n(&mut new, ActionOp::Conduct, environment, outcome, 3);
+        learn_n(&mut new, ActionOp::TransferMatter, environment, outcome, 3);
         assert!(new.rule_bank.audit_no_leak(&new.senses));
         assert!(new.backward_plan(Goal::Voltage, &environment).is_none());
     }
@@ -652,12 +634,12 @@ mod tests {
         let constants = SimulationConstants::default();
         let mut rng = SplitMix64::new(5);
         let env = [293.0, 1e5, 0.0, 0.0, 0.0, 0.0];
-        mind.learn_from_outcome(ActionOp::Strike, &ObsVec::default(), env, OutcomeVec { sharpness_gain: 0.5, ..Default::default() }, 1);
-        assert_eq!(mind.cross_test_op, Some(ActionOp::Strike));
+        mind.learn_from_outcome(ActionOp::ApplyImpulse, &ObsVec::default(), env, OutcomeVec { sharpness_gain: 0.5, ..Default::default() }, 1);
+        assert_eq!(mind.cross_test_op, Some(ActionOp::ApplyImpulse));
         let secure = BodyDrives { survival_surplus: 1.0, ..Default::default() };
         let ctx = DecisionContext { env_now: env, ..Default::default() };
         let intent = mind.decide_next_action(&secure, &constants, &ctx, &mut rng);
-        assert_eq!((intent.op, intent.strategy), (ActionOp::Strike, ExperimentStrategy::CrossTesting));
+        assert_eq!((intent.op, intent.strategy), (ActionOp::ApplyImpulse, ExperimentStrategy::CrossTesting));
 
         // A rule whose error never falls is penalized after 10 trials.
         let fresh = crate::memory::CausalRule { occupied: true, samples: 12, mse_prev: 0.5, mse_curr: 0.3, ..Default::default() };

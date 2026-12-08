@@ -2,36 +2,18 @@ use crate::senses::{ObsVec, SenseProfile};
 use serde::{Deserialize, Serialize};
 use soc_core::CanonicalHasher;
 
-/// All 21 physical operators (PRD 5.3 / OQ-17) plus basic survival/social/skill actions.
+/// Embodied physical manipulation actions (replacing all 21 deleted domain physics verbs
+/// `Strike..Radiate`) plus temporary Phase 2/3 survival/social actions (replaced by the 10
+/// `MotorPrimitive`s + Active-Inference/CPC mind in Phase 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ActionOp {
-    // 7 Mechanical operators
-    Strike = 0,
-    Grind = 1,
-    Bend = 2,
-    Cut = 3,
-    Bind = 4,
-    Spin = 5,
-    Press = 6,
-    // 4 Thermal operators
-    Heat = 7,
-    Cool = 8,
-    Insulate = 9,
-    Ventilate = 10,
-    // 5 Chemical operators
-    Mix = 11,
-    Dissolve = 12,
-    Ferment = 13,
-    React = 14,
-    Refine = 15,
-    // 5 Electromagnetic operators
-    Conduct = 16,
-    Induce = 17,
-    Store = 18,
-    Switch = 19,
-    Radiate = 20,
-    // Embodied survival & social actions
+    // 4 Pure Embodied Physical Manipulation Primitives (all chemistry, cavities, & MNA circuits run passively!)
+    ApplyImpulse = 0,
+    ApplySustainedForce = 1,
+    TransferMatter = 2,
+    BlowAir = 3,
+    // Temporary survival & social actions (deleted in Phase 4)
     Forage = 21,
     Drink = 22,
     Rest = 23,
@@ -48,62 +30,27 @@ pub enum ActionOp {
 }
 
 impl ActionOp {
-    pub const PHYSICAL_OPS: [ActionOp; 21] = [
-        Self::Strike,
-        Self::Grind,
-        Self::Bend,
-        Self::Cut,
-        Self::Bind,
-        Self::Spin,
-        Self::Press,
-        Self::Heat,
-        Self::Cool,
-        Self::Insulate,
-        Self::Ventilate,
-        Self::Mix,
-        Self::Dissolve,
-        Self::Ferment,
-        Self::React,
-        Self::Refine,
-        Self::Conduct,
-        Self::Induce,
-        Self::Store,
-        Self::Switch,
-        Self::Radiate,
+    /// Embodied physical manipulation primitives (zero domain physics verbs!).
+    pub const EMBODIED_MANIP_OPS: [ActionOp; 4] = [
+        Self::ApplyImpulse,
+        Self::ApplySustainedForce,
+        Self::TransferMatter,
+        Self::BlowAir,
     ];
 
-    pub const BASIC_EXPLORE_OPS: [ActionOp; 6] = [
-        Self::Strike,
-        Self::Grind,
-        Self::Bind,
-        Self::Heat,
-        Self::Mix,
-        Self::Insulate,
+    pub const BASIC_EXPLORE_OPS: [ActionOp; 4] = [
+        Self::ApplyImpulse,
+        Self::ApplySustainedForce,
+        Self::TransferMatter,
+        Self::BlowAir,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(Self::Strike),
-            1 => Some(Self::Grind),
-            2 => Some(Self::Bend),
-            3 => Some(Self::Cut),
-            4 => Some(Self::Bind),
-            5 => Some(Self::Spin),
-            6 => Some(Self::Press),
-            7 => Some(Self::Heat),
-            8 => Some(Self::Cool),
-            9 => Some(Self::Insulate),
-            10 => Some(Self::Ventilate),
-            11 => Some(Self::Mix),
-            12 => Some(Self::Dissolve),
-            13 => Some(Self::Ferment),
-            14 => Some(Self::React),
-            15 => Some(Self::Refine),
-            16 => Some(Self::Conduct),
-            17 => Some(Self::Induce),
-            18 => Some(Self::Store),
-            19 => Some(Self::Switch),
-            20 => Some(Self::Radiate),
+            0 => Some(Self::ApplyImpulse),
+            1 => Some(Self::ApplySustainedForce),
+            2 => Some(Self::TransferMatter),
+            3 => Some(Self::BlowAir),
             21 => Some(Self::Forage),
             22 => Some(Self::Drink),
             23 => Some(Self::Rest),

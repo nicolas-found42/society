@@ -68,8 +68,8 @@ impl PlantIndividual {
     }
 
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
-        inv.add(self.body_mat_id, self.body_kg);
-        inv.add(self.harvest_mat_id, self.harvest_kg);
+        inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(self.body_mat_id), self.body_kg);
+        inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(self.harvest_mat_id), self.harvest_kg);
     }
 
     pub fn chemical_energy_j(&self, table: &MaterialTable) -> f64 {
@@ -128,7 +128,7 @@ impl AnimalIndividual {
 
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
         for (id, f) in self.composition() {
-            inv.add(id, self.body_kg * f);
+            inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(id), self.body_kg * f);
         }
     }
 
@@ -579,6 +579,9 @@ impl EcologyState {
         let mut new_plants = Vec::new();
         let plant_len = self.plants.len();
         let cap = plant_capacity(region);
+        let mut slot_deltas = [0.0f64; 201];
+        let mut any_rx = false;
+        let mut touched_patches = vec![false; region.patches.len()];
         for p in &mut self.plants {
             let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
             let patch = &mut region.patches[pi];
@@ -598,14 +601,12 @@ impl EcologyState {
                         p.body_kg -= kg;
                     }
                     let d = patch.decompose(mat, kg, table);
-                    let mut terms = [
-                        (mat, -(d.input_kg - d.left_kg)),
-                        (chem::pool::SOIL_ORGANIC, d.to_soil_kg),
-                        (chem::pool::OXYGEN, -d.o2_kg),
-                        (chem::pool::CARBON_DIOXIDE, d.co2_kg),
-                        (chem::pool::WATER, d.h2o_kg),
-                    ];
-                    mass_ledger.react(&mut terms);
+                    slot_deltas[usize::from(mat)] -= d.input_kg - d.left_kg;
+                    slot_deltas[usize::from(chem::pool::SOIL_ORGANIC)] += d.to_soil_kg;
+                    slot_deltas[usize::from(chem::pool::OXYGEN)] -= d.o2_kg;
+                    slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] += d.co2_kg;
+                    slot_deltas[usize::from(chem::pool::WATER)] += d.h2o_kg;
+                    any_rx = true;
                 }
             } else {
                 // Multi-hour/daily macro ecology steps integrate across the diurnal cycle, so use
@@ -639,19 +640,17 @@ impl EcologyState {
                         patch.ground.soil_water_kg -= ph.h2o_kg;
                         patch.air.o2_kg += ph.o2_kg;
                         patch.heat_j -= ph.heat_j;
-                        patch.sync();
+                        touched_patches[pi] = true;
                         if into_body {
                             p.body_kg += kg;
                         } else {
                             p.harvest_kg += kg;
                         }
-                        let mut terms = [
-                            (chem::pool::CARBON_DIOXIDE, -ph.co2_kg),
-                            (chem::pool::WATER, -ph.h2o_kg),
-                            (mat, kg),
-                            (chem::pool::OXYGEN, ph.o2_kg),
-                        ];
-                        mass_ledger.react(&mut terms);
+                        slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] -= ph.co2_kg;
+                        slot_deltas[usize::from(chem::pool::WATER)] -= ph.h2o_kg;
+                        slot_deltas[usize::from(mat)] += kg;
+                        slot_deltas[usize::from(chem::pool::OXYGEN)] += ph.o2_kg;
+                        any_rx = true;
                     }
                 }
                 let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
@@ -701,19 +700,32 @@ impl EcologyState {
                         patch.air.co2_kg += co2;
                         patch.ground.soil_water_kg += products - co2;
                         patch.heat_j += heat;
-                        patch.sync();
-                        let mut terms = [
-                            (p.harvest_mat_id, -kg),
-                            (p.body_mat_id, to_body),
-                            (chem::pool::OXYGEN, -o2),
-                            (chem::pool::CARBON_DIOXIDE, co2),
-                            (chem::pool::WATER, products - co2),
-                        ];
-                        mass_ledger.react(&mut terms);
+                        touched_patches[pi] = true;
+                        slot_deltas[usize::from(p.harvest_mat_id)] -= kg;
+                        slot_deltas[usize::from(p.body_mat_id)] += to_body;
+                        slot_deltas[usize::from(chem::pool::OXYGEN)] -= o2;
+                        slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] += co2;
+                        slot_deltas[usize::from(chem::pool::WATER)] += products - co2;
+                        any_rx = true;
                     }
                 }
             }
             p.sync();
+        }
+        for (pi, &dirty) in touched_patches.iter().enumerate() {
+            if dirty {
+                region.patches[pi].sync();
+            }
+        }
+        if any_rx {
+            let mut terms: Vec<(u16, f64)> = slot_deltas
+                .iter()
+                .enumerate()
+                .filter_map(|(id, &dm)| (id > 0 && dm != 0.0).then_some((id as u16, dm)))
+                .collect();
+            if terms.len() >= 2 {
+                chem::book_reaction(mass_ledger, &mut terms);
+            }
         }
         if !new_plants.is_empty() {
             self.plants.extend(new_plants);
@@ -734,9 +746,10 @@ impl EcologyState {
         let mut flux = EcoFlux::default();
         self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, catalog, &mut flux);
         for mut r in flux.reactions {
-            mass_ledger.react(&mut r);
+            chem::book_reaction(mass_ledger, &mut r);
         }
         for (id, kg) in flux.boundary {
+            mass_ledger.boundary_elements(&soc_matter::archetype_elem_fracs(id), kg);
             mass_ledger.boundary(id, kg);
         }
         flux.boundary_energy_j
@@ -1233,15 +1246,14 @@ mod tests {
             time.advance(3600.0);
             let sky = compute_sky(&time, region.latitude_deg);
             let f = region.step_environment(&sky, 3600.0, &mut wrng);
-            for (id, kg) in f.mass_terms() {
-                ledger.boundary(id, kg);
-            }
+            f.book_into_ledger(&mut ledger);
             ext += f.solar_in_j - f.radiation_out_j + f.boundary_energy_j;
             let ef = eco.step_ecology(&mut region, 3600.0, &mut prng, &mut arng, table);
             for mut r in ef.reactions {
-                ledger.react(&mut r);
+                chem::book_reaction(&mut ledger, &mut r);
             }
             for (id, kg) in ef.boundary {
+                ledger.boundary_elements(&soc_matter::archetype_elem_fracs(id), kg);
                 ledger.boundary(id, kg);
             }
             ext += ef.boundary_energy_j;

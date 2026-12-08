@@ -150,7 +150,7 @@ pub fn render_offscreen_png(
         let color = if overlay == OverlayMode::ObjectCondition {
             let spoil = asm.parts[0].microbe_load.clamp(0.0, 1.0);
             [(60.0 + spoil * 195.0) as u8, (210.0 - spoil * 160.0) as u8, 70]
-        } else if asm.enclosure.is_some() {
+        } else if asm.cavity.is_some_and(|c| c.can_shelter_person()) {
             [235, 195, 110]
         } else if asm.parts[0].effective_props(table).log10_elec_cond_s_m > 4.0 {
             [180, 210, 245]

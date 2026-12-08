@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use soc_core::CanonicalHasher;
 
 /// The 13 continuous physical properties of a material or blend (PRD 4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct MaterialProps {
     pub density_g_cm3: f32,
     pub hardness_mohs: f32,

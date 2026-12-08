@@ -17,8 +17,8 @@ pub use compute::{
 pub use hash::{DirtyChunkHasher, merkle_root_from_leaves};
 pub use id::{AgentId, AssemblyId, PartId, PatchId, SettlementId, SpeciesId};
 pub use ledger::{
-    DeltaAccumulator, EnergyLedger, Inventory, MATERIAL_SLOTS, MassDrift, MassLedger, ReactionTerm, UG_PER_KG,
-    UJ_PER_J, j_to_uj, kg_to_ug, ug_to_kg, uj_to_j,
+    DeltaAccumulator, EnergyLedger, Inventory, MATERIAL_SLOTS, MassDrift, MassLedger, NUM_ELEMENTS, ReactionTerm,
+    UG_PER_KG, UJ_PER_J, j_to_uj, kg_to_ug, ug_to_kg, uj_to_j,
 };
 pub use math::{CanonicalHasher, WorldPos, cmp_f32, cmp_f64, is_valid_f32, is_valid_f64};
 pub use observability::{EventLevel, EventRecord, EventSink, OpContext, QueryFilter, QueryResult, SinkConfig};
