@@ -5,6 +5,7 @@ pub mod mna;
 pub mod part;
 pub mod port_hamiltonian;
 pub mod tool_math;
+mod transport;
 
 pub use cache::{BehaviorCache, CacheStatus, SolverMemoKind};
 pub use cavity::{CavityState, evaluate_cavity};

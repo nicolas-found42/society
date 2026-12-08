@@ -696,7 +696,8 @@ impl AgentMind {
             (1u8, 0.80, 0.42 * i.surplus_margin + 0.18 * i.thermal_cold_error, true)
         } else if f.nearest_fauna.is_some_and(|a| a.dist_m <= 5.0) {
             // Target slot 2 = gentle tactile feeding/contact with reachable non-predator fauna
-            (2u8, 0.40, 0.32 * i.surplus_margin, true)
+            (2u8, (0.40 + 0.65 * i.energy_deficit).min(1.0),
+                0.32 * i.surplus_margin + 1.1 * i.energy_deficit, true)
         } else if f.holding_seed && i.surplus_margin > 0.35 && f.held_count >= 2 {
             // Release a held seed onto soil (grip_force_frac = 0.0 -> natural drop/germination!)
             (3u8, 0.0, 0.28 * i.surplus_margin, true)

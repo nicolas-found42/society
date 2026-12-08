@@ -396,6 +396,8 @@ impl FineRegion {
                         water_vel_y_m_s: init_vy,
                         discharge_m3_s: init_q,
                         obstruction_m: 0.0,
+                        path_wear: 0.0,
+                        landings: 0,
                         water_microbes,
                     },
                     sunlight_w_m2: 0.0,

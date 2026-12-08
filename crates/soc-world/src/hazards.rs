@@ -365,6 +365,10 @@ pub fn step_land_memory(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
     let base_regrow = (1.0 - (-dt_days / 65.0).exp()).clamp(0.0, 0.5);
 
     for p in patches.iter_mut().take(total) {
+        if p.ground.path_wear > 0.0 {
+            p.ground.path_wear *= 1.0 - base_regrow;
+            if p.ground.path_wear < 1e-5 { p.ground.path_wear = 0.0; }
+        }
         if p.ground.soil_exhaustion_0_1 == 0.0 && p.ground.deforestation_0_1 == 0.0 {
             continue;
         }

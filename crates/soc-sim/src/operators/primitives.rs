@@ -260,6 +260,29 @@ fn exec_grasp_release(
             .min_by(|(_, a), (_, b)| a.pos.distance_2d_m(pos).total_cmp(&b.pos.distance_2d_m(pos)).then(a.id.cmp(&b.id)))
             .map(|(i, _)| i);
         if let Some(ai) = near_fauna {
+            let a = &sim.ecology.animals[ai];
+            let pi = patch_index(sim, a.pos);
+            let patch = &sim.region.patches[pi];
+            if sim.humans[idx].intero.energy_deficit > 0.20 && grip_force_frac > 0.6
+                && a.genome.aquatic_tolerance_0_1() > 0.65 && a.body_kg > 0.05
+                && a.body_kg <= 3.0 * f64::from(sim.humans[idx].traits.strength)
+                && patch.ground.water_depth_m(patch.area_m2) > 0.25 && can_carry(sim, idx, a.body_kg)
+            {
+                let mass = a.body_kg;
+                let location = a.pos;
+                let comp = a.composition().map(|(id, f)| (id, mass * f));
+                let cost = mass * 80.0;
+                if exert_into_patch(sim, idx, cost, table) >= cost * 0.99
+                    && let Some(part) = make_part(sim, pi, &comp, 0.0, (3.0, 1.0, 1.0), 1000.0, table)
+                {
+                    sim.ecology.animals[ai].take_body(mass);
+                    sim.ecology.animals[ai].dead = true;
+                    sim.ecology.hunting_pressure.disturb(location, &sim.region, 0.5);
+                    sim.mark_fauna_changed();
+                    place_new(sim, idx, part);
+                    return;
+                }
+            }
             exert_into_patch(sim, idx, 25.0 * ctx.effort(), table);
             let a = &mut sim.ecology.animals[ai];
             a.reflex.on_nonharmful_interaction(a.genome.habituation_plasticity(), (grip_force_frac * ctx.effort() as f32).clamp(0.2, 1.5));
@@ -803,13 +826,18 @@ fn exec_transfer_matter(
                 _ => [0.0, 0.0, 1.25],
             };
             let new_idx = sim.assemblies[dst_ai].parts.len() as u16;
+            let wheel = moved_part.geom.shape == soc_objects::ShapePrimitive::Plate
+                && (moved_part.geom.length_m / moved_part.geom.width_m - 1.0).abs() < 0.2
+                && sim.assemblies[dst_ai].parts[0].geom.shape == soc_objects::ShapePrimitive::Rod;
             sim.assemblies[dst_ai].parts.push(moved_part);
-            sim.assemblies[dst_ai].joints.push(PhysicalJoint::rigid(
+            let mut joint = PhysicalJoint::rigid(
                 0,
                 new_idx,
                 soc_matter::MatterSample::default(),
                 0.45,
-            ));
+            );
+            if wheel { joint.dof = soc_objects::JointDof::Revolute { axis: [0.0, 1.0, 0.0] }; }
+            sim.assemblies[dst_ai].joints.push(joint);
             let amb_t = sim.region.patches[pi].air.temp_k;
             let amb_h = sim.region.patches[pi].air.humidity_0_1;
             sim.assemblies[dst_ai].cavity = soc_objects::evaluate_cavity(&sim.assemblies[dst_ai], amb_t, amb_h);

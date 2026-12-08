@@ -9,6 +9,7 @@ pub mod physics_lab;
 pub mod save;
 pub mod settlement;
 pub mod telemetry;
+mod watercraft;
 
 pub use engine::{CapabilityRecords, RunOutcome, Simulation, StepResult};
 pub use human::{DeathCause, HumanAgent, HumanSex, InheritedTraits};

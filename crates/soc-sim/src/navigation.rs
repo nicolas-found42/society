@@ -6,14 +6,21 @@ use std::collections::VecDeque;
 
 pub(crate) type Route = SmallVec<[WorldPos; 8]>;
 
-fn ground_open(region: &FineRegion, i: usize) -> bool {
+fn ground_open(region: &FineRegion, i: usize, supported: &impl Fn(usize) -> bool) -> bool {
     let p = &region.patches[i];
     p.ground.lava_kg <= 1.0
-        && (p.ground.water_depth_m(p.area_m2) < 1.5 || p.ground.is_frozen_passable(p.area_m2))
+        && (p.ground.water_depth_m(p.area_m2) < 1.5
+            || p.ground.is_frozen_passable(p.area_m2)
+            || supported(i))
 }
 
 /// Visit every crossed cell. A diagonal crossing cannot squeeze between blocked corners.
-fn clear(region: &FineRegion, from: WorldPos, to: WorldPos) -> bool {
+fn clear(
+    region: &FineRegion,
+    from: WorldPos,
+    to: WorldPos,
+    supported: &impl Fn(usize) -> bool,
+) -> bool {
     let n = i32::from(region.size);
     let side = region.patch_size_m;
     let dx = to.x_m - from.x_m;
@@ -31,7 +38,9 @@ fn clear(region: &FineRegion, from: WorldPos, to: WorldPos) -> bool {
     let (mut x, mut y) = ((from.x_m / side) as i32, (from.y_m / side) as i32);
     let (tx, ty) = ((to.x_m / side) as i32, (to.y_m / side) as i32);
     let open = |x: i32, y: i32| {
-        (0..n).contains(&x) && (0..n).contains(&y) && ground_open(region, (y * n + x) as usize)
+        (0..n).contains(&x)
+            && (0..n).contains(&y)
+            && ground_open(region, (y * n + x) as usize, supported)
     };
     while x != tx || y != ty {
         let cross_x = if x == tx {
@@ -60,8 +69,13 @@ fn clear(region: &FineRegion, from: WorldPos, to: WorldPos) -> bool {
     true
 }
 
-pub(crate) fn route(region: &FineRegion, from: WorldPos, to: WorldPos) -> Route {
-    if clear(region, from, to) {
+pub(crate) fn route(
+    region: &FineRegion,
+    from: WorldPos,
+    to: WorldPos,
+    supported: &impl Fn(usize) -> bool,
+) -> Route {
+    if clear(region, from, to, supported) {
         return smallvec![to];
     }
     const RADIUS: i32 = 4;
@@ -86,7 +100,7 @@ pub(crate) fn route(region: &FineRegion, from: WorldPos, to: WorldPos) -> Route 
     let edge = region.patch_size_m * f64::from(region.size);
     while let Some(i) = frontier.pop_front() {
         let at = if i == root { from } else { center(i) };
-        if i != root && clear(region, at, to) {
+        if i != root && clear(region, at, to, supported) {
             best = i;
             reached = true;
             break;
@@ -104,7 +118,7 @@ pub(crate) fn route(region: &FineRegion, from: WorldPos, to: WorldPos) -> Route 
             let next = center(j);
             if !(1.0..=edge - 1.0).contains(&next.x_m)
                 || !(1.0..=edge - 1.0).contains(&next.y_m)
-                || !clear(region, at, next)
+                || !clear(region, at, next, supported)
             {
                 continue;
             }
@@ -189,7 +203,7 @@ pub(crate) fn separate(sim: &mut crate::Simulation) -> bool {
             (a.pos.y_m + dy * f).clamp(1.0, edge),
             a.pos.layer,
         );
-        if clear(&sim.region, a.pos, to) {
+        if clear(&sim.region, a.pos, to, &|_| false) {
             moves.push((i, to));
         }
     }
@@ -216,9 +230,9 @@ mod tests {
         }
         let from = WorldPos::new(45.0, 45.0, 0);
         let to = WorldPos::new(75.0, 45.0, 0);
-        assert_eq!(route(&region, from, to).as_slice(), &[to]);
+        assert_eq!(route(&region, from, to, &|_| false).as_slice(), &[to]);
         region.patches[4 * 12 + 5].ground.lava_kg = 50.0;
-        let path = route(&region, from, to);
+        let path = route(&region, from, to, &|_| false);
         assert!(path.len() > 1);
         let (end, walked) = advance(from, &path, 200.0);
         assert_eq!(end, to);
@@ -227,6 +241,6 @@ mod tests {
         for patch in &mut region.patches {
             patch.ground.lava_kg = 10.0;
         }
-        assert!(route(&region, from, to).is_empty());
+        assert!(route(&region, from, to, &|_| false).is_empty());
     }
 }

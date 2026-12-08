@@ -768,6 +768,11 @@ impl Simulation {
         self.config.seed_value()
     }
 
+    pub(crate) fn mark_patch_changed(&mut self, pi: usize) {
+        let count = self.region.patches.len();
+        self.dirty_hasher.mark_dirty(1 + ((pi + 1) * HASH_PATCH_CHUNKS - 1) / count);
+    }
+
     pub(crate) fn mark_fauna_changed(&mut self) {
         self.dirty_hasher.mark_dirty(17);
     }

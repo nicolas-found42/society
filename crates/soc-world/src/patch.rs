@@ -214,6 +214,8 @@ pub struct GroundState {
     /// Effective hydraulic barrier height (m) of solid structures/dams built on this patch.
     #[serde(default)]
     pub obstruction_m: f32,
+    pub path_wear: f32,
+    pub landings: u32,
     /// Authoritative waterborne continuous-genome microbial colony (replaces linear `water_foulness_0_1`!).
     #[serde(default)]
     pub water_microbes: MicrobePopulation,
@@ -257,6 +259,7 @@ impl GroundState {
             && self.water_vel_y_m_s.is_finite()
             && self.discharge_m3_s.is_finite()
             && self.discharge_m3_s >= 0.0
+            && self.path_wear.is_finite() && (0.0..=1.0).contains(&self.path_wear)
             && self.obstruction_m.is_finite()
             && self.obstruction_m >= 0.0
             && self.permeability_m_s.is_finite()
@@ -456,6 +459,8 @@ impl GroundState {
         hasher.write_f32(self.water_vel_y_m_s);
         hasher.write_f32(self.discharge_m3_s);
         hasher.write_f32(self.obstruction_m);
+        hasher.write_f32(self.path_wear);
+        hasher.write_u32(self.landings);
         hasher.write_f32(self.permeability_m_s);
         self.water_microbes.hash_into(hasher);
         hasher.write_u16(self.surface_mat_id);
