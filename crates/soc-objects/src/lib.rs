@@ -8,7 +8,7 @@ pub mod tool_math;
 
 pub use cache::{BehaviorCache, CacheStatus, SolverMemoKind};
 pub use cavity::{CavityState, evaluate_cavity};
-pub use marks::{MarkKind, PhysicalMark};
+pub use marks::{MARK_GRID_DIM, MARK_GRID_LEN, StrokeOutcome, SurfaceMarkGrid};
 pub use mna::{EmEmission, MnaSolveReport, evaluate_dipole_reception, has_electrical_activity, solve_mna_island};
 pub use part::{
     AssemblyInstance, JointDof, PartGeometry, PartSlice, PhysicalJoint, PhysicalPart,

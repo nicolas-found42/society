@@ -20,4 +20,6 @@ soc-core = { path = "../soc-core" }
 soc-matter = { path = "../soc-matter" }
 soc-objects = { path = "../soc-objects" }
 soc-world = { path = "../soc-world" }
+soc-biology = { path = "../soc-biology" }
+soc-mind = { path = "../soc-mind" }
 soc-sim = { path = "../soc-sim" }

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use soc_biology::HumanAnatomy;
 use soc_core::{AgentId, CanonicalHasher, Inventory, SplitMix64, WorldPos};
 use soc_matter::{MaterialTable, chem};
-use soc_mind::{AgentMind, BodyDrives};
+use soc_mind::{AgentMind, Interoception};
 
 /// Body tissue blend (non-water mass): muscle/organs, fat, skin, bone (material IDs and mass
 /// fractions). About a third of the dry mass is fat, as in a healthy adult (~12 kg of 68 kg).
@@ -197,14 +197,16 @@ pub struct HumanAgent {
     /// in a fast situation run every fine step; the rest catch up once an action slot is owed.
     #[serde(default)]
     pub paced_to_s: f64,
-    pub drives: BodyDrives,
+    /// Raw 8-channel physiological interoceptive drive vector (zero leaked goals!).
+    pub intero: Interoception,
     pub mind: AgentMind,
     /// Isolated per-person SplitMix64 stream (PRD 6.1).
     pub rng: SplitMix64,
 }
 
 impl HumanAgent {
-    fn blank(id: AgentId, pos: WorldPos, sex: HumanSex, age_days: f64, traits: InheritedTraits, rng: SplitMix64) -> Self {
+    fn blank(id: AgentId, pos: WorldPos, sex: HumanSex, age_days: f64, traits: InheritedTraits, mut rng: SplitMix64) -> Self {
+        let mind = AgentMind::new_with_rng(&mut rng);
         Self {
             id,
             pos,
@@ -237,8 +239,8 @@ impl HumanAgent {
             last_work_j: 0.0,
             since_meal_s: 0.0,
             paced_to_s: 0.0,
-            drives: BodyDrives::default(),
-            mind: AgentMind::default(),
+            intero: Interoception::default(),
+            mind,
             rng,
         }
     }
@@ -321,7 +323,7 @@ impl HumanAgent {
             return 0.0;
         }
         let reserve = ((self.tissue_ratio() - 0.82) / 0.18).clamp(0.0, 1.0) as f32;
-        reserve * self.health_0_1 * self.drives.survival_surplus
+        reserve * self.health_0_1 * self.intero.surplus_margin
     }
 
     pub fn nominal_kg(&self) -> (f64, f64) {
@@ -489,18 +491,7 @@ impl HumanAgent {
         self.anatomy.hash_into(hasher);
         hasher.write_f32(self.pregnant_days.unwrap_or(-1.0));
         hasher.write_u64(self.partner_id.map_or(0, AgentId::raw));
-        for drive in [
-            self.drives.hunger,
-            self.drives.thirst,
-            self.drives.cold,
-            self.drives.heat,
-            self.drives.injury,
-            self.drives.fear,
-            self.drives.fatigue,
-            self.drives.survival_surplus,
-        ] {
-            hasher.write_f32(drive);
-        }
+        self.intero.hash_into(hasher);
         self.mind.hash_into(hasher);
         hasher.write_u64(self.rng.state());
     }

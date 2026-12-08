@@ -1,19 +1,20 @@
 mod controller;
 mod render;
+mod schematics;
 mod setup;
 
 use clap::Parser;
 use controller::{ObserverCommand, SimController};
 use eframe::egui;
-use render::{OverlayMode, patch_rgb, render_offscreen_png};
+use render::{Camera2D, OverlayMode, RenderHighlights, ZoomTier, render_offscreen_png, render_viewport_rgb};
 use serde_json::json;
 use setup::{SetupAction, SetupDraft};
 use soc_core::observability::{
     EventLevel, OpContext, events, record_event, record_op_completed, record_op_failed, record_op_started,
 };
-use soc_core::{AgentId, AssemblyId, SandboxKitItem, ScenarioConfig, ScenarioPreset, SeedSpec, WorldPos};
+use soc_core::{AgentId, AssemblyId, RunMode, SandboxKitItem, ScenarioConfig, ScenarioPreset, SeedSpec, WorldPos};
 use soc_matter::MaterialTable;
-use soc_objects::describe_assembly;
+use soc_mind::formant_phonetic_label;
 use soc_sim::{SaveFile, Simulation};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +31,15 @@ struct Args {
     preset: Option<String>,
     #[arg(long)]
     load_save: Option<PathBuf>,
+    /// Launch directly into the running 2D simulation canvas (bypassing the World Setup Screen).
+    #[arg(long, default_value_t = false)]
+    start_running: bool,
+    /// When combined with `--start-running`, advance this many simulated days before opening the window.
+    #[arg(long, default_value_t = 0.0)]
+    warmup_days: f64,
+    /// Launch directly in Non-Canonical Physics Sandbox mode.
+    #[arg(long, default_value_t = false)]
+    sandbox: bool,
     /// Render an offscreen reference PNG after running `--offscreen-days` and exit.
     #[arg(long)]
     render_offscreen: Option<PathBuf>,
@@ -42,7 +52,10 @@ struct Args {
     /// Initial inspector tab when launching directly into a running simulation: how_far, person, object, patch, causes.
     #[arg(long)]
     tab: Option<String>,
-    /// Initial zoom level when launching directly into a running simulation.
+    /// Initial semantic zoom tier (`1` Regional, `2` Settlement Cutaway, `3` Close-Up Articulated).
+    #[arg(long)]
+    zoom_tier: Option<u8>,
+    /// Initial explicit camera scale in `px/patch` (`4.0..=180.0`).
     #[arg(long)]
     zoom: Option<f32>,
     #[arg(long, default_value_t = 10.0)]
@@ -67,6 +80,21 @@ enum InspectorTab {
     HowFarReport,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenderKey {
+    tick: u64,
+    rw: u32,
+    rh: u32,
+    cx10: i32,
+    cy10: i32,
+    px10: i32,
+    overlay: u8,
+    layer: i8,
+    sel_agent: Option<u64>,
+    sel_asm: Option<u64>,
+    sel_patch: (u16, u16),
+}
+
 /// Active running simulation view (decoupled from World Setup lifecycle).
 struct RunningView {
     controller: SimController,
@@ -83,8 +111,9 @@ struct RunningView {
     selected_assembly: Option<AssemblyId>,
     selected_patch: (u16, u16),
     tab: InspectorTab,
-    zoom: f32,
-    pan: egui::Vec2,
+    camera: Camera2D,
+    viewport_tex: Option<egui::TextureHandle>,
+    last_render_key: Option<RenderKey>,
     save_path_input: String,
     fork_curiosity_scale: f32,
     sandbox_mat_id: u16,
@@ -97,9 +126,30 @@ struct RunningView {
 impl RunningView {
     fn new(initial_sim: Simulation, status_override: Option<String>) -> Self {
         let (controller, initial_frame) = SimController::spawn(initial_sim);
-        let first_agent = initial_frame.sim.humans.first().map(|h| h.id);
-        let first_asm = initial_frame.sim.assemblies.first().map(|a| a.instance_id);
-        let center = initial_frame.sim.region.size / 2;
+        let first_agent = initial_frame.sim.humans.iter().find(|h| h.alive).map(|h| h.id);
+        // Prefer an interesting assembly (marked, multi-part, or sharp) for initial inspection!
+        let first_asm = initial_frame
+            .sim
+            .assemblies
+            .iter()
+            .max_by_key(|a| {
+                (a.surface_marks.is_some() as u32) * 100
+                    + (a.parts.len() as u32) * 20
+                    + u32::from(a.cavity.is_some_and(|c| c.can_shelter_person())) * 50
+            })
+            .map(|a| a.instance_id);
+        let center_patch = if let Some(h) = initial_frame.sim.humans.iter().find(|h| h.alive) {
+            let ps = initial_frame.sim.region.patch_size_m;
+            let n = initial_frame.sim.region.size;
+            (
+                ((h.pos.x_m / ps) as u16).min(n - 1),
+                ((h.pos.y_m / ps) as u16).min(n - 1),
+            )
+        } else {
+            let c = initial_frame.sim.region.size / 2;
+            (c, c)
+        };
+        let camera = Camera2D::centered_on_living(&initial_frame.sim, 10.5);
         let status_msg = status_override.unwrap_or_else(|| {
             if initial_frame.sim.config.run_mode.is_sandbox() {
                 "NON-CANONICAL PHYSICS SANDBOX active — manual spawn & heat tools enabled.".into()
@@ -120,10 +170,11 @@ impl RunningView {
             auto_pause_extinction: true,
             selected_agent: first_agent,
             selected_assembly: first_asm,
-            selected_patch: (center, center),
+            selected_patch: center_patch,
             tab: InspectorTab::HowFarReport,
-            zoom: 1.0,
-            pan: egui::Vec2::ZERO,
+            camera,
+            viewport_tex: None,
+            last_render_key: None,
             save_path_input: "save_checkpoint.bin".into(),
             fork_curiosity_scale: 1.25,
             sandbox_mat_id: 61,
@@ -131,6 +182,28 @@ impl RunningView {
             sandbox_temp_k: 295.0,
             sandbox_heat_j: 50_000.0,
             status_msg,
+        }
+    }
+
+    fn set_zoom_tier(&mut self, tier: u8) {
+        let px = match tier {
+            1 => {
+                self.camera = Camera2D::centered_on_world(&self.sim, 9.5);
+                return;
+            }
+            2 => 36.0,
+            _ => 96.0,
+        };
+        if let Some(aid) = self.selected_agent
+            && let Some(h) = self.sim.humans.iter().find(|h| h.id == aid && h.alive)
+        {
+            self.camera = Camera2D {
+                center_x_m: h.pos.x_m,
+                center_y_m: h.pos.y_m,
+                px_per_patch: px,
+            };
+        } else {
+            self.camera = Camera2D::centered_on_living(&self.sim, px);
         }
     }
 
@@ -243,7 +316,7 @@ impl RunningView {
         });
 
         // Right inspector panel
-        egui::SidePanel::right("inspector").min_width(320.0).show(ctx, |ui| {
+        egui::SidePanel::right("inspector").min_width(340.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, InspectorTab::HowFarReport, "How Far");
                 ui.selectable_value(&mut self.tab, InspectorTab::Person, "Person");
@@ -287,131 +360,29 @@ impl RunningView {
                     }
                 }
                 InspectorTab::Person => {
-                    ui.heading("Person Inspector");
+                    ui.heading("Person Anatomy & Mind");
                     if let Some(aid) = self.selected_agent
                         && let Some(h) = self.sim.humans.iter().find(|h| h.id == aid)
                     {
-                        ui.label(format!(
-                            "Agent #{} (Band #{}, {:?}) | Gen {} | Age {:.1} yr | Alive: {}",
-                            h.id.raw(),
-                            h.band_id + 1,
-                            h.sex,
-                            h.generation,
-                            h.age_days / 365.0,
-                            h.alive
-                        ));
-                        ui.label(format!(
-                            "Energy: {:.0} kcal | Water: {:.2} L | Body T: {:.2} K",
-                            h.energy_kcal, h.water_liters, h.body_temp_k
-                        ));
-                        ui.label(format!(
-                            "Health: {:.2} | Injury: {:.2} | Illness: {:.2} | Surplus: {:.2}",
-                            h.health_0_1, h.injury_0_1, h.illness_load_0_1, h.drives.survival_surplus
-                        ));
-                        let (cov_r, cov_f, w_blk, r_blk) = h.anatomy.effective_skin_protection();
-                        ui.label(format!(
-                            "Anatomy: Grip {:.0}% | Locomotion {:.0}% | Blood O2 {:.0}% | Antibodies {}",
-                            h.anatomy.manipulator_grip_scale() * 100.0,
-                            h.anatomy.locomotion_speed_scale() * 100.0,
-                            h.anatomy.circulatory_immune.blood_o2_0_1 * 100.0,
-                            h.anatomy.circulatory_immune.epitope_memory.len(),
-                        ));
-                        ui.label(format!(
-                            "Worn Cover: R={cov_r:.2} ({:.0}% body, wind {:.0}%, rain {:.0}%)",
-                            cov_f * 100.0,
-                            w_blk * 100.0,
-                            r_blk * 100.0,
-                        ));
-                        ui.label(format!("Strategy: {:?} | Last Action: {:?}", h.mind.last_strategy, h.mind.last_action));
-                        ui.label(format!(
-                            "Learned Rules: {} / 256 | Lexicon: {} words ({} shared)",
-                            h.mind.rule_bank.active_count(),
-                            h.mind.lexicon.entries.len(),
-                            h.mind.lexicon.shared_word_count()
-                        ));
-                        ui.separator();
-                        ui.label("Sensory Precision (6 bare + 4 hidden):");
-                        ui.label(format!("{:.2?}", h.mind.senses.precision));
-                        ui.separator();
-                        ui.label("Known Words (villager speech):");
-                        for w in h.mind.lexicon.entries.iter().take(12) {
-                            ui.label(format!(
-                                "  \"{}\" (agree {:.2}, uses {})",
-                                w.phonetic_str(),
-                                w.shared_agreement,
-                                w.usage_count
-                            ));
-                        }
+                        schematics::draw_person_schematic(ui, &self.sim, h);
+                    } else {
+                        ui.label("Click any human on the 2D map to inspect their 8-compartment anatomy and CPC mind.");
                     }
                 }
                 InspectorTab::Object => {
-                    ui.heading("Object Inspector");
+                    ui.heading("Object Exploded Blueprint");
                     if let Some(oid) = self.selected_assembly
                         && let Some(a) = self.sim.assemblies.iter().find(|a| a.instance_id == oid)
                     {
-                        ui.label(format!("Assembly #{} — {}", a.instance_id.raw(), describe_assembly(a, table)));
-                        ui.label(format!(
-                            "Parts: {} | Joints: {} | Mass: {:.3} kg | Marks: {}",
-                            a.parts.len(),
-                            a.joints.len(),
-                            a.total_mass_kg(),
-                            a.marks.len()
-                        ));
-                        if let Some(p) = a.primary_part() {
-                            if self.show_dev_names {
-                                ui.label(format!("[DEV] Material: {}", soc_matter::describe_material_props(&p.props())));
-                            }
-                            ui.label(format!(
-                                "Edge: {:.2} um | Temp: {:.1} K | Moisture: {:.2} | Microbes: {:.2} | Chem: {:.2}",
-                                p.geom.edge_radius_um, p.temp_k, p.moisture, p.microbe_load, p.chem_change
-                            ));
-                        }
-                        if let Some(cav) = &a.cavity {
-                            ui.label(format!(
-                                "Cavity: vol {:.2} m3, R={:.2}, roof={:.2}, walls={:.2}, liq={:.2} L",
-                                cav.interior_vol_m3,
-                                cav.insulation_r,
-                                cav.overhead_cover_0_1,
-                                cav.lateral_enclosure_0_1,
-                                cav.liquid_capacity_m3 * 1000.0
-                            ));
-                        }
-                        if let Some(cache) = &a.cache {
-                            ui.label(format!("Solver Memo: {:?} (stable {} steps)", cache.status, cache.stable_steps));
-                        }
+                        schematics::draw_object_schematic(ui, a, table, self.show_dev_names);
+                    } else {
+                        ui.label("Click any object or shelter on the 2D map to inspect its exploded 2D schematic.");
                     }
                 }
                 InspectorTab::Patch => {
                     let (gx, gy) = self.selected_patch;
-                    let p = &self.sim.region.patches[self.sim.region.patch_index(gx, gy)];
-                    ui.heading(format!("Patch ({gx}, {gy})"));
-                    ui.label(format!(
-                        "Elevation: {:.1} m | Temp: {:.1} K | Pressure: {:.0} Pa",
-                        p.ground.elevation_m, p.air.temp_k, p.air.pressure_pa
-                    ));
-                    ui.label(format!(
-                        "Humidity: {:.2} | Rain: {:.1} mm/h | Snow: {:.1} mm/h | Smoke: {:.2} kg",
-                        p.air.humidity_0_1, p.air.rain_mm_hr, p.air.snow_mm_hr, p.air.smoke_kg
-                    ));
-                    ui.label(format!(
-                        "Soil Moisture: {:.2} | Fertility: {:.2} | Water: {:.0} kg (microbes {:.2})",
-                        p.ground.soil_moisture_0_1,
-                        p.ground.soil_fertility_0_1,
-                        p.ground.total_water_kg(),
-                        p.ground.water_microbes.load_0_1
-                    ));
-                    ui.label(format!(
-                        "Fire: {:.0} K (fuel {:.2} kg) | Airflow: {:.2} m/s | Enclosure R: {:.2}",
-                        p.active_fire_temp_k, p.active_fire_fuel_kg, p.forced_airflow_m_s, p.enclosure_insulation_r
-                    ));
-                    if self.show_dev_names {
-                        ui.label(format!(
-                            "[DEV] Surface: {} | Subsoil: {} | Deep Ore: {}",
-                            table.get(p.ground.surface_mat_id).dev_name,
-                            table.get(p.ground.subsoil_mat_id).dev_name,
-                            table.get(p.ground.deep_ore_mat_id).dev_name
-                        ));
-                    }
+                    ui.heading("Patch 6-Strata Cross-Section");
+                    schematics::draw_patch_cross_section(ui, &self.sim, gx, gy, table, self.show_dev_names);
                 }
                 InspectorTab::CauseTracer => {
                     ui.heading("Cause Tracer (Backward Chain)");
@@ -448,7 +419,28 @@ impl RunningView {
                 ui.selectable_value(&mut self.layer, l, name);
             }
             ui.separator();
-            ui.add(egui::Slider::new(&mut self.zoom, 0.5..=8.0).text("Zoom"));
+            ui.heading("Semantic 2D Zoom");
+            ui.add(
+                egui::Slider::new(&mut self.camera.px_per_patch, 4.0..=160.0)
+                    .logarithmic(true)
+                    .text("px/patch"),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Tier 1 Map").clicked() {
+                    self.set_zoom_tier(1);
+                }
+                if ui.small_button("Tier 2 Cutaway").clicked() {
+                    self.set_zoom_tier(2);
+                }
+                if ui.small_button("Tier 3 Humans").clicked() {
+                    self.set_zoom_tier(3);
+                }
+            });
+            ui.label(
+                egui::RichText::new(self.camera.zoom_tier().label())
+                    .size(11.0)
+                    .color(egui::Color32::from_rgb(138, 214, 248)),
+            );
 
             if is_sandbox {
                 ui.separator();
@@ -486,79 +478,141 @@ impl RunningView {
             ui.label(&self.status_msg);
         });
 
-        // Center 2D Map Canvas
+        // Center Strictly-2D Multi-Scale Semantic Zoom Canvas
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+            let patch_m = self.sim.region.patch_size_m;
+            let world_span = f64::from(self.sim.region.size) * patch_m;
+
+            // Drag panning in world meters
             if response.dragged() {
-                self.pan += response.drag_delta();
+                let delta = response.drag_delta();
+                let px_per_m = self.camera.px_per_m(patch_m);
+                self.camera.center_x_m = (self.camera.center_x_m - f64::from(delta.x) / px_per_m).clamp(0.0, world_span);
+                self.camera.center_y_m = (self.camera.center_y_m - f64::from(delta.y) / px_per_m).clamp(0.0, world_span);
             }
-            let painter = ui.painter_at(rect);
-            let n = self.sim.region.size;
-            let base_cell = (rect.width().min(rect.height()) / f32::from(n)) * self.zoom;
-            let origin = rect.min + self.pan;
 
-            for gy in 0..n {
-                for gx in 0..n {
-                    let rgb = patch_rgb(&self.sim, gx, gy, self.overlay, self.layer);
-                    let cell_rect = egui::Rect::from_min_size(
-                        origin + egui::vec2(f32::from(gx) * base_cell, f32::from(gy) * base_cell),
-                        egui::vec2(base_cell + 0.5, base_cell + 0.5),
-                    );
-                    painter.rect_filled(cell_rect, 0.0, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            // Smooth mouse-wheel semantic zoom across all 3 tiers!
+            if response.hovered() {
+                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.1 {
+                    let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+                    self.camera.px_per_patch = (self.camera.px_per_patch * factor).clamp(4.0, 180.0);
                 }
             }
 
-            let world_span = f64::from(n) * self.sim.region.patch_size_m;
-            let map_px = f32::from(n) * base_cell;
-            let to_screen = |x_m: f64, y_m: f64| -> egui::Pos2 {
-                origin + egui::vec2(((x_m / world_span) as f32) * map_px, ((y_m / world_span) as f32) * map_px)
+            // Software-rasterize the deterministic multi-scale 2D viewport into a cached GPU texture
+            let rw = (rect.width().round() as u32).clamp(64, 1280);
+            let rh = (rect.height().round() as u32).clamp(64, 960);
+            let render_key = RenderKey {
+                tick: self.sim.time.tick,
+                rw,
+                rh,
+                cx10: (self.camera.center_x_m * 10.0).round() as i32,
+                cy10: (self.camera.center_y_m * 10.0).round() as i32,
+                px10: (self.camera.px_per_patch * 10.0).round() as i32,
+                overlay: self.overlay as u8,
+                layer: self.layer,
+                sel_agent: self.selected_agent.map(AgentId::raw),
+                sel_asm: self.selected_assembly.map(AssemblyId::raw),
+                sel_patch: self.selected_patch,
             };
-
-            // Draw assemblies
-            for asm in &self.sim.assemblies {
-                let p = to_screen(asm.pos.x_m, asm.pos.y_m);
-                let col = if asm.cavity.is_some_and(|c| c.can_shelter_person()) {
-                    egui::Color32::from_rgb(235, 195, 110)
-                } else {
-                    egui::Color32::from_rgb(200, 200, 210)
+            if self.viewport_tex.is_none() || self.last_render_key != Some(render_key) {
+                let highlights = RenderHighlights {
+                    selected_agent: self.selected_agent,
+                    selected_assembly: self.selected_assembly,
+                    selected_patch: Some(self.selected_patch),
                 };
-                painter.circle_filled(p, (base_cell * 0.28).max(2.5), col);
-            }
-
-            // Draw living humans colored by band
-            for h in &self.sim.humans {
-                if !h.alive {
-                    continue;
+                let rgb = render_viewport_rgb(&self.sim, self.camera, self.overlay, self.layer, rw, rh, highlights);
+                let color_img = egui::ColorImage::from_rgb([rw as usize, rh as usize], rgb.as_raw());
+                match &mut self.viewport_tex {
+                    Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.viewport_tex = Some(ctx.load_texture(
+                            "society_2d_canvas",
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
                 }
-                let p = to_screen(h.pos.x_m, h.pos.y_m);
-                let col = if self.selected_agent == Some(h.id) {
-                    egui::Color32::from_rgb(255, 90, 90)
-                } else {
-                    let rgb = setup::BAND_PIN_COLORS[(h.band_id as usize) % setup::BAND_PIN_COLORS.len()];
-                    egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-                };
-                painter.circle_filled(p, (base_cell * 0.4).max(3.5), col);
+                self.last_render_key = Some(render_key);
             }
 
-            // Click selection for patch / nearest human / nearest object
+            let painter = ui.painter_at(rect);
+            if let Some(tex) = &self.viewport_tex {
+                painter.image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+
+            // Crisp vector HUD overlay: IPA-like CPC phonetic tokens above active acoustic rings!
+            let tier = self.camera.zoom_tier();
+            if tier != ZoomTier::RegionalCartographic {
+                let sx_scale = rect.width() / (rw as f32);
+                let sy_scale = rect.height() / (rh as f32);
+                for h in &self.sim.humans {
+                    if !h.alive {
+                        continue;
+                    }
+                    if let Some((u, emitted_s)) = h.mind.last_emitted_acoustic {
+                        let age = self.sim.time.elapsed_s - emitted_s;
+                        if (0.0..=3600.0).contains(&age) {
+                            let (px, py) = self.camera.world_to_px(h.pos.x_m, h.pos.y_m, patch_m, rw, rh);
+                            if px > 12.0 && py > 18.0 && px < (rw as f32) - 12.0 && py < (rh as f32) - 12.0 {
+                                let screen_p = egui::pos2(rect.left() + px * sx_scale, rect.top() + py * sy_scale - 22.0);
+                                let tok = format!("/{}/", formant_phonetic_label(u[0], [u[1], u[2], u[3], u[4]]));
+                                let pill = egui::Rect::from_center_size(screen_p, egui::vec2(56.0, 15.0));
+                                painter.rect_filled(pill, 4.0, egui::Color32::from_rgba_unmultiplied(18, 30, 44, 210));
+                                painter.rect_stroke(pill, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(112, 224, 255)), egui::StrokeKind::Inside);
+                                painter.text(
+                                    screen_p,
+                                    egui::Align2::CENTER_CENTER,
+                                    tok,
+                                    egui::FontId::monospace(10.0),
+                                    egui::Color32::from_rgb(200, 244, 255),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Top-left Semantic Zoom Tier & Scale Bar HUD badge
+            let badge_rect = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 10.0), egui::vec2(268.0, 24.0));
+            painter.rect_filled(badge_rect, 4.0, egui::Color32::from_rgba_unmultiplied(16, 20, 28, 215));
+            painter.rect_stroke(badge_rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(76, 98, 128)), egui::StrokeKind::Inside);
+            painter.text(
+                badge_rect.left_center() + egui::vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{} ({:.0} px/patch)", tier.label(), self.camera.px_per_patch),
+                egui::FontId::monospace(10.5),
+                egui::Color32::from_rgb(220, 236, 252),
+            );
+
+            // Click hit-testing in world meters for patch / nearest human / nearest object
             if response.clicked()
                 && let Some(click) = response.interact_pointer_pos()
             {
-                let rel = click - origin;
-                let gx = ((rel.x / base_cell).floor() as i32).clamp(0, i32::from(n) - 1) as u16;
-                let gy = ((rel.y / base_cell).floor() as i32).clamp(0, i32::from(n) - 1) as u16;
+                let rel_x = ((click.x - rect.left()) / rect.width().max(1.0)) * (rw as f32);
+                let rel_y = ((click.y - rect.top()) / rect.height().max(1.0)) * (rh as f32);
+                let (click_xm, click_ym) = self.camera.px_to_world(rel_x, rel_y, patch_m, rw, rh);
+                let n = i32::from(self.sim.region.size);
+                let gx = ((click_xm / patch_m).floor() as i32).clamp(0, n - 1) as u16;
+                let gy = ((click_ym / patch_m).floor() as i32).clamp(0, n - 1) as u16;
                 self.selected_patch = (gx, gy);
-                let click_xm = (f64::from(rel.x) / f64::from(map_px)) * world_span;
-                let click_ym = (f64::from(rel.y) / f64::from(map_px)) * world_span;
                 let click_pos = WorldPos::new(click_xm, click_ym, 0);
+                let pick_rad_m = (28.0 / self.camera.px_per_m(patch_m)).clamp(3.0, 40.0);
                 if let Some(h) = self
                     .sim
                     .humans
                     .iter()
                     .filter(|h| h.alive)
                     .min_by(|a, b| a.pos.distance_2d_m(click_pos).total_cmp(&b.pos.distance_2d_m(click_pos)))
-                    && h.pos.distance_2d_m(click_pos) < 35.0
+                    && h.pos.distance_2d_m(click_pos) < pick_rad_m
                 {
                     self.selected_agent = Some(h.id);
                     self.tab = InspectorTab::Person;
@@ -567,7 +621,7 @@ impl RunningView {
                     .assemblies
                     .iter()
                     .min_by(|a, b| a.pos.distance_2d_m(click_pos).total_cmp(&b.pos.distance_2d_m(click_pos)))
-                    && a.pos.distance_2d_m(click_pos) < 35.0
+                    && a.pos.distance_2d_m(click_pos) < pick_rad_m
                 {
                     self.selected_assembly = Some(a.instance_id);
                     self.tab = InspectorTab::Object;
@@ -611,14 +665,18 @@ impl SocietyApp {
         ctx: OpContext,
         screenshot_out: Option<PathBuf>,
         tab: Option<InspectorTab>,
+        zoom_tier: Option<u8>,
         zoom: Option<f32>,
     ) -> Self {
         let mut view = RunningView::new(sim, None);
         if let Some(t) = tab {
             view.tab = t;
         }
+        if let Some(tier) = zoom_tier {
+            view.set_zoom_tier(tier);
+        }
         if let Some(z) = zoom {
-            view.zoom = z.clamp(0.5, 16.0);
+            view.camera.px_per_patch = z.clamp(4.0, 180.0);
         }
         Self {
             state: AppState::Running(Box::new(view)),
@@ -855,25 +913,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     });
 
-    // Interactive Desktop GUI: World Setup Screen by default unless --scenario or --load-save is passed!
+    // Interactive Desktop GUI: World Setup Screen by default unless --scenario, --load-save, or --start-running is passed!
     let initial_app = if let Some(save_path) = &args.load_save {
         let mut sim = SaveFile::load_from_path_with_ctx(save_path, &ctx)?.sim;
         sim.set_op_context(ctx.clone());
-        SocietyApp::new_running(sim, ctx.clone(), args.screenshot_and_exit.clone(), init_tab, args.zoom)
+        SocietyApp::new_running(sim, ctx.clone(), args.screenshot_and_exit.clone(), init_tab, args.zoom_tier, args.zoom)
     } else if let Some(scen_path) = &args.scenario {
         let src = std::fs::read_to_string(scen_path)?;
         let mut sim = Simulation::new(ScenarioConfig::from_toml(&src)?)?;
         sim.set_op_context(ctx.clone());
-        SocietyApp::new_running(sim, ctx.clone(), args.screenshot_and_exit.clone(), init_tab, args.zoom)
-    } else {
+        if args.warmup_days > 0.0 {
+            let _ = sim.run_for_days(args.warmup_days, false);
+        }
+        SocietyApp::new_running(sim, ctx.clone(), args.screenshot_and_exit.clone(), init_tab, args.zoom_tier, args.zoom)
+    } else if args.start_running {
         let seed = SeedSpec::Fixed(args.seed.unwrap_or(42));
-        let cfg = if let Some(slug) = args.preset.as_deref() {
+        let mut cfg = if let Some(slug) = args.preset.as_deref() {
             ScenarioPreset::parse_slug(slug)
                 .ok_or_else(|| format!("unknown preset '{slug}'"))?
                 .build(seed)
         } else {
             ScenarioPreset::DefaultTemperate12.build(seed)
         };
+        if args.sandbox {
+            cfg.run_mode = RunMode::PhysicsSandbox;
+        }
+        let mut sim = Simulation::new(cfg)?;
+        sim.set_op_context(ctx.clone());
+        if args.warmup_days > 0.0 {
+            let _ = sim.run_for_days(args.warmup_days, false);
+        }
+        SocietyApp::new_running(sim, ctx.clone(), args.screenshot_and_exit.clone(), init_tab, args.zoom_tier, args.zoom)
+    } else {
+        let seed = SeedSpec::Fixed(args.seed.unwrap_or(42));
+        let mut cfg = if let Some(slug) = args.preset.as_deref() {
+            ScenarioPreset::parse_slug(slug)
+                .ok_or_else(|| format!("unknown preset '{slug}'"))?
+                .build(seed)
+        } else {
+            ScenarioPreset::DefaultTemperate12.build(seed)
+        };
+        if args.sandbox {
+            cfg.run_mode = RunMode::PhysicsSandbox;
+        }
         SocietyApp::new_setup(SetupDraft::from_config(cfg), ctx.clone(), args.screenshot_and_exit.clone())
     };
 

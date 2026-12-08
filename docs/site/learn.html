@@ -125,7 +125,7 @@
         <li><strong>Fracture &amp; Work-Hardening</strong> (<a href="reference.html#ref-evaluate-strike"><code>evaluate_strike_fracture</code></a>): striking brittle stone (<code>B &gt; 0.65</code>) flakes off a sharp edge while conserving mass; striking ductile metal (<code>B &lt; 0.35</code>) deforms and work-hardens it.</li>
         <li><strong>Enclosures</strong> (<a href="reference.html#ref-evaluate-enclosure"><code>evaluate_enclosure</code></a>): joined surfaces that block air and rain create an enclosed interior with its own thermal resistance <code>insulation_r</code> and rain shield.</li>
         <li><strong>Behavior Caches</strong> (<a href="reference.html#ref-behavior-cache"><code>BehaviorCache</code></a>): stable machines, circuits, and links cache into one of three functional formats (<code>ContinuousMap</code>, <code>LookupTable</code>, <code>ChannelModel</code>) and invalidate immediately if temperature, fatigue, or part count shifts.</li>
-        <li><strong>Physical Marks</strong> (<a href="reference.html#ref-physical-mark"><code>PhysicalMark</code></a>): incised, pigmented, or magnetic marks store serialized rules on objects so knowledge can outlive its author.</li>
+        <li><strong>Physical Surface Marks</strong> (<a href="reference.html#ref-physical-mark"><code>SurfaceMarkGrid</code></a>): compact <code>16×16</code> micro-groove and mineral-pigment surface grids incised or pigmented by <code>AlterSurface</code> strokes and weathered by rain/abrasion—decoded visually by observers with zero serialized brain structs.</li>
       </ul>
       <p>Assemblies live inside a dynamic planet governed by <a href="#learn-world">World, Decay &amp; Ecology</a>.</p>
 
@@ -137,7 +137,7 @@
         <li><strong>Sky</strong> (<a href="reference.html#ref-compute-sky"><code>compute_sky</code></a>): a pure function of simulation time and latitude driving solar irradiance, day/night light, seasons, and lunar tides.</li>
         <li><strong>Atmosphere &amp; Water</strong> (<a href="reference.html#ref-fine-region"><code>FineRegion</code></a>): per-patch <a href="reference.html#ref-world-patch"><code>WorldPatch</code></a> tracks O₂, CO₂, water vapor, smoke, pressure, temperature, humidity, wind, rain/snow, downhill water flow, active fires, and forced airflow.</li>
         <li><strong>Unified Condition &amp; Decay</strong> (<a href="reference.html#ref-update-part-condition"><code>update_part_condition</code></a>): one physical rule drives moisture equilibrium, microbial spoilage, corrosion, and thermal cooking/firing for every object. Cool, dry enclosures slow spoilage naturally.</li>
-        <li><strong>Heritable Ecology</strong> (<a href="reference.html#ref-ecology-state"><code>EcologyState</code></a>): 8 plant species, 7 animal species, and 5 germ species reproduce with inherited traits and small deterministic mutations, enabling emergent farming and multi-generation taming.</li>
+        <li><strong>Continuous Heritable Ecology</strong> (<a href="reference.html#ref-ecology-state"><code>EcologyState</code></a>): continuous 24-gene flora genomes, 32-gene fauna genomes with online neural reflexes, and unified continuous-genome microbes with 32-bit surface epitopes drive spoilage, fermentation, water fouling, farming, and multi-generation taming.</li>
       </ul>
 
       <figure class="shot-grid">
@@ -163,16 +163,16 @@
       <ul>
         <li><strong>Masked Perception</strong> (<a href="reference.html#ref-obs-vec"><code>ObsVec</code></a>, <a href="reference.html#ref-sense-profile"><code>SenseProfile</code></a>): 6 bare senses start at coarse precision (0.30–0.40); 4 hidden channels (heat flow, magnetism, electricity, bandgap) start strictly at <code>0.0</code> and wake at <code>0.25</code> only upon physical exposure.</li>
         <li><strong>Survival-Gated Curiosity</strong> (<a href="reference.html#ref-agent-mind"><code>AgentMind</code></a>): curiosity weight scales with the square of survival surplus, <code>W_curiosity = W_max · surplus²</code>. Starving groups focus on survival; secure groups experiment.</li>
-        <li><strong>256-Slot Causal Rule Memory</strong> (<a href="reference.html#ref-rule-bank"><code>RuleBank</code></a>, <a href="reference.html#ref-causal-rule"><code>CausalRule</code></a>): successes widen property intervals and drop irrelevant dimensions (&gt;70% span). Surprises split along the most divergent dimension <code>d*</code> into a sibling rule rather than overwriting past knowledge. Multi-step backward plans (up to 4 steps) collapse into bundled skills after 5 successes.</li>
-        <li><strong>Emergent Language &amp; Society</strong> (<a href="reference.html#ref-lexicon"><code>Lexicon</code></a>, <a href="reference.html#ref-social-memory"><code>SocialMemory</code></a>): villagers start with zero words, coin non-English CV phonetic tokens while demonstrating actions, reach shared agreement at <code>≥ 0.5</code>, and remember up to 64 individuals by kinship, familiarity, trust, favors owed, and grievances.</li>
+        <li><strong>Two-Timescale Active-Inference Cognition</strong> (<a href="reference.html#ref-rule-bank"><code>FastHabitNet</code></a>, <a href="reference.html#ref-causal-rule"><code>LatentWorldModel</code></a>): a sub-microsecond quantized <code>int8×int8→int32</code> sensorimotor habit network executes the 10 embodied <code>MotorPrimitive</code>s while an event-driven latent world model wakes on surprise or surplus to minimize Expected Free Energy.</li>
+        <li><strong>Decentralized CPC Language &amp; Society</strong> (<a href="reference.html#ref-lexicon"><code>CpcCodec</code></a>, <a href="reference.html#ref-social-memory"><code>PeerFamiliarity</code></a>): villagers start with independent random vocal codecs, emit real attenuated <code>AcousticPacket</code>s, align shared non-English phonetic clusters strictly through local contrastive predictive coding, and track nearby peer familiarity.</li>
       </ul>
       <details class="aside">
         <summary>Aside: How specialization emerges without job classes</summary>
-        <p>When a villager's 256 rule slots fill, <code>RuleBank</code> evicts the least-recently-used, lowest-value rule. A person fed by kin stops using foraging rules, evicts them, and fills those slots with craft, thermal, or electrical rules.</p>
+        <p>As each villager's <code>FastHabitNet</code> Hebbian eligibility traces and compiled <code>MotorHabit</code>s reinforce the motor sequences that reduce homeostatic free energy in their local environment, kin fed by peers shift effort toward knapping, firecraft, shelter building, and acoustic coordination.</p>
       </details>
       <p>All subsystems synchronize inside the deterministic loop in <a href="#learn-simulation">7-Stage Tick &amp; Invariants</a>.</p>
 
-      <h2 id="learn-simulation">7. The 7-Stage Master Tick DAG, 21 Operators &amp; Conservation</h2>
+      <h2 id="learn-simulation">7. The 7-Stage Master Tick DAG, 10 Motor Primitives &amp; Conservation</h2>
       <p>
         To prevent read-before-write hazards (<a href="reference.html#ref-inv-07"><code>INV-07</code></a>) and thread-order nondeterminism (<a href="reference.html#ref-inv-04"><code>INV-04</code></a>), every step of <a href="reference.html#ref-simulation"><code>Simulation</code></a> executes seven stages in strict order:
       </p>

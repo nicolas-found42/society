@@ -3049,6 +3049,7 @@ name = "soc-mind"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "smallvec",
  "soc-core",
  "soc-matter",
 ]
@@ -3090,8 +3091,10 @@ dependencies = [
  "egui",
  "image",
  "serde_json",
+ "soc-biology",
  "soc-core",
  "soc-matter",
+ "soc-mind",
  "soc-objects",
  "soc-sim",
  "soc-world",

@@ -8,7 +8,7 @@
 use crate::body;
 use crate::human::{DeathCause, HumanAgent, HumanSex, InheritedTraits, TISSUE};
 use crate::invariants::{InvariantKind, InvariantViolation};
-use crate::operators::{OperatorContext, execute_operator};
+use crate::operators::{MotorContext, execute_motor_primitive};
 use crate::settlement::SummarizedSettlement;
 use crate::telemetry::{CausalEvent, FlightEvent, FlightRecorder, StallDetector, StallSignature, WorldEnvelopeSample};
 use rayon::prelude::*;
@@ -24,7 +24,9 @@ use soc_core::{
 };
 use soc_biology::{EcologyState, evaluate_garment_protection};
 use soc_matter::{MaterialMix, MaterialTable, MicrobeGenome, MicrobePopulation, TransmissionVector, chem};
-use soc_mind::{ExperimentStrategy, IntendedAction, ObsVec, mutual_intelligibility};
+use soc_mind::{
+    Bearing, Interoception, MotorAction, ObsVec, PerceptualField, cpc_mutual_intelligibility,
+};
 use soc_objects::{
     AssemblyInstance, PartGeometry, PhysicalPart, evaluate_cavity, has_electrical_activity,
     solve_mna_island, step_assembly_ports,
@@ -69,7 +71,6 @@ fn thread_pool(threads: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
 /// Longest single action (one plan step) before the person decides again (s).
 pub const ACTION_SLOT_S: f64 = 600.0;
 /// How far away a person can watch someone else's hands at work (m).
-const WATCH_M: f64 = 8.0;
 /// A part hotter than this is "hot" and forces finer steps.
 pub const HOT_K: f32 = 400.0;
 /// Reach of a person's hands (m).
@@ -525,15 +526,21 @@ impl Simulation {
                 ));
             }
 
-            // Natural raw loose stones, clay lumps, deadwood, and ore nodules around this band's valley.
+            // Natural raw loose stones, clay lumps, fallen deadwood branches/slabs, and ore nodules.
             let loose_count = if config.bands.len() == 1 { 42usize } else { (42 / config.bands.len()).max(14) };
             for idx in 0..loose_count {
                 let mat_id = raw_ground_mats[idx % raw_ground_mats.len()];
                 let x = (drop_x + world_rng.range_f64(-90.0, 90.0)).clamp(1.0, world_span - 1.0);
                 let y = (drop_y + world_rng.range_f64(-90.0, 90.0)).clamp(1.0, world_span - 1.0);
-                let mass = world_rng.range_f32(0.4, 2.5);
                 let ground_t = region.patch_at_pos(x, y).air.temp_k;
-                let geom = PartGeometry::from_box_and_edge(0.14, 0.10, 0.06, mass, 4500.0, 1.3);
+                let (mass, geom) = if mat_id == 26 || mat_id == 29 {
+                    // Fallen deadwood branches/boughs (realistic structural timber dimensions)
+                    let m = world_rng.range_f32(1.4, 3.8);
+                    (m, PartGeometry::from_box_and_edge(1.35, 0.24, 0.14, m, 3500.0, 1.3))
+                } else {
+                    let m = world_rng.range_f32(0.4, 2.5);
+                    (m, PartGeometry::from_box_and_edge(0.22, 0.16, 0.08, m, 4500.0, 1.3))
+                };
                 let part = PhysicalPart::new(PartId(next_part_id), MaterialMix::pure(mat_id), geom, mass, ground_t);
                 next_part_id += 1;
                 assemblies.push(AssemblyInstance::single_part(
@@ -1048,7 +1055,7 @@ impl Simulation {
     /// Hot objects substep internally at `HOT_SUBSTEP_S`; global tick stays at `Macro` (`3600 s`)
     /// unless a living human is in immediate lethal predator terror (`fear > 0.85`).
     pub fn choose_cadence(&self) -> CadenceTier {
-        let alarmed = self.humans.iter().any(|h| h.alive && h.drives.fear > 0.85);
+        let alarmed = self.humans.iter().any(|h| h.alive && h.intero.threat_arousal > 0.85);
         if alarmed { CadenceTier::Body } else { CadenceTier::Macro }
     }
 
@@ -1084,13 +1091,13 @@ impl Simulation {
         if Self::is_background_sleep_island(idx, h, living_n) {
             // Calm background sleep-island member: wakes on a 14-day analytical horizon unless
             // interrupted by fire, predator fear, or physiological stress.
-            if h.drives.fear > 0.40 || h.tissue_ratio() < 0.72 || h.water_ratio() < 0.90 {
+            if h.intero.threat_arousal > 0.40 || h.tissue_ratio() < 0.72 || h.water_ratio() < 0.90 {
                 return 28_800.0;
             }
             return 14.0 * 86_400.0;
         }
-        let urgency = h.drives.max_survival_urgency();
-        if urgency > 0.50 || h.drives.fear > 0.25 {
+        let urgency = h.intero.max_urgency();
+        if urgency > 0.50 || h.intero.threat_arousal > 0.25 {
             return 3600.0;
         }
         let air_k = self.region.patch_at_pos(h.pos.x_m, h.pos.y_m).air.temp_k;
@@ -1173,7 +1180,7 @@ impl Simulation {
                 && hot_positions
                     .iter()
                     .any(|&(p, holder)| holder == Some(h.id) || p.distance_2d_m(h.pos) <= fast_reach);
-            let fast = h.body_in_trouble() || h.drives.fear > 0.85 || near_hot;
+            let fast = h.body_in_trouble() || h.intero.threat_arousal > 0.85 || near_hot;
             if fast {
                 self.sleep_registry.wake_interrupt(idx);
                 dts[idx] = owed;
@@ -1600,6 +1607,17 @@ impl Simulation {
                     reactions.extend(step_reduction(part, None, patch, sub_dt, table));
                 }
             }
+            // 4. Physical weathering of 16×16 SurfaceMarkGrid (rain washes pigment; stone grooves endure).
+            let primary_hard = sim.assemblies[ai].primary_part().map_or(2.0, |p| p.props().hardness_mohs);
+            if let Some(grid) = &mut sim.assemblies[ai].surface_marks {
+                grid.weather(
+                    patch.air.rain_mm_hr,
+                    patch.air.wind_speed_m_s(),
+                    primary_hard,
+                    in_enc,
+                    (sub_dt / 86_400.0) as f32,
+                );
+            }
         };
 
         // Cold objects use a single analytical step for `upto - t` (exact pairwise thermal
@@ -1964,7 +1982,7 @@ impl Simulation {
                 }
             }
 
-            // --- Drives and survival surplus (from the body's own stores and what is in hand) ---
+            // --- Raw 8-channel Interoception from 8-compartment anatomy (ZERO leaked goals!) ---
             let held_food_j: f64 = held_after
                 .iter()
                 .map(|&ai| self.assemblies[ai].parts.iter().map(|p| edible_energy_j(p, table)).sum::<f64>())
@@ -1976,32 +1994,37 @@ impl Simulation {
             let h = &mut self.humans[idx];
             let illness = h.illness_load_0_1;
             let size = h.size_factor();
-            // Urgency climbs steeply: a day without food or half a day without water is felt.
-            let hunger = ((1.0 - h.fed_ratio(table)) / 0.06).clamp(0.0, 1.0) as f32;
-            let thirst = ((1.0 - h.water_ratio()) / 0.08).clamp(0.0, 1.0) as f32;
-            let cold = ((309.85 - h.body_temp_k) / 2.5).clamp(0.0, 1.0);
-            let heat = ((h.body_temp_k - 311.5) / 3.5).clamp(0.0, 1.0);
+            let energy_deficit = ((1.0 - h.fed_ratio(table)) / 0.06).clamp(0.0, 1.0) as f32;
+            let hydration_deficit = ((1.0 - h.water_ratio()) / 0.08).clamp(0.0, 1.0) as f32;
+            let thermal_cold_error = ((309.85 - h.body_temp_k) / 2.5).clamp(0.0, 1.0);
+            let thermal_heat_error = ((h.body_temp_k - 311.5) / 3.5).clamp(0.0, 1.0);
+            let oxygen_stress = ((0.92 - h.anatomy.circulatory_immune.blood_o2_0_1) / 0.25).clamp(0.0, 1.0);
             let daily_need_j = crate::human::BASAL_POWER_W * 1.5 * 86_400.0 * size.powf(0.75);
             let reserve_days = (f64::from(h.energy_kcal) * 4184.0 + held_food_j) / daily_need_j;
             let food_sec = (reserve_days / 30.0).clamp(0.0, 1.0) as f32;
             let water_sec = ((f64::from(h.water_liters) + held_water_kg) / 6.0).clamp(0.0, 1.0) as f32;
-            let shelter_sec = if sheltered || near_fire || cold < 0.05 { 1.0 } else { 0.45 };
-            let surplus =
-                (food_sec * 0.45 + water_sec * 0.30 + shelter_sec * 0.25) * (1.0 - predator_fear * 0.7) * (1.0 - illness * 0.6);
-            h.drives = soc_mind::BodyDrives {
-                hunger,
-                thirst,
-                cold,
-                heat,
-                injury: h.injury_0_1,
-                fear: predator_fear,
+            let shelter_sec = if sheltered || near_fire || thermal_cold_error < 0.05 { 1.0 } else { 0.45 };
+            let surplus = ((food_sec * 0.45 + water_sec * 0.30 + shelter_sec * 0.25)
+                * (1.0 - predator_fear * 0.7)
+                * (1.0 - illness * 0.6))
+                .clamp(0.0, 1.0);
+            let social_affiliation_drive = (0.35 + 0.55 * surplus * (1.0 - predator_fear)).clamp(0.0, 1.0);
+            h.intero = Interoception {
+                energy_deficit,
+                hydration_deficit,
+                thermal_cold_error,
+                thermal_heat_error,
+                nociceptive_pain: h.injury_0_1,
                 fatigue: h.fatigue_0_1,
-                survival_surplus: surplus.clamp(0.0, 1.0),
+                oxygen_stress,
+                social_affiliation_drive,
+                threat_arousal: predator_fear,
+                surplus_margin: surplus,
             };
         }
         self.compact_tombstones();
 
-        // Social familiarity from proximity using O(1) FlatSpatialGrid (capped at nearest 8 peers per wake).
+        // Peer familiarity from physical proximity using O(1) FlatSpatialGrid (capped at nearest 8 peers).
         let mut nearby_humans: Vec<u32> = Vec::new();
         for (idx, &dt_s) in dts.iter().enumerate() {
             if !self.humans[idx].alive || dt_s <= 0.0 || dt_s >= 2.0 * 86_400.0 {
@@ -2031,14 +2054,14 @@ impl Simulation {
                 }
                 let h = &mut self.humans[idx];
                 for other_id in peers {
-                    h.mind.social.upsert(other_id, 0.0, 0.002 * dt_days, 0.0, 0.0, self.time.tick);
+                    h.mind.peers.touch(other_id, 0.0, 0.002 * dt_days);
                 }
             } else {
                 let h = &mut self.humans[idx];
                 let mut seen = 0usize;
                 for &(other_id, other_pos) in &living {
                     if other_id != h.id && h.pos.distance_2d_m(other_pos) < 30.0 {
-                        h.mind.social.upsert(other_id, 0.0, 0.002 * dt_days, 0.0, 0.0, self.time.tick);
+                        h.mind.peers.touch(other_id, 0.0, 0.002 * dt_days);
                         seen += 1;
                         if seen >= 8 {
                             break;
@@ -2460,12 +2483,22 @@ impl Simulation {
     // ------------------------------------------------------------------------------------------
 
     #[inline(never)]
-    fn stage4_minds_parallel(&mut self, now_s: f64, dts: &[f64]) -> Vec<Option<IntendedAction>> {
+    fn stage4_minds_parallel(&mut self, now_s: f64, dts: &[f64]) -> Vec<Option<(MotorAction, PerceptualField)>> {
         let constants = self.config.constants;
-        let record_positions: SmallVec<[WorldPos; 16]> = self
+        let marked_items: SmallVec<[(WorldPos, [f32; 8]); 16]> = self
             .assemblies
             .iter()
-            .filter(|a| !a.marks.is_empty())
+            .filter_map(|a| {
+                a.surface_marks
+                    .as_ref()
+                    .filter(|m| m.has_visible_marks())
+                    .map(|m| (a.pos, m.extract_visual_features()))
+            })
+            .collect();
+        let shelter_positions: SmallVec<[WorldPos; 16]> = self
+            .assemblies
+            .iter()
+            .filter(|a| !a.is_carried_or_worn() && a.cavity.is_some_and(|c| c.can_shelter_person()))
             .map(|a| a.pos)
             .collect();
         let instrument_positions: SmallVec<[WorldPos; 32]> = self
@@ -2474,11 +2507,24 @@ impl Simulation {
             .filter(|a| a.parts.len() >= 2 && a.creator_id.is_some())
             .map(|a| a.pos)
             .collect();
+        let predator_positions: SmallVec<[WorldPos; 16]> = self
+            .ecology
+            .animals
+            .iter()
+            .filter(|a| !a.dead && a.is_predator && a.reflex.calm_trust_0_1() < 0.5)
+            .map(|a| a.pos)
+            .collect();
+        let calm_fauna_positions: SmallVec<[WorldPos; 32]> = self
+            .ecology
+            .animals
+            .iter()
+            .filter(|a| !a.dead && !a.is_predator)
+            .map(|a| a.pos)
+            .take(32)
+            .collect();
         let table = MaterialTable::builtin().expect("builtin 200-material table");
-        let sight_r = crate::operators::survival::COMPANY_SIGHT_M.max(40.0);
+        let sight_r = crate::operators::COMPANY_SIGHT_M.max(40.0);
 
-        // Snapshot lightweight (id, pos, is_adult_alive) so context building + mind decision fuse
-        // into ONE parallel pass (one barrier instead of two, zero DecisionContext heap allocation).
         let peer_snap: Vec<(AgentId, WorldPos, bool)> = self
             .humans
             .iter()
@@ -2486,6 +2532,7 @@ impl Simulation {
             .collect();
         let action_objects = self.action_objects.as_ref();
         let region = &self.region;
+        let ecology = &self.ecology;
         let assemblies = &self.assemblies;
         let sky = &self.sky;
         let active_due = dts
@@ -2495,21 +2542,26 @@ impl Simulation {
             .count();
         let use_parallel = self.threads > 1 && active_due >= 96;
 
-        let think_one = |(h, &d): (&mut HumanAgent, &f64)| -> Option<IntendedAction> {
+        let bearing_to = |from: WorldPos, to: WorldPos| -> Bearing {
+            let dx = to.x_m - from.x_m;
+            let dy = to.y_m - from.y_m;
+            Bearing {
+                dir_rad: dy.atan2(dx) as f32,
+                dist_m: dx.hypot(dy) as f32,
+            }
+        };
+
+        let think_one = |(h, &d): (&mut HumanAgent, &f64)| -> Option<(MotorAction, PerceptualField)> {
             if !h.alive || h.is_infant() || d <= 0.0 || now_s - h.mind.last_think_s < 0.25 {
                 return None;
             }
-            // Calm well-sustained background sleep-island wake: body & local foraging already ran
-            // analytically in Stage 3; skip redundant cognitive planning until urgency/fear/event wakes them.
-            if d >= 2.0 * 86_400.0 && h.drives.max_survival_urgency() < 0.25 && h.drives.fear < 0.25 {
+            if d >= 2.0 * 86_400.0 && h.intero.max_urgency() < 0.25 && h.intero.threat_arousal < 0.25 {
                 return None;
             }
             let held: SmallVec<[usize; 16]> = if let Some(objects) = action_objects {
                 let idx = h.id.raw() as usize;
                 if let Some(list) = objects.held_by_agent.get(idx) {
-                    list.iter()
-                        .filter_map(|&id| objects.get_id_index(id))
-                        .collect()
+                    list.iter().filter_map(|&id| objects.get_id_index(id)).collect()
                 } else {
                     SmallVec::new()
                 }
@@ -2521,64 +2573,156 @@ impl Simulation {
                 v
             };
 
-            let holding_food = held.iter().any(|&ai| {
-                assemblies[ai]
-                    .parts
-                    .iter()
-                    .any(|p| edible_energy_j(p, table) > 0.0 && !body::tastes_bitter(p, table))
-            });
-            let reach = REACH_M * 2.5;
-            let focus = held.first().copied().or_else(|| {
-                let near_asms: SmallVec<[usize; 32]> = if let Some(objects) = action_objects {
-                    let (left, top) = region.world_to_grid(h.pos.x_m - reach, h.pos.y_m - reach);
-                    let (right, bottom) = region.world_to_grid(h.pos.x_m + reach, h.pos.y_m + reach);
-                    let mut out = SmallVec::new();
-                    for gy in top..=bottom {
-                        for gx in left..=right {
-                            for &id in &objects.loose_by_patch[region.patch_index(gx, gy)] {
-                                if let Some(i) = objects.get_id_index(id)
-                                    && assemblies[i].pos.distance_2d_m(h.pos) <= reach
-                                {
-                                    out.push(i);
+            let mut holding_edible = false;
+            let mut holding_liquid = false;
+            let mut holding_insulating_wrap = false;
+            let mut holding_seed = false;
+            let mut holding_hard_stylus = false;
+            for &ai in &held {
+                for p in &assemblies[ai].parts {
+                    let props = p.props();
+                    if p.free_liquid_kg() > 0.02 {
+                        holding_liquid = true;
+                    }
+                    if props.bio_utility > 0.1 && body::chewable(&props) && !body::tastes_bitter(p, table) {
+                        holding_edible = true;
+                        if p.matter.bonds.carbohydrate > 0.98 && p.dry_kg() >= 0.05 {
+                            holding_seed = true;
+                        }
+                    }
+                    if props.hardness_mohs < 2.5 && props.thermal_cond_w_mk < 0.35 && p.geom.length_m * p.geom.width_m >= 0.12 {
+                        holding_insulating_wrap = true;
+                    }
+                    if props.hardness_mohs >= 3.0 || (props.hardness_mohs > 0.4 && props.hardness_mohs < 3.5 && p.matter.elem_kg[soc_matter::Element::C as usize] > 0.05) {
+                        holding_hard_stylus = true;
+                    }
+                }
+            }
+            let has_uncovered_zone = h.anatomy.skin_zones.iter().any(|z| z.worn_assembly.is_none());
+
+            // Nearest loose solid object within visual reach (used for both focus & picking up)
+            let loose_r = 24.0;
+            let mut nearest_loose: Option<(usize, f64)> = None;
+            if let Some(objects) = action_objects {
+                let (left, top) = region.world_to_grid(h.pos.x_m - loose_r, h.pos.y_m - loose_r);
+                let (right, bottom) = region.world_to_grid(h.pos.x_m + loose_r, h.pos.y_m + loose_r);
+                for gy in top..=bottom {
+                    for gx in left..=right {
+                        for &id in &objects.loose_by_patch[region.patch_index(gx, gy)] {
+                            if let Some(i) = objects.get_id_index(id) {
+                                let a = &assemblies[i];
+                                if !a.is_carried_or_worn() && !a.parts.is_empty() && !a.is_burning() {
+                                    let dist = a.pos.distance_2d_m(h.pos);
+                                    if dist <= loose_r && nearest_loose.is_none_or(|(_, bd)| dist < bd) {
+                                        nearest_loose = Some((i, dist));
+                                    }
                                 }
                             }
                         }
                     }
-                    out
-                } else {
-                    (0..assemblies.len())
-                        .filter(|&i| assemblies[i].holder.is_none() && assemblies[i].pos.distance_2d_m(h.pos) <= reach)
-                        .collect()
-                };
-                near_asms
-                    .into_iter()
-                    .filter(|&i| assemblies[i].holder.is_none())
-                    .min_by(|&a, &b| {
-                        assemblies[a]
-                            .pos
-                            .distance_2d_m(h.pos)
-                            .total_cmp(&assemblies[b].pos.distance_2d_m(h.pos))
-                            .then(assemblies[a].instance_id.raw().cmp(&assemblies[b].instance_id.raw()))
-                    })
-            });
-            let at_hand = focus.map_or_else(soc_mind::ObsVec::default, |ai| {
+                }
+            } else {
+                for (i, a) in assemblies.iter().enumerate() {
+                    if !a.is_carried_or_worn() && !a.parts.is_empty() && !a.is_burning() {
+                        let dist = a.pos.distance_2d_m(h.pos);
+                        if dist <= loose_r && nearest_loose.is_none_or(|(_, bd)| dist < bd) {
+                            nearest_loose = Some((i, dist));
+                        }
+                    }
+                }
+            }
+            let focus = held.first().copied().or_else(|| nearest_loose.filter(|&(_, d)| d <= REACH_M * 2.5).map(|(i, _)| i));
+            let at_hand = focus.map_or_else(ObsVec::default, |ai| {
                 let p = &assemblies[ai].parts[0];
                 let mut look = h.rng;
                 let mut bonus = [0.0f32; 10];
                 if !instrument_positions.is_empty() {
-                    let count = instrument_positions
-                        .iter()
-                        .filter(|&&ipos| ipos.distance_2d_m(h.pos) <= 32.0)
-                        .count();
+                    let count = instrument_positions.iter().filter(|&&ipos| ipos.distance_2d_m(h.pos) <= 32.0).count();
                     if count > 0 {
-                        let bval = (0.08 * count as f32).min(0.45);
-                        bonus = [bval; 10];
+                        bonus = [(0.08 * count as f32).min(0.45); 10];
                     }
                 }
                 h.mind.senses.observe(&p.effective_props(table), p.temp_k, bonus, &mut look)
             });
 
-            let mut peer_distance = f64::INFINITY;
+            // Expanding-ring surface water bearing (only searched when dehydrated and not already at water!)
+            let patch = region.patch_at_pos(h.pos.x_m, h.pos.y_m);
+            let surface_water_underfoot = patch.ground.standing_water_kg + patch.ground.flowing_water_kg > 1.0;
+            let nearest_water = if !surface_water_underfoot && !holding_liquid && h.intero.hydration_deficit > 0.08 {
+                let ps = region.patch_size_m;
+                let (cx, cy) = region.world_to_grid(h.pos.x_m, h.pos.y_m);
+                let lim = region.size.saturating_sub(1);
+                let max_r = ((crate::operators::SIGHT_M / ps).ceil() as u16).min(lim);
+                let mut best_w: Option<(f64, WorldPos)> = None;
+                for r in 1..=max_r {
+                    let x0 = cx.saturating_sub(r);
+                    let x1 = (cx + r).min(lim);
+                    let y0 = cy.saturating_sub(r);
+                    let y1 = (cy + r).min(lim);
+                    for gx in x0..=x1 {
+                        for gy in [y0, y1] {
+                            let p = &region.patches[region.patch_index(gx, gy)];
+                            if p.ground.standing_water_kg + p.ground.flowing_water_kg > 5.0 {
+                                let wp = WorldPos::new((f64::from(gx) + 0.5) * ps, (f64::from(gy) + 0.5) * ps, h.pos.layer);
+                                let dist = wp.distance_2d_m(h.pos);
+                                if best_w.is_none_or(|(bd, _)| dist < bd) {
+                                    best_w = Some((dist, wp));
+                                }
+                            }
+                        }
+                    }
+                    for gy in (y0 + 1)..y1 {
+                        for gx in [x0, x1] {
+                            let p = &region.patches[region.patch_index(gx, gy)];
+                            if p.ground.standing_water_kg + p.ground.flowing_water_kg > 5.0 {
+                                let wp = WorldPos::new((f64::from(gx) + 0.5) * ps, (f64::from(gy) + 0.5) * ps, h.pos.layer);
+                                let dist = wp.distance_2d_m(h.pos);
+                                if best_w.is_none_or(|(bd, _)| dist < bd) {
+                                    best_w = Some((dist, wp));
+                                }
+                            }
+                        }
+                    }
+                    if best_w.is_some() {
+                        break;
+                    }
+                }
+                best_w.map(|(_, wp)| bearing_to(h.pos, wp))
+            } else {
+                None
+            };
+
+            // Expanding-ring edible plant bearing (only searched when hungry or empty-handed of food)
+            let nearest_edible = if h.intero.energy_deficit > 0.05 || !holding_edible {
+                ecology
+                    .nearest_plant_matching(h.pos.x_m, h.pos.y_m, crate::operators::SIGHT_M, |p| {
+                        p.harvest_kg > 0.02 && p.genome.harvest_is_edible()
+                    })
+                    .map(|(pli, _)| bearing_to(h.pos, ecology.plants[pli].pos))
+            } else {
+                None
+            };
+
+            let nearest_shelter = shelter_positions
+                .iter()
+                .map(|&p| (p.distance_2d_m(h.pos), p))
+                .filter(|&(dist, _)| dist <= 80.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, p)| bearing_to(h.pos, p));
+            let nearest_threat = predator_positions
+                .iter()
+                .map(|&p| (p.distance_2d_m(h.pos), p))
+                .filter(|&(dist, _)| dist <= 40.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, p)| bearing_to(h.pos, p));
+            let nearest_fauna = calm_fauna_positions
+                .iter()
+                .map(|&p| (p.distance_2d_m(h.pos), p))
+                .filter(|&(dist, _)| dist <= 18.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, p)| bearing_to(h.pos, p));
+
+            let mut best_peer: Option<(f64, WorldPos)> = None;
             if let Some(objects) = action_objects {
                 let mut nearby = Vec::new();
                 objects.human_grid.query_radius(h.pos.x_m, h.pos.y_m, sight_r, &mut nearby);
@@ -2586,8 +2730,8 @@ impl Simulation {
                     let (oid, opos, adult_alive) = peer_snap[oi as usize];
                     if adult_alive && oid != h.id {
                         let dist = h.pos.distance_2d_m(opos);
-                        if dist < peer_distance {
-                            peer_distance = dist;
+                        if best_peer.is_none_or(|(bd, _)| dist < bd) {
+                            best_peer = Some((dist, opos));
                         }
                     }
                 }
@@ -2595,55 +2739,71 @@ impl Simulation {
                 for &(oid, opos, adult_alive) in &peer_snap {
                     if adult_alive && oid != h.id {
                         let dist = h.pos.distance_2d_m(opos);
-                        if dist < peer_distance {
-                            peer_distance = dist;
+                        if best_peer.is_none_or(|(bd, _)| dist < bd) {
+                            best_peer = Some((dist, opos));
                         }
                     }
                 }
             }
-            let company_desire = if (2.0..=crate::operators::survival::COMPANY_SIGHT_M).contains(&peer_distance) {
-                let attachment = ((peer_distance - 2.0) / 30.0).clamp(0.0, 1.0) as f32;
-                attachment * (0.45 + 0.55 * h.reproductive_drive())
+
+            let nearest_marked_entry = marked_items
+                .iter()
+                .map(|&(p, feats)| (p.distance_2d_m(h.pos), p, feats))
+                .filter(|&(dist, _, _)| dist <= 16.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+
+            // Physical acoustic wave perception from `region.waves.acoustic`!
+            let heard_acoustic = if !region.waves.acoustic.is_empty() {
+                let (wx, wy) = (patch.air.wind_x_m_s, patch.air.wind_y_m_s);
+                region
+                    .waves
+                    .acoustic
+                    .iter()
+                    .rev()
+                    .filter(|pkt| pkt.source_agent != Some(h.id))
+                    .find_map(|pkt| {
+                        let inten = pkt.received_intensity_w_m2(h.pos, wx, wy, 0.0);
+                        (inten >= 1e-7).then_some([
+                            pkt.pitch_band,
+                            pkt.formant[0],
+                            pkt.formant[1],
+                            pkt.formant[2],
+                            pkt.formant[3],
+                        ])
+                    })
             } else {
-                0.0
+                None
             };
-            let patch = region.patch_at_pos(h.pos.x_m, h.pos.y_m);
-            let senses = &h.mind.senses;
-            let voltage = if senses.can_observe_axis(4) && !held.is_empty() {
-                let mut best_v = 0.0f32;
-                let mut parts: SmallVec<[&PhysicalPart; 8]> = SmallVec::new();
-                for &ai in &held {
-                    for p in &assemblies[ai].parts {
-                        parts.push(p);
-                    }
-                }
-                for (i, pa) in parts.iter().enumerate() {
-                    let props_a = pa.effective_props(table);
-                    for pb in parts.iter().skip(i + 1) {
-                        let props_b = pb.effective_props(table);
-                        for pc in &parts {
-                            let v = soc_matter::battery_voltage_v(&props_a, &props_b, &pc.effective_props(table));
-                            if v > best_v {
-                                best_v = v;
-                            }
-                        }
-                    }
-                }
-                best_v
-            } else {
-                0.0
-            };
-            let uv = if senses.can_observe_axis(5) { sky.solar_irradiance_w_m2 } else { 0.0 };
-            let ctx = soc_mind::DecisionContext {
+
+            let field = PerceptualField {
+                intero: h.intero,
                 at_hand,
-                has_nearby_peers: peer_distance < 40.0,
-                company_desire,
-                has_records_nearby: record_positions.iter().any(|&rpos| h.pos.distance_2d_m(rpos) < 40.0),
-                holding_food,
-                env_now: [patch.air.temp_k, patch.air.pressure_pa, patch.forced_airflow_m_s, 0.0, voltage, uv],
+                nearest_edible,
+                nearest_water,
+                nearest_shelter,
+                nearest_threat,
+                nearest_peer: best_peer.map(|(_, p)| bearing_to(h.pos, p)),
+                nearest_fauna,
+                nearest_loose_solid: nearest_loose.map(|(i, _)| bearing_to(h.pos, assemblies[i].pos)),
+                nearest_marked: nearest_marked_entry.map(|(_, p, _)| bearing_to(h.pos, p)),
+                held_count: held.len().min(255) as u8,
+                holding_edible,
+                holding_liquid,
+                holding_insulating_wrap,
+                holding_seed,
+                holding_hard_stylus,
+                has_uncovered_zone,
+                near_fire_ember: patch.active_fire_temp_k > 420.0,
+                surface_water_underfoot,
+                ambient_temp_k: patch.air.temp_k,
+                ambient_wind_m_s: patch.air.wind_speed_m_s(),
+                ambient_light_0_1: (sky.solar_irradiance_w_m2 / 800.0).clamp(0.0, 1.0),
+                heard_acoustic,
+                seen_mark_features: nearest_marked_entry.filter(|&(d, _, _)| d <= 5.0).map(|(_, _, f)| f),
             };
             h.mind.last_think_s = now_s;
-            Some(h.mind.decide_next_action(&h.drives, &constants, &ctx, &mut h.rng))
+            let action = h.mind.decide_motor(&field, &constants, &mut h.rng);
+            Some((action, field))
         };
 
         if use_parallel
@@ -2661,21 +2821,14 @@ impl Simulation {
     #[inline(never)]
     fn stage5_resolve_and_act(
         &mut self,
-        intents: &[Option<IntendedAction>],
+        intents: &[Option<(MotorAction, PerceptualField)>],
         dts: &[f64],
         table: &MaterialTable,
     ) {
         let world_span = f64::from(self.region.size) * self.region.patch_size_m;
-        let mut instrument_positions: SmallVec<[WorldPos; 32]> = self
-            .assemblies
-            .iter()
-            .filter(|a| a.parts.len() >= 2 && a.creator_id.is_some())
-            .map(|a| a.pos)
-            .collect();
-        let mut watchers: Vec<u32> = Vec::new();
 
-        for (idx, (&intent, &dt_s)) in intents.iter().zip(dts).enumerate() {
-            let Some(intent) = intent else {
+        for (idx, (intent_opt, &dt_s)) in intents.iter().zip(dts).enumerate() {
+            let Some((action, field_before)) = intent_opt else {
                 continue;
             };
             if !self.humans[idx].alive {
@@ -2683,26 +2836,23 @@ impl Simulation {
             }
             let agent_id = self.humans[idx].id;
             let agent_pos = self.humans[idx].pos;
-
-            // What the person handles: the first held object, else the nearest loose one in reach.
             let held = self.held_indices(agent_id);
             let focus = held.first().copied().or_else(|| self.nearest_loose(agent_pos, REACH_M * 2.5, |_| true));
 
-            let obs_a = if let Some(ai) = focus {
+            // Physical hidden-sense wake checks (`INV-05`: hidden channels wake ONLY from real physical stimuli!).
+            if let Some(ai) = focus {
                 let p = &self.assemblies[ai].parts[0];
                 let props = p.effective_props(table);
                 if props.magnetic_index_0_9 >= 1.5 || props.log10_elec_cond_s_m >= 2.0 {
                     self.capabilities.handled_em_matter = true;
                 }
                 let wake = self.config.constants.hidden_sense_wake_threshold;
-                // Heat flow is felt when a good conductor is hot to the touch.
                 if props.thermal_cond_w_mk > 20.0 && p.temp_k > 330.0 {
                     let s = ((p.temp_k - 330.0) / 300.0).clamp(0.0, 1.0);
                     if self.humans[idx].mind.senses.try_wake_hidden(ObsVec::THERMAL_K, s, wake) {
                         self.humans[idx].mind.recently_woken_channel = Some(ObsVec::THERMAL_K as u8);
                     }
                 }
-                // Magnetism is seen when a magnetized object pulls another held iron-bearing one.
                 if props.magnetic_index_0_9 >= 2.0 {
                     let other_magnetic = held.iter().any(|&h| {
                         h != ai && self.assemblies[h].parts.iter().any(|q| q.effective_props(table).magnetic_index_0_9 >= 1.0)
@@ -2713,117 +2863,52 @@ impl Simulation {
                         self.humans[idx].mind.recently_woken_channel = Some(ObsVec::MAGNETIC as u8);
                     }
                 }
-                let temp = p.temp_k;
-                let mut inst_bonus = [0.0f32; 10];
-                if !instrument_positions.is_empty() {
-                    let count = instrument_positions
-                        .iter()
-                        .filter(|&&ipos| ipos.distance_2d_m(agent_pos) <= 32.0)
-                        .count();
-                    if count > 0 {
-                        inst_bonus = [(0.08 * count as f32).min(0.45); 10];
+                if props.log10_elec_cond_s_m >= 2.0 && p.node_voltage_v.abs() > 0.25 {
+                    let s = (p.node_voltage_v.abs() / 1.5).clamp(0.0, 1.0);
+                    if self.humans[idx].mind.senses.try_wake_hidden(ObsVec::ELECTRICAL, s, wake) {
+                        self.humans[idx].mind.recently_woken_channel = Some(ObsVec::ELECTRICAL as u8);
                     }
                 }
-                let agent = &mut self.humans[idx];
-                agent.mind.senses.observe(&props, temp, inst_bonus, &mut agent.rng)
-            } else {
-                ObsVec::default()
-            };
+                if props.bandgap_ev > 0.3
+                    && props.bandgap_ev < 3.5
+                    && p.node_voltage_v.abs() > 0.3
+                    && self.humans[idx].mind.senses.try_wake_hidden(ObsVec::BANDGAP, 0.5, wake)
+                {
+                    self.humans[idx].mind.recently_woken_channel = Some(ObsVec::BANDGAP as u8);
+                }
+            }
 
-            let env_vals = self.perceived_control_axes(&self.humans[idx], &held, table);
-
-            let op_ctx = OperatorContext {
+            let ctx = MotorContext {
                 idx,
                 agent_id,
                 agent_pos,
                 focus_asm_idx: focus,
                 dt_s,
                 world_span,
-                intent,
+                action: *action,
             };
-            let asm_before = self.assemblies.len();
-            let outcome = execute_operator(self, intent.op, op_ctx, &obs_a, table);
-            if matches!(intent.op, soc_mind::ActionOp::TransferMatter | soc_mind::ActionOp::ApplySustainedForce) {
-                instrument_positions.clear();
-                instrument_positions.extend(
-                    self.assemblies
-                        .iter()
-                        .filter(|a| a.parts.len() >= 2 && a.creator_id.is_some())
-                        .map(|a| a.pos),
-                );
-            } else if self.assemblies.len() > asm_before {
-                for a in &self.assemblies[asm_before..] {
-                    if a.parts.len() >= 2 && a.creator_id.is_some() {
-                        instrument_positions.push(a.pos);
-                    }
-                }
-            }
+            execute_motor_primitive(self, ctx, field_before, table);
             self.sync_held_positions(agent_id);
             self.prune_empty_assemblies_deferred();
 
-            if intent.strategy != ExperimentStrategy::SurvivalReflex || outcome.pain_incurred > 0.0 || outcome.utility_magnitude() > 0.0 {
-                self.humans[idx].mind.learn_from_outcome(intent.op, &obs_a, env_vals, outcome, self.time.tick as u32);
-            }
-            // Watching: people close by who see an action work copy the rule at low confidence.
-            if dt_s < 2.0 * 86_400.0 && outcome.utility_magnitude() > 0.02 && outcome.pain_incurred < 0.1 {
-                let tick = self.time.tick as u32;
-                let rule = {
-                    let m = &self.humans[idx].mind;
-                    m.rule_bank.matching(intent.op, &obs_a, &m.senses).copied()
-                };
-                if let Some(rule) = rule {
-                    let pos = self.humans[idx].pos;
-                    if let Some(objects) = &self.action_objects {
-                        watchers.clear();
-                        objects.human_grid.query_radius(pos.x_m, pos.y_m, WATCH_M, &mut watchers);
-                        watchers.sort_unstable();
-                        let mut copied = 0usize;
-                        for &raw_j in &watchers {
-                            let j = raw_j as usize;
-                            if j == idx || !self.humans[j].alive {
-                                continue;
-                            }
-                            let senses = self.humans[j].mind.senses;
-                            self.humans[j].mind.rule_bank.copy_rule_masked(rule, tick, &senses);
-                            copied += 1;
-                            if copied >= 12 {
-                                break;
-                            }
-                        }
-                    } else {
-                        let mut copied = 0usize;
-                        for j in 0..self.humans.len() {
-                            let o = &self.humans[j];
-                            if j == idx || !o.alive || o.pos.distance_2d_m(pos) > WATCH_M {
-                                continue;
-                            }
-                            let senses = o.mind.senses;
-                            self.humans[j].mind.rule_bank.copy_rule_masked(rule, tick, &senses);
-                            copied += 1;
-                            if copied >= 12 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            // Recompute immediate post-action interoception and update Active-Inference + FastHabitNet!
+            let h = &mut self.humans[idx];
+            let intero_after = Interoception {
+                energy_deficit: ((1.0 - h.fed_ratio(table)) / 0.06).clamp(0.0, 1.0) as f32,
+                hydration_deficit: ((1.0 - h.water_ratio()) / 0.08).clamp(0.0, 1.0) as f32,
+                thermal_cold_error: ((309.85 - h.body_temp_k) / 2.5).clamp(0.0, 1.0),
+                thermal_heat_error: ((h.body_temp_k - 311.5) / 3.5).clamp(0.0, 1.0),
+                nociceptive_pain: h.injury_0_1,
+                fatigue: h.fatigue_0_1,
+                oxygen_stress: ((0.92 - h.anatomy.circulatory_immune.blood_o2_0_1) / 0.25).clamp(0.0, 1.0),
+                social_affiliation_drive: h.intero.social_affiliation_drive,
+                threat_arousal: h.intero.threat_arousal,
+                surplus_margin: h.intero.surplus_margin,
+            };
+            h.intero = intero_after;
+            h.mind.update_after_motor(field_before, action, &intero_after);
         }
         self.compact_tombstones();
-    }
-
-    fn perceived_control_axes(&self, h: &HumanAgent, held: &[usize], _table: &MaterialTable) -> [f32; 6] {
-        let patch = self.region.patch_at_pos(h.pos.x_m, h.pos.y_m);
-        let senses = &h.mind.senses;
-        let voltage = if senses.can_observe_axis(4) {
-            held.iter()
-                .flat_map(|&ai| self.assemblies[ai].parts.iter())
-                .map(|p| p.node_voltage_v.abs())
-                .fold(0.0f32, f32::max)
-        } else {
-            0.0
-        };
-        let uv = if senses.can_observe_axis(5) { self.sky.solar_irradiance_w_m2 } else { 0.0 };
-        [patch.air.temp_k, patch.air.pressure_pa, patch.forced_airflow_m_s, 0.0, voltage, uv]
     }
 
     // ------------------------------------------------------------------------------------------
@@ -2993,7 +3078,7 @@ impl Simulation {
             let father_id = self.humans[idx].partner_id.unwrap_or(mother_id);
             let mother_traits = self.humans[idx].traits;
             let father_traits = self.humans.iter().find(|h| h.id == father_id).map_or(mother_traits, |f| f.traits);
-            let relatedness = self.humans[idx].mind.social.get(father_id).map_or(0.0, |r| r.kinship);
+            let relatedness = self.humans[idx].mind.peers.get(father_id).map_or(0.0, |r| r.kinship_0_1);
             let inbreeding = self.config.ecology.inbreeding_harm;
             let m = &mut self.humans[idx];
             let child_traits = InheritedTraits::inherit(&mother_traits, &father_traits, relatedness, inbreeding, &mut m.rng);
@@ -3021,8 +3106,8 @@ impl Simulation {
                 cid, pos, child_sex, mother_id, father_id, child_gen, child_traits, tissue, water, heat, child_rng, table,
             );
             infant.paced_to_s = self.time.elapsed_s;
-            infant.mind.social.upsert(mother_id, 0.5, 0.8, 0.0, 0.0, self.time.tick);
-            infant.mind.social.upsert(father_id, 0.5, 0.6, 0.0, 0.0, self.time.tick);
+            infant.mind.peers.record_kinship(mother_id, 0.5);
+            infant.mind.peers.record_kinship(father_id, 0.5);
             self.humans.push(infant);
             self.births_cum += 1;
             self.flight_recorder.push(FlightEvent::Birth {
@@ -3158,13 +3243,7 @@ impl Simulation {
                 self.detach_garment(idx, zone);
             }
             self.deaths_by_cause[c as usize] += 1;
-            let unrecorded = self.humans[idx]
-                .mind
-                .rule_bank
-                .rules
-                .iter()
-                .filter(|r| r.occupied && !r.recorded_externally)
-                .count() as u32;
+            let unrecorded = self.humans[idx].mind.world_model.active_learned_links() as u32;
             self.capabilities.rules_lost_to_death_window = self.capabilities.rules_lost_to_death_window.saturating_add(unrecorded);
             self.flight_recorder.push(FlightEvent::Death {
                 tick: self.time.tick,
@@ -3401,7 +3480,7 @@ impl Simulation {
         if self.time.elapsed_s - self.last_audit_check_s >= 7.0 * 86_400.0 {
             self.last_audit_check_s = self.time.elapsed_s;
             for h in self.humans.iter().chain(self.settlements.iter().flat_map(|st| &st.people)) {
-                if h.alive && !h.mind.rule_bank.audit_no_leak(&h.mind.senses) {
+                if h.alive && !h.mind.audit_no_leak() {
                     let v = InvariantViolation {
                         kind: InvariantKind::Inv05NoLeakedKnowledge,
                         tick: self.time.tick,
@@ -3464,12 +3543,12 @@ impl Simulation {
         let n_living = living.len() as u32;
         let denom = n_living.max(1) as f32;
 
-        let mean_surplus = living.iter().map(|h| h.drives.survival_surplus).sum::<f32>() / denom;
+        let mean_surplus = living.iter().map(|h| h.intero.surplus_margin).sum::<f32>() / denom;
         let daily_need_j = crate::human::BASAL_POWER_W * 1.5 * 86_400.0;
         let sheltered_cavities: Vec<(AssemblyId, WorldPos, soc_objects::CavityState)> = self
             .assemblies
             .iter()
-            .filter(|a| a.holder.is_none())
+            .filter(|a| !a.is_carried_or_worn())
             .filter_map(|a| a.cavity.filter(|c| c.shelters_contents()).map(|c| (a.instance_id, a.pos, c)))
             .collect();
         let mut kept_food_j = 0.0f64;
@@ -3478,9 +3557,11 @@ impl Simulation {
         let mut max_assembly_part_count = 1u32;
         let mut max_solid_purity = 0.0f32;
         for a in assemblies() {
-            external_recorded_rules += a.marks.len() as u32;
+            if a.surface_marks.as_ref().is_some_and(|m| m.has_visible_marks()) {
+                external_recorded_rules += 1;
+            }
             max_assembly_part_count = max_assembly_part_count.max(a.parts.len() as u32);
-            let is_supply = a.holder.is_some()
+            let is_supply = a.is_carried_or_worn()
                 || (!sheltered_cavities.is_empty()
                     && sheltered_cavities
                         .iter()
@@ -3507,67 +3588,24 @@ impl Simulation {
         let caloric_buffer_days = (kept_food_j / (f64::from(denom) * daily_need_j)) as f32;
         let clean_water_buffer_days = (water_kg / (f64::from(denom) * 2.4)) as f32;
 
-        // O(N) open-addressed deterministic fingerprint deduplication (eliminates O(N log N) quicksort).
-        let est_rules: usize = living.iter().map(|h| h.mind.rule_bank.rules.len()).sum();
-        let mut table_cap = (est_rules * 2).next_power_of_two().max(64);
-        let mut fp_table = vec![0u64; table_cap];
+        // Aggregate Active-Inference learned world-model links, compiled habits, & CPC prototypes!
         let mut unique_rule_count = 0u32;
         let mut mean_sens = [0.0f32; 10];
-        let mut shared_words: Vec<[u8; 8]> = Vec::with_capacity(living.len() * 8);
+        let mut shared_cpc_protos = 0u32;
         for h in &living {
-            if h.mind.rule_bank.active_count() > 0 {
-                for r in &h.mind.rule_bank.rules {
-                    if r.occupied {
-                        let key = r.fingerprint().max(1);
-                        if (unique_rule_count as usize) * 2 >= table_cap {
-                            table_cap *= 2;
-                            let mut grown = vec![0u64; table_cap];
-                            let mask = table_cap - 1;
-                            for old in fp_table {
-                                if old != 0 {
-                                    let mut slot = (old as usize) & mask;
-                                    while grown[slot] != 0 {
-                                        slot = (slot + 1) & mask;
-                                    }
-                                    grown[slot] = old;
-                                }
-                            }
-                            fp_table = grown;
-                        }
-                        let mask = table_cap - 1;
-                        let mut slot = (key as usize) & mask;
-                        loop {
-                            let cur = fp_table[slot];
-                            if cur == 0 {
-                                fp_table[slot] = key;
-                                unique_rule_count += 1;
-                                break;
-                            }
-                            if cur == key {
-                                break;
-                            }
-                            slot = (slot + 1) & mask;
-                        }
-                    }
-                }
-            }
+            unique_rule_count = unique_rule_count
+                .saturating_add((h.mind.world_model.active_learned_links() + h.mind.fast_net.habits.len()) as u32);
             for (i, &p) in h.mind.senses.precision.iter().enumerate() {
                 mean_sens[i] += p / denom;
             }
-            for e in &h.mind.lexicon.entries {
-                if e.shared_agreement >= 0.5 {
-                    shared_words.push(e.token);
-                }
-            }
+            shared_cpc_protos = shared_cpc_protos.saturating_add(h.mind.cpc.shared_prototype_count() as u32);
         }
-        shared_words.sort_unstable();
-        shared_words.dedup();
         let mut mean_agreement = 0.0f32;
         if living.len() >= 2 {
             let mut pairs = 0u32;
             for i in 0..living.len().min(12) {
                 for j in (i + 1)..living.len().min(12) {
-                    mean_agreement += mutual_intelligibility(&living[i].mind.lexicon, &living[j].mind.lexicon);
+                    mean_agreement += cpc_mutual_intelligibility(&living[i].mind.cpc, &living[j].mind.cpc);
                     pairs += 1;
                 }
             }
@@ -3575,6 +3613,7 @@ impl Simulation {
                 mean_agreement /= pairs as f32;
             }
         }
+        let emergent_lexicon_size = shared_cpc_protos;
         WorldEnvelopeSample {
             tick: self.time.tick,
             elapsed_days: self.time.total_days(),
@@ -3605,7 +3644,7 @@ impl Simulation {
             total_unique_causal_rules: unique_rule_count,
             rules_lost_to_death_window: self.capabilities.rules_lost_to_death_window,
             external_recorded_rules,
-            emergent_lexicon_size: shared_words.len() as u32,
+            emergent_lexicon_size,
             mean_lexicon_agreement: mean_agreement,
             mean_sensory_precision: mean_sens,
         }
@@ -4350,7 +4389,7 @@ mod tests {
         let before_e = sim.stored_energy_j(table);
         let before_living = sim.living_count();
         let group: Vec<AgentId> = sim.humans.iter().take(4).map(|h| h.id).collect();
-        let rules_before: usize = sim.humans.iter().take(4).map(|h| h.mind.rule_bank.active_count()).sum();
+        let rules_before: usize = sim.humans.iter().take(4).map(|h| h.mind.world_model.active_learned_links()).sum();
         let hashes_before: Vec<[u8; 32]> = sim
             .humans
             .iter()
@@ -4417,7 +4456,7 @@ mod tests {
         }
         let mut summ = full.clone();
         let group: Vec<AgentId> = summ.humans.iter().rev().take(4).map(|h| h.id).collect();
-        let rules_start: usize = summ.humans.iter().filter(|h| group.contains(&h.id)).map(|h| h.mind.rule_bank.active_count()).sum();
+        let rules_start: usize = summ.humans.iter().filter(|h| group.contains(&h.id)).map(|h| h.mind.world_model.active_learned_links()).sum();
         let si = summ.summarize_group(SettlementId(1), &group);
 
         let end = full.time.elapsed_s + 2.0 * 86_400.0;

@@ -65,12 +65,13 @@ pub fn step_mace_hydrology(
         if i >= total {
             continue;
         }
-        // Inflow enters naturally if source cell is not completely blocked above equilibrium.
+        // Steady-state headwater Dirichlet relaxation: replenishes outflow strictly up to
+        // equilibrium channel depth (`eq_kg`) so the river never builds an artificial flood wall!
         let cur = patches[i].ground.flowing_water_kg + patches[i].ground.standing_water_kg;
-        let inflow_kg = if cur < eq_kg * 3.0 {
-            eq_kg * inflow_frac * 0.55
+        let inflow_kg = if cur < eq_kg * 1.10 {
+            ((eq_kg * 1.10 - cur) * inflow_frac * 0.55).max(0.0)
         } else {
-            eq_kg * inflow_frac * 0.10
+            0.0
         };
         if inflow_kg > 0.0 {
             let q = inflow_kg * cw * inflow_temp_k.max(274.0);
@@ -226,24 +227,57 @@ pub fn step_mace_hydrology(
         }
     }
 
-    // 5. Open boundary outflow at the southern/lowest map perimeter edges (books exact EnvFlux!).
+    // 5. Open boundary outflow at perimeter edges so runoff & river discharge leave the region cleanly
+    // (books exact conserved `EnvFlux` water & sensible heat!).
+    let drain_edge = |patches: &mut [WorldPatch],
+                      scratch_vx: &mut [f32],
+                      scratch_vy: &mut [f32],
+                      scratch_q: &mut [f32],
+                      bflux: &mut HydrologyBoundaryFlux,
+                      i: usize,
+                      dir_x: f32,
+                      dir_y: f32,
+                      also_standing: bool| {
+        if patches[i].ground.obstruction_m >= 0.25 {
+            return;
+        }
+        let w_flow = patches[i].ground.flowing_water_kg;
+        let w_stand_excess = if also_standing {
+            (patches[i].ground.standing_water_kg - area * 8.0).max(0.0)
+        } else {
+            0.0
+        };
+        let avail = w_flow + w_stand_excess;
+        if avail <= 1.0 {
+            return;
+        }
+        let d = avail * inv_rho_area;
+        let v_out = (g * d * 0.15).sqrt().clamp(0.15, 2.5);
+        let frac = (1.0 - (-dt_s * v_out / dx).exp()).clamp(0.0, 0.75);
+        let out_kg = avail * frac;
+        let out_flow = out_kg.min(w_flow);
+        let out_stand = (out_kg - out_flow).min(w_stand_excess);
+        let moved = out_flow + out_stand;
+        if moved <= 0.0 {
+            return;
+        }
+        let q = patches[i].water_heat_j(moved).min(patches[i].heat_j);
+        patches[i].ground.flowing_water_kg -= out_flow;
+        patches[i].ground.standing_water_kg -= out_stand;
+        patches[i].heat_j -= q;
+        bflux.water_kg -= moved;
+        bflux.energy_j -= q;
+        scratch_vx[i] += dir_x * (v_out as f32);
+        scratch_vy[i] += dir_y * (v_out as f32);
+        scratch_q[i] += (moved / (1000.0 * dt_s)) as f32;
+    };
     let south_row = (size - 1) * size;
     for gx in 0..size {
-        let i = south_row + gx;
-        let w_flow = patches[i].ground.flowing_water_kg;
-        if w_flow > 1.0 && patches[i].ground.obstruction_m < 0.25 {
-            let d = w_flow * inv_rho_area;
-            let v_out = (g * d * 0.15).sqrt().clamp(0.15, 2.5);
-            let frac = (1.0 - (-dt_s * v_out / dx).exp()).clamp(0.0, 0.75);
-            let out_kg = w_flow * frac;
-            let q = patches[i].water_heat_j(out_kg).min(patches[i].heat_j);
-            patches[i].ground.flowing_water_kg -= out_kg;
-            patches[i].heat_j -= q;
-            bflux.water_kg -= out_kg;
-            bflux.energy_j -= q;
-            scratch.net_vel_y[i] += v_out as f32;
-            scratch.net_discharge[i] += (out_kg / (1000.0 * dt_s)) as f32;
-        }
+        drain_edge(patches, &mut scratch.net_vel_x, &mut scratch.net_vel_y, &mut scratch.net_discharge, &mut bflux, south_row + gx, 0.0, 1.0, true);
+    }
+    for gy in 0..size.saturating_sub(1) {
+        drain_edge(patches, &mut scratch.net_vel_x, &mut scratch.net_vel_y, &mut scratch.net_discharge, &mut bflux, gy * size, -1.0, 0.0, true);
+        drain_edge(patches, &mut scratch.net_vel_x, &mut scratch.net_vel_y, &mut scratch.net_discharge, &mut bflux, gy * size + (size - 1), 1.0, 0.0, true);
     }
 
     // 6. Store derived flow velocity/discharge and step Darcy soil <-> groundwater aquifer seepage!
@@ -267,7 +301,7 @@ pub fn step_mace_hydrology(
         }
         // Darcy vertical exchange between saturated topsoil and deep aquifer (exact water conservation!).
         if p.ground.soil_water_kg > soil_hi && p.ground.aquifer_water_kg < aq_cap {
-            let k_darcy = f64::from(p.ground.permeability_m_s) * 1e4;
+            let k_darcy = f64::from(p.ground.permeability_m_s) * 2.5e4;
             let perc = ((p.ground.soil_water_kg - soil_hi) * k_darcy * darcy_dt)
                 .min(aq_cap - p.ground.aquifer_water_kg)
                 .max(0.0);
@@ -280,6 +314,16 @@ pub fn step_mace_hydrology(
                 .max(0.0);
             p.ground.aquifer_water_kg -= rise;
             p.ground.soil_water_kg += rise;
+        }
+        // Regional subsurface groundwater baseflow outflow (books exact boundary flux `bflux`!).
+        let aq_eq = aq_cap * 0.55;
+        if p.ground.aquifer_water_kg > aq_eq {
+            let drain = ((p.ground.aquifer_water_kg - aq_eq) * 0.08 * darcy_dt).max(0.0);
+            let q = p.water_heat_j(drain).min(p.heat_j);
+            p.ground.aquifer_water_kg -= drain;
+            p.heat_j -= q;
+            bflux.water_kg -= drain;
+            bflux.energy_j -= q;
         }
     }
 

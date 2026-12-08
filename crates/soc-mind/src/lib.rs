@@ -1,11 +1,17 @@
-pub mod language;
-pub mod memory;
+pub mod cpc;
+pub mod interoception;
 pub mod mind;
+pub mod motor;
 pub mod senses;
-pub mod social;
 
-pub use language::{Lexicon, LexiconEntry, mutual_intelligibility};
-pub use memory::{ActionOp, BundledSkill, CausalRule, Goal, OutcomeVec, PropInterval, RuleBank, TrialRecord};
-pub use mind::{AgentMind, BodyDrives, DecisionContext, ExperimentStrategy, IntendedAction};
-pub use senses::{ObsVec, PerceivedChannel, SenseProfile};
-pub use social::{SocialMemory, SocialRelation};
+pub use cpc::{
+    ACOUSTIC_DIM, CpcCodec, CpcPrototype, GLYPH_DIM, LATENT_DIM, MAX_CPC_PROTOTYPES,
+    PeerFamiliarity, PeerTrace, cpc_mutual_intelligibility, formant_phonetic_label,
+};
+pub use interoception::{INTERO_DIM, Interoception};
+pub use mind::{AgentMind, FastHabitNet, HABIT_INPUT_DIM, LatentWorldModel, SURPRISE_TRACE_LEN};
+pub use motor::{
+    HandSide, HandsMode, IngestMode, MOTOR_PRIMITIVE_COUNT, MatterEndpoint, MotorAction,
+    MotorHabit, MotorPrimitive, PolicyLayer,
+};
+pub use senses::{Bearing, ObsVec, PerceivedChannel, PerceptualField, SenseProfile};

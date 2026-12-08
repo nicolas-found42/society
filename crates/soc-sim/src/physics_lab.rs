@@ -24,8 +24,13 @@
 //! 20. Wearable `SkinZone` garment winter protection vs. bare & held-only (`attach_garment`)
 //! 21. Localized 8-compartment limb trauma independently impairing grip vs. locomotion speed
 //! 22. Adaptive 32-bit surface-epitope immunity (re-exposure protection + distant-strain evasion)
+//! 23. All 10 pure embodied `MotorPrimitive`s end-to-end with zero mass/energy drift
+//! 24. Decentralized CPC acoustic mutual intelligibility strictly via physical `AcousticPacket`s
+//! 25. `16×16` `SurfaceMarkGrid` incising vs. charcoal pigment, rain weathering & CPC glyph decoding
+//! 26. Two-timescale `FastHabitNet` (`i8×i8->i32`) + Active-Inference EFE + `INV-05` audit
 
 use crate::engine::Simulation;
+use crate::operators::{MotorContext, execute_motor_primitive};
 use soc_biology::{FaunaGenome, FaunaNeuralReflex, FloraGenome, HumanAnatomy};
 use soc_core::{
     AssemblyId, ClimatePreset, ComputeBackend, CpuSimdBackend, DeltaAccumulator, EnergyLedger,
@@ -36,10 +41,14 @@ use soc_matter::{
     BondTopology, Element, MaterialMix, MaterialTable, MatterSample, MicrobeGenome,
     MicrobePopulation, TransmissionVector, archetype_sample, gibbs,
 };
+use soc_mind::{
+    CpcCodec, HandSide, HandsMode, IngestMode, Interoception, MatterEndpoint, MotorAction,
+    MotorPrimitive, PerceptualField, PolicyLayer, cpc_mutual_intelligibility,
+};
 use soc_objects::{
-    AssemblyInstance, PartGeometry, PhysicalJoint, PhysicalPart, apply_thermal_quench,
-    evaluate_cavity, evaluate_cut, evaluate_dipole_reception, evaluate_strike_fracture,
-    solve_mna_island, step_assembly_ports,
+    AssemblyInstance, PartGeometry, PhysicalJoint, PhysicalPart, SurfaceMarkGrid,
+    apply_thermal_quench, evaluate_cavity, evaluate_cut, evaluate_dipole_reception,
+    evaluate_strike_fracture, solve_mna_island, step_assembly_ports,
 };
 use soc_world::{FineRegion, compute_sky, step_part_fire, update_part_condition};
 
@@ -67,7 +76,7 @@ impl PhysicsLabReport {
     }
 }
 
-/// Execute the full 22-case headless Primitive Physics & Biology Lab suite deterministically.
+/// Execute the full 26-case headless Primitive Physics, Biology & Cognition Lab suite.
 pub fn run_physics_lab() -> PhysicsLabReport {
     let table = MaterialTable::builtin().expect("builtin elemental basis");
     let cases = vec![
@@ -93,6 +102,10 @@ pub fn run_physics_lab() -> PhysicsLabReport {
         case_skin_zone_wearable_garment_winter_protection(),
         case_localized_limb_trauma_grip_and_speed(),
         case_adaptive_32bit_epitope_immunity(),
+        case_ten_motor_primitives_conservation(table),
+        case_decentralized_cpc_acoustic_intelligibility(),
+        case_surface_mark_grid_incising_and_weathering(),
+        case_active_inference_homeostatic_and_inv05(),
     ];
     PhysicsLabReport { cases }
 }
@@ -914,6 +927,160 @@ fn case_adaptive_32bit_epitope_immunity() -> PhysicsLabCase {
     }
 }
 
+fn case_ten_motor_primitives_conservation(table: &MaterialTable) -> PhysicsLabCase {
+    let cfg = ScenarioConfig {
+        seed: soc_core::SeedSpec::Fixed(401),
+        fine_grid_size: 16,
+        ..ScenarioConfig::default()
+    };
+    let mut sim = Simulation::new(cfg).expect("phase4 motor sim");
+    let span = f64::from(sim.region.size) * sim.region.patch_size_m;
+    let hpos = sim.humans[0].pos;
+    let hid = sim.humans[0].id;
+    let flint = PhysicalPart::new(
+        PartId(8801),
+        MaterialMix::pure(1),
+        PartGeometry::from_box_and_edge(0.14, 0.09, 0.06, 0.8, 4000.0, 1.1),
+        0.8,
+        293.0,
+    );
+    let stone = PhysicalPart::new(
+        PartId(8802),
+        MaterialMix::pure(3),
+        PartGeometry::from_box_and_edge(0.16, 0.11, 0.07, 1.0, 4500.0, 1.1),
+        1.0,
+        293.0,
+    );
+    let _ = sim.spawn_assembly(flint, hpos, Some(hid), Some(hid));
+    let _ = sim.spawn_assembly(stone, hpos, Some(hid), Some(hid));
+    sim.mass_ledger = MassLedger::from_start(&sim.inventory());
+    sim.energy_ledger.start_j = sim.stored_energy_j(table);
+
+    let primitives = [
+        MotorPrimitive::Locomote { dir_rad: 0.4, speed_frac: 0.6 },
+        MotorPrimitive::Orient { yaw_rad: 0.4, pitch_rad: 0.0, focus_dist_m: 3.0 },
+        MotorPrimitive::GraspRelease { hand: HandSide::Right, target_slot: 1, grip_force_frac: 0.8 },
+        MotorPrimitive::ApplyImpulse { hand: HandSide::Right, dir_vec: [1.0, 0.0, -0.5], energy_frac: 0.85 },
+        MotorPrimitive::ApplySustainedForce { hands_mode: HandsMode::Both, force_vec: [1.0, 0.0, 0.0], torque_nm: 4.0, oscillatory_hz: 3.0 },
+        MotorPrimitive::TransferMatter { source: MatterEndpoint::LeftHand, dest: MatterEndpoint::NearbyCavity, rate_frac: 0.5 },
+        MotorPrimitive::AttachDetachBody { zone: SkinZone::Torso, assembly_slot: 0, attach: true },
+        MotorPrimitive::IngestExhale { mode: IngestMode::ExhaleAir, rate_frac: 0.8 },
+        MotorPrimitive::EmitAcoustic { pitch_band: 0.25, formant_vec: [0.4, -0.2, 0.6, 0.1], amplitude_frac: 0.85 },
+        MotorPrimitive::AlterSurface { hand: HandSide::Right, stroke_vec: [0.8, 0.4], pressure_frac: 0.9 },
+    ];
+    let field = PerceptualField::default();
+    for prim in primitives {
+        let ctx = MotorContext {
+            idx: 0,
+            agent_id: hid,
+            agent_pos: sim.humans[0].pos,
+            focus_asm_idx: None,
+            dt_s: 60.0,
+            world_span: span,
+            action: MotorAction {
+                primitive: prim,
+                effort: 1.0,
+                layer: PolicyLayer::ActiveInference,
+                predicted_fe_delta: 0.0,
+            },
+        };
+        execute_motor_primitive(&mut sim, ctx, &field, table);
+        sim.sync_held_positions(hid);
+        sim.prune_empty_assemblies();
+    }
+    let violation = sim.check_conservation(table);
+    let marked_any = sim.assemblies.iter().any(|a| a.surface_marks.as_ref().is_some_and(|m| m.has_visible_marks()));
+    let emitted = !sim.region.waves.acoustic.is_empty();
+    let passed = violation.is_none() && emitted && marked_any;
+    PhysicsLabCase {
+        name: "ten_motor_primitives_conservation",
+        passed,
+        detail: format!("conserved={}, acoustic_pkts={}, marked={marked_any}", violation.is_none(), sim.region.waves.acoustic.len()),
+    }
+}
+
+fn case_decentralized_cpc_acoustic_intelligibility() -> PhysicsLabCase {
+    let mut ra = SplitMix64::new(402);
+    let mut rb = SplitMix64::new(403);
+    let mut rc = SplitMix64::new(404);
+    let mut a = CpcCodec::new_random(&mut ra);
+    let mut b = CpcCodec::new_random(&mut rb);
+    let c = CpcCodec::new_random(&mut rc);
+    let initial = cpc_mutual_intelligibility(&a, &b);
+    let probes = [
+        [0.8, 0.2, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.8, 0.6, 0.0, 0.3, 0.0, 0.0, 0.0],
+        [0.1, 0.0, 0.2, 0.8, 0.6, 0.2, 0.0, 0.0],
+        [0.4, -0.3, 0.5, 0.0, 0.0, 0.8, 0.0, 0.0],
+    ];
+    for step in 0..48 {
+        let z = probes[step % probes.len()];
+        if (step / probes.len()) % 2 == 0 {
+            let u = a.encode_acoustic(&z);
+            b.observe_joint_acoustic(u, z, 1.0);
+        } else {
+            let u = b.encode_acoustic(&z);
+            a.observe_joint_acoustic(u, z, 1.0);
+        }
+    }
+    let ab = cpc_mutual_intelligibility(&a, &b);
+    let ac = cpc_mutual_intelligibility(&a, &c);
+    let passed = initial == 0.0 && ab > 0.70 && ab > ac + 0.35;
+    PhysicsLabCase {
+        name: "decentralized_cpc_acoustic_intelligibility",
+        passed,
+        detail: format!("initial={initial:.2}, band_AB={ab:.2}, stranger_AC={ac:.2}"),
+    }
+}
+
+fn case_surface_mark_grid_incising_and_weathering() -> PhysicsLabCase {
+    let mut stone = SurfaceMarkGrid::default();
+    let mut rock_pigment = SurfaceMarkGrid::default();
+    let o_inc = stone.apply_stroke([0.9, 0.3], 0.9, 7.0, 5.5, [40, 40, 40], 2, soc_core::AgentId(1), 1);
+    let o_pig = rock_pigment.apply_stroke([-0.5, 0.9], 0.9, 1.2, 6.5, [30, 28, 26], 5, soc_core::AgentId(2), 1);
+    let f_stone = stone.extract_visual_features();
+    let mut reader = CpcCodec::new_random(&mut SplitMix64::new(405));
+    let target_z = [0.6, 0.3, -0.2, 0.4, 0.0, 0.0, 0.0, 0.0];
+    let mut conf = 0.0f32;
+    for _ in 0..16 {
+        let (_, c) = reader.observe_surface_glyph(f_stone, target_z, 1.0);
+        conf = c;
+    }
+    for _ in 0..10 {
+        stone.weather(8.0, 6.0, 5.5, false, 1.0);
+        rock_pigment.weather(8.0, 6.0, 6.5, false, 1.0);
+    }
+    let passed = o_inc.incised && o_pig.pigmented && stone.max_contrast() > 0.5 && rock_pigment.max_contrast() < 0.05 && conf > 0.70;
+    PhysicsLabCase {
+        name: "surface_mark_grid_incising_and_weathering",
+        passed,
+        detail: format!("stone_after_rain={:.2}, charcoal_after_rain={:.2}, glyph_conf={conf:.2}", stone.max_contrast(), rock_pigment.max_contrast()),
+    }
+}
+
+fn case_active_inference_homeostatic_and_inv05() -> PhysicsLabCase {
+    let mut rng = SplitMix64::new(406);
+    let mut mind = soc_mind::AgentMind::new_with_rng(&mut rng);
+    let cold_field = PerceptualField {
+        intero: Interoception {
+            thermal_cold_error: 0.80,
+            ..Interoception::default()
+        },
+        holding_insulating_wrap: true,
+        has_uncovered_zone: true,
+        ..PerceptualField::default()
+    };
+    let act = mind.decide_motor(&cold_field, &soc_core::SimulationConstants::default(), &mut rng);
+    mind.update_after_motor(&cold_field, &act, &Interoception::default());
+    let inv05_ok = mind.audit_no_leak();
+    let passed = matches!(act.primitive, MotorPrimitive::AttachDetachBody { attach: true, .. }) && inv05_ok;
+    PhysicsLabCase {
+        name: "active_inference_homeostatic_and_inv05",
+        passed,
+        detail: format!("chosen={}, inv05_ok={inv05_ok}", act.primitive.label()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +1091,6 @@ mod tests {
         for c in &report.cases {
             assert!(c.passed, "physics-lab case '{}' failed: {}", c.name, c.detail);
         }
-        assert_eq!(report.cases.len(), 22);
+        assert_eq!(report.cases.len(), 26);
     }
 }

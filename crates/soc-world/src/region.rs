@@ -249,12 +249,18 @@ impl FineRegion {
                 let is_river = dist_river < 1.8;
 
                 let valley_slope = (dist_river * (1.2 + 0.55 * tect)).min(60.0 + 45.0 * tect);
-                let hill_wave = (10.0 + 10.0 * tect) * ((fx * 0.12 + river_phase).sin() * (fy * 0.11).cos());
+                // Strictly non-negative rolling foothills + regional southward drainage slope so
+                // dry valley banks never dip below the carved river channel bed!
+                let hill_wave = (6.0 + 6.0 * tect)
+                    * (0.5 + 0.5 * (fx * 0.12 + river_phase).sin() * (fy * 0.11).cos())
+                    * (dist_river / 5.0).clamp(0.0, 1.0);
                 // Smooth downhill river gradient (~0.08 m/cell) drives real MaCE shallow-water flow!
+                let river_bed_m = 10.0 - (fy * 0.08);
                 let elevation_m = if is_river {
-                    10.0 - (fy * 0.08) + dist_river * 0.15
+                    river_bed_m + dist_river * 0.15
                 } else {
-                    14.0 + valley_slope + hill_wave + rng.range_f32(-1.5, 1.5)
+                    (river_bed_m + 3.5 + valley_slope + hill_wave + rng.range_f32(-0.8, 0.8))
+                        .max(river_bed_m + 2.2)
                 };
 
                 let pressure_pa = planet.surface_pressure_pa * (-elevation_m / scale_height_m).exp();
@@ -525,10 +531,11 @@ impl FineRegion {
 
         // 1. Advance synoptic baroclinic atmosphere (replaces scalar storm random walk!).
         self.synoptic.step(&self.planet, sky.season_factor, dt_s, weather_rng);
-        // Advected frontal rainfall rate when synoptic low brings moist air above threshold.
-        let frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -500.0 {
-            f64::from((-self.synoptic.pressure_anomaly_pa - 500.0) / 500.0 * 5.0 * self.synoptic.moisture_flux_factor * rain_scale)
-                .clamp(0.0, 28.0)
+        // Advected frontal rainfall rate during deep synoptic baroclinic troughs
+        // (temperate Earth mean ~750–950 mm/yr: light-to-moderate fronts 0.2–2.2 mm/hr, ~15% duty).
+        let frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -1150.0 {
+            f64::from((-self.synoptic.pressure_anomaly_pa - 1150.0) / 500.0 * 0.35 * self.synoptic.moisture_flux_factor * rain_scale)
+                .clamp(0.0, 2.2)
         } else {
             0.0
         };
@@ -616,11 +623,16 @@ impl FineRegion {
                 if p.air.water_vapor_kg > sat {
                     let cond = p.air.water_vapor_kg - sat;
                     p.air.water_vapor_kg -= cond;
-                    p.ground.standing_water_kg += cond;
+                    let dew_soak = cond.min((cap - p.ground.soil_water_kg).max(0.0));
+                    p.ground.soil_water_kg += dew_soak;
+                    p.ground.standing_water_kg += cond - dew_soak;
                     p.heat_j += cond * latent_v;
                 } else {
-                    let pot = (sat - p.air.water_vapor_kg) * infil_exp;
-                    let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.2 * p.ground.soil_water_kg;
+                    // Solar + wind-driven evapotranspiration from surface & soil into air column
+                    // (conserving exact H2O mass and latent heat L_v!).
+                    let wind_evap_boost = 1.0 + 0.35 * f64::from(p.air.wind_speed_m_s());
+                    let pot = (sat - p.air.water_vapor_kg) * (infil_exp * wind_evap_boost).min(0.95);
+                    let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.25 * p.ground.soil_water_kg;
                     let evap = pot.min(avail).min(0.05 * p.heat_j / latent_v).max(0.0);
                     let from_standing = evap.min(p.ground.standing_water_kg);
                     let from_flowing = (evap - from_standing).min(p.ground.flowing_water_kg);
@@ -650,7 +662,11 @@ impl FineRegion {
                 cf.soot_kg += d_soot;
 
                 let t_now = p.temp_k();
-                let vapor_target = f64::from(base_hum) * p.air.saturation_vapor_kg(t_sky);
+                // Incoming open-atmosphere air is bounded below local saturation (<= 92% RH at t_now)
+                // so lateral boundary relaxation never acts as an infinite nighttime dew pump!
+                let sat_local = p.air.saturation_vapor_kg(t_now);
+                let vapor_target = (f64::from(base_hum) * p.air.saturation_vapor_kg(t_now.min(t_sky)))
+                    .min(sat_local * 0.92);
                 let tau_v = 43_200.0 / (1.0 + wind * 0.5);
                 let d_vap = ((vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v)))
                     .max(-p.air.water_vapor_kg);

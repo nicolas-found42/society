@@ -158,9 +158,9 @@ pub fn step_atmosphere_dynamics(
     let latent_v = chem::WATER_LATENT_J_PER_KG;
     let latent_f = chem::WATER_FUSION_J_PER_KG;
     let inv_2dx = 0.5 / dx;
-    let cond_frac = (1.0 - (-dt_s / 3600.0).exp()).clamp(0.0, 0.8);
-    let evap_frac = 0.35 * cond_frac;
-    let precip_frac = 1.0 - (-dt_s / 1800.0).exp();
+    let cond_frac = (1.0 - (-dt_s / 86_400.0).exp()).clamp(0.0, 0.25);
+    let evap_frac = 0.45 * cond_frac;
+    let precip_frac = (1.0 - (-dt_s / 7200.0).exp()).clamp(0.0, 0.45);
     let melt_rate = 1.0 - (-dt_s / 7200.0).exp();
     let freeze_rate = 1.0 - (-dt_s / 10_800.0).exp();
 
@@ -180,9 +180,10 @@ pub fn step_atmosphere_dynamics(
             let p = &mut patches[i];
             // Vertical air velocity from wind blowing upslope (positive) vs downslope rain-shadow (negative)!
             let w_oro = p.air.wind_x_m_s * dz_dx + p.air.wind_y_m_s * dz_dy;
-            // Only compute expensive lifted saturation when upslope lift is active or cloud droplets exist!
-            if w_oro > 0.005 || p.air.cloud_water_kg > 1e-6 {
-                let lift_m = (w_oro * 350.0).clamp(-200.0, 600.0);
+            // Only condense via adiabatic lift over genuine steep upslope terrain (`w_oro > 0.20`)
+            // or evolve existing cloud liquid water!
+            if w_oro > 0.20 || p.air.cloud_water_kg > 1e-6 {
+                let lift_m = (w_oro * 24.0).clamp(-100.0, 260.0);
                 let t_now = p.temp_k();
                 let t_lifted = (t_now - 0.0098 * f64::from(lift_m)).max(190.0);
                 let dry = p.air.o2_kg + p.air.co2_kg + p.air.inert_kg + p.air.smoke_kg;
@@ -204,7 +205,7 @@ pub fn step_atmosphere_dynamics(
                 }
 
                 // Cloud droplets precipitate when cloud liquid water exceeds autoconversion threshold.
-                let cloud_thresh = p.area_m2 * 0.25;
+                let cloud_thresh = p.area_m2 * 1.2;
                 if p.air.cloud_water_kg > cloud_thresh {
                     let precip = (p.air.cloud_water_kg - cloud_thresh) * precip_frac;
                     p.air.cloud_water_kg -= precip;
@@ -215,7 +216,10 @@ pub fn step_atmosphere_dynamics(
                         p.heat_j += precip * latent_f;
                         p.air.snow_mm_hr += mm_hr;
                     } else {
-                        p.ground.standing_water_kg += precip;
+                        let soil_cap = p.area_m2 * crate::patch::SOIL_WATER_CAPACITY_KG_M2;
+                        let soak = precip.min((soil_cap - p.ground.soil_water_kg).max(0.0));
+                        p.ground.soil_water_kg += soak;
+                        p.ground.standing_water_kg += precip - soak;
                         p.air.rain_mm_hr += mm_hr;
                     }
                 }

@@ -53,9 +53,13 @@ impl SummarizedSettlement {
             && self.goods.iter().all(AssemblyInstance::is_valid)
     }
 
-    /// Distinct rules held by the living, by rule id and holder.
+    /// Distinct learned active-inference world-model links held by the living.
     pub fn rule_count(&self) -> usize {
-        self.people.iter().filter(|h| h.alive).map(|h| h.mind.rule_bank.active_count()).sum()
+        self.people
+            .iter()
+            .filter(|h| h.alive)
+            .map(|h| h.mind.world_model.active_learned_links())
+            .sum()
     }
 
     pub fn add_to_inventory(&self, inv: &mut Inventory) {

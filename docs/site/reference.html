@@ -61,10 +61,10 @@
         <li><a href="#ref-battery-voltage">Rx Rules (Battery/Refining/Diode)</a></li>
         <li><a href="#ref-assembly-instance">PhysicalPart &amp; AssemblyInstance</a></li>
         <li><a href="#ref-evaluate-cut">Tool &amp; Enclosure Math</a></li>
-        <li><a href="#ref-behavior-cache">BehaviorCache &amp; PhysicalMark</a></li>
-        <li><a href="#ref-fine-region">Sky, FineRegion &amp; Decay</a></li>
-        <li><a href="#ref-ecology-state">EcologyState</a></li>
-        <li><a href="#ref-agent-mind">ObsVec, RuleBank, Lexicon &amp; Social</a></li>
+        <li><a href="#ref-behavior-cache">BehaviorCache &amp; SurfaceMarkGrid</a></li>
+        <li><a href="#ref-fine-region">Sky, FineRegion &amp; 6-Strata World</a></li>
+        <li><a href="#ref-ecology-state">Continuous Genomes &amp; Anatomy</a></li>
+        <li><a href="#ref-agent-mind">ObsVec, Active Inference &amp; CPC</a></li>
         <li><a href="#ref-simulation">Simulation, SaveFile &amp; Settlements</a></li>
         <li><a href="#ref-sim-controller">SimController &amp; ObserverCommand</a></li>
       </ul>
@@ -304,10 +304,10 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-behavior-cache">
         <div class="ref-entry-header">
-          <h3 id="ref-physical-mark">BehaviorCache &amp; PhysicalMark (soc-objects)</h3>
+          <h3 id="ref-physical-mark">BehaviorCache &amp; SurfaceMarkGrid (soc-objects)</h3>
           <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
         </div>
-        <p><code>BehaviorCache</code> stores <code>ContinuousMap</code>, <code>LookupTable</code>, or <code>ChannelModel</code> input-output maps and invalidates on thermal, fatigue, or structural disturbance. <code>PhysicalMark</code> stores serialized rule records on physical media.</p>
+        <p><code>BehaviorCache</code> is a solver-internal memoization over unchanged linear/digital sub-islands invalidated immediately on thermal, fatigue, or structural disturbance. <code>SurfaceMarkGrid</code> stores physical <code>16×16</code> micro-grooves and mineral pigment strokes weathered by rain and abrasion with zero serialized brain structs.</p>
       </article>
 
       <article class="ref-entry" id="ref-fine-region">
@@ -328,10 +328,10 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-agent-mind">
         <div class="ref-entry-header">
-          <h3 id="ref-obs-vec">ObsVec, SenseProfile, RuleBank, Lexicon &amp; SocialMemory (soc-mind)</h3>
+          <h3 id="ref-obs-vec">ObsVec, SenseProfile, Active Inference &amp; CPC (soc-mind)</h3>
           <a class="ref-concept-link" href="learn.html#learn-minds">Concept: Masked Minds &amp; Language</a>
         </div>
-        <p id="ref-sense-profile">Complete numeric cognition with <span id="ref-rule-bank">256-slot <code>RuleBank</code></span>, <span id="ref-causal-rule"><code>CausalRule</code></span> surprise splitting, 4-step backward planning and skill bundling, <span id="ref-lexicon">emergent <code>Lexicon</code></span>, and <span id="ref-social-memory">64-slot <code>SocialMemory</code></span>. Audited for zero leaked knowledge by <code>RuleBank::audit_no_leak</code>.</p>
+        <p id="ref-sense-profile">Two-timescale homeostatic Active-Inference cognition with <span id="ref-rule-bank"><code>FastHabitNet</code> (<code>int8×int8→int32</code>)</span>, event-driven <span id="ref-causal-rule"><code>LatentWorldModel</code></span> Expected Free Energy planning over 10 pure <code>MotorPrimitive</code>s, <span id="ref-lexicon">decentralized <code>CpcCodec</code></span> vocal/glyph grounding, and <span id="ref-social-memory"><code>PeerFamiliarity</code></span>. Audited for zero leaked knowledge by <code>AgentMind::audit_no_leak</code>.</p>
       </article>
 
       <article class="ref-entry" id="ref-simulation">
@@ -339,7 +339,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
           <h3 id="ref-save-file">Simulation, SaveFile &amp; SummarizedSettlement (soc-sim)</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
-        <p id="ref-summarized-settlement"><code>Simulation</code> runs the strict 7-stage Master Tick DAG across 6 domain operator modules. <code>SaveFile</code> serializes versioned binary checkpoints (save schema 2) and forks with BLAKE3 hashes; loading a save from another schema version fails with a message naming both versions. <code>Simulation::summarize_group</code> moves people and the goods they hold or that lie within 10 m into a <code>SummarizedSettlement</code>, which steps their bodies with the same metabolism, digestion, water and heat laws as the full simulation at a coarse cadence; <code>expand_settlement</code> puts them back. Mass, energy, people and learned rules are conserved across both moves.</p>
+        <p id="ref-summarized-settlement"><code>Simulation</code> runs the strict 7-stage Master Tick DAG executing all 10 irreducible <code>MotorPrimitive</code>s with exact <code>i128</code> microgram/microjoule delta conservation ledgers and incremental dirty-chunk BLAKE3 hashing. <code>SaveFile</code> serializes versioned binary checkpoints (save schema 6) and forks with BLAKE3 hashes; loading a save from another schema version fails with a message naming both versions. <code>Simulation::summarize_group</code> moves people and the goods they hold or that lie within 10 m into a <code>SummarizedSettlement</code>, which steps their bodies with the same conserving laws at a coarse cadence; <code>expand_settlement</code> restores them bit-identically.</p>
       </article>
 
       <article class="ref-entry" id="ref-sim-controller">

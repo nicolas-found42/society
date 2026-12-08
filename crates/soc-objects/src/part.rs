@@ -7,7 +7,7 @@
 
 use crate::cache::BehaviorCache;
 use crate::cavity::CavityState;
-use crate::marks::PhysicalMark;
+use crate::marks::SurfaceMarkGrid;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use soc_core::{AgentId, AssemblyId, CanonicalHasher, Inventory, NUM_ELEMENTS, PartId, SkinZone, WorldPos};
@@ -933,7 +933,8 @@ pub struct AssemblyInstance {
     pub grip_point_m: [f32; 3],
     pub creator_id: Option<AgentId>,
     pub created_tick: u64,
-    pub marks: Vec<PhysicalMark>,
+    /// Pure physical 16×16 surface-mark grid (incised grooves & mineral pigment; ZERO bincode structs!).
+    pub surface_marks: Option<Box<SurfaceMarkGrid>>,
     /// Geometrically derived 3D cavity/enclosure state (flood-fill / hollow shell; replaces `EnclosureMetrics`).
     pub cavity: Option<CavityState>,
     /// Pure internal solver memoization over unchanged linear/digital sub-islands (no leaked names).
@@ -973,7 +974,7 @@ impl AssemblyInstance {
             grip_point_m: [0.0, 0.0, 0.0],
             creator_id,
             created_tick,
-            marks: Vec::new(),
+            surface_marks: None,
             cavity: None,
             cache: None,
             holder: None,
@@ -1117,9 +1118,11 @@ impl AssemblyInstance {
         }
         hasher.write_u64(self.creator_id.map_or(0, AgentId::raw));
         hasher.write_u64(self.created_tick);
-        hasher.write_u32(self.marks.len() as u32);
-        for m in &self.marks {
+        if let Some(m) = &self.surface_marks {
+            hasher.write_u8(1);
             m.hash_into(hasher);
+        } else {
+            hasher.write_u8(0);
         }
         if let Some(cav) = &self.cavity {
             hasher.write_u8(1);
@@ -1184,7 +1187,7 @@ pub fn describe_assembly(assembly: &AssemblyInstance, _table: &MaterialTable) ->
     if assembly.parts.len() > 1 {
         shape_desc.push("joined");
     }
-    if !assembly.marks.is_empty() {
+    if assembly.surface_marks.as_ref().is_some_and(|m| m.has_visible_marks()) {
         shape_desc.push("marked");
     }
     if shape_desc.is_empty() {
