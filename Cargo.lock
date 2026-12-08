@@ -3137,6 +3137,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "th-core",
+ "th-materials",
  "th-world",
 ]
 
@@ -3177,6 +3178,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "smallvec",
  "th-core",
  "th-ecology",
  "th-materials",

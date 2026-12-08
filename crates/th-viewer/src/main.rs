@@ -399,7 +399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Simulation::new(ScenarioConfig::from_toml(&src)?)?
     } else {
         let cfg = ScenarioConfig {
-            seed: args.seed,
+            seed: th_core::SeedSpec::Fixed(args.seed),
             ..Default::default()
         };
         Simulation::new(cfg)?

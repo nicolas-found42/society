@@ -5,3 +5,4 @@ repro_*.bin
 telemetry_out/
 *.png
 !docs/**/*.png
+!/crates/th-viewer/reference/*.png

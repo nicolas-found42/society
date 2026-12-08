@@ -86,19 +86,19 @@ decay_rate_scale = 1.0</code></pre>
   --days 365 \
   --telemetry-jsonl out_seed1.jsonl</code></pre>
       <p>
-        The runner writes both <code>out_seed1.jsonl</code> (human-readable daily <a href="reference.html#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> index) and <code>out_seed1.cols.bin</code> (compact binary column archive).
+        The runner writes both <code>out_seed1.jsonl</code> (a <code>{"telemetry_schema_version":1}</code> header line, then one daily <a href="reference.html#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> per line) and <code>out_seed1.cols.bin</code> (the same samples in compact binary, prefixed with the schema version). Readers reject files written under another schema version with a clear error.
       </p>
 
       <h2 id="guide-sweeps">Run Long-Horizon Sweeps and Diagnose Stalls with Fork-Replay</h2>
       <p>
-        Use <a href="reference.html#ref-cli-sweep"><code>twelve-humans-cli sweep</code></a> to run dozens of independent seeds in parallel across CPU cores and measure emergent capability rates across Milestones 1–7 (see <a href="learn.html#learn-simulation">7-Stage Tick &amp; Invariants</a>).
+        Use <a href="reference.html#ref-cli-sweep"><code>twelve-humans-cli sweep</code></a> to run dozens of independent seeds in parallel across CPU cores and measure progress toward the milestone criteria (see <a href="learn.html#learn-simulation">7-Stage Tick &amp; Invariants</a>).
       </p>
       <pre><code># 30 bare-hands seeds over 22 simulated years (8,030 days)
 ./target/release/twelve-humans-cli sweep \
   --seeds 30 \
   --days 8030 \
   --grid-size 32 \
-  --with-distant-settlement</code></pre>
+  --require-v1</code></pre>
       <p>
         When a run stalls or hits an interesting plateau, save a checkpoint just before the stall with <a href="reference.html#ref-cli-run"><code>--save-out</code></a> and compare universal constants using <a href="reference.html#ref-cli-fork-replay"><code>twelve-humans-cli fork-replay</code></a>:
       </p>

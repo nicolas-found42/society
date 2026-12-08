@@ -43,6 +43,8 @@ pub enum ActionOp {
     ShareFood = 29,
     TeachNearby = 30,
     BundledSkill = 31,
+    SeekComfort = 32,
+    SeekCompany = 33,
 }
 
 impl ActionOp {
@@ -113,6 +115,8 @@ impl ActionOp {
             29 => Some(Self::ShareFood),
             30 => Some(Self::TeachNearby),
             31 => Some(Self::BundledSkill),
+            32 => Some(Self::SeekComfort),
+            33 => Some(Self::SeekCompany),
             _ => None,
         }
     }
@@ -167,7 +171,11 @@ impl PropInterval {
 pub struct OutcomeVec {
     pub sharpness_gain: f32,
     pub heat_gain_k: f32,
+    /// Food energy taken in (MJ).
     pub food_or_water_gain: f32,
+    /// Water drunk (kg).
+    #[serde(default)]
+    pub water_gain: f32,
     pub shelter_gain: f32,
     pub voltage_gain_v: f32,
     pub signal_gain: f32,
@@ -183,13 +191,15 @@ impl OutcomeVec {
         let d4 = self.voltage_gain_v - other.voltage_gain_v;
         let d5 = self.signal_gain - other.signal_gain;
         let d6 = self.pain_incurred - other.pain_incurred;
-        (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6) / 7.0
+        let d7 = self.water_gain - other.water_gain;
+        (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7) / 8.0
     }
 
     pub fn utility_magnitude(&self) -> f32 {
         self.sharpness_gain.max(0.0)
             + (self.heat_gain_k.max(0.0) / 400.0)
             + self.food_or_water_gain.max(0.0)
+            + self.water_gain.max(0.0)
             + self.shelter_gain.max(0.0)
             + self.voltage_gain_v.max(0.0)
             + self.signal_gain.max(0.0)
@@ -203,6 +213,58 @@ impl OutcomeVec {
         hasher.write_f32(self.voltage_gain_v);
         hasher.write_f32(self.signal_gain);
         hasher.write_f32(self.pain_incurred);
+        hasher.write_f32(self.water_gain);
+    }
+
+    /// The component of this outcome that serves `goal`.
+    pub fn component(&self, goal: Goal) -> f32 {
+        match goal {
+            Goal::Sharpness => self.sharpness_gain,
+            Goal::Heat => self.heat_gain_k / 400.0,
+            Goal::Food => self.food_or_water_gain,
+            Goal::Water => self.water_gain,
+            Goal::Shelter => self.shelter_gain,
+            Goal::Voltage => self.voltage_gain_v,
+            Goal::Signal => self.signal_gain,
+        }
+    }
+}
+
+/// A result a person can want: one component of [`OutcomeVec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Goal {
+    Sharpness = 0,
+    Heat = 1,
+    Food = 2,
+    Water = 3,
+    Shelter = 4,
+    Voltage = 5,
+    Signal = 6,
+}
+
+impl Goal {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Sharpness),
+            1 => Some(Self::Heat),
+            2 => Some(Self::Food),
+            3 => Some(Self::Water),
+            4 => Some(Self::Shelter),
+            5 => Some(Self::Voltage),
+            6 => Some(Self::Signal),
+            _ => None,
+        }
+    }
+
+    /// The goal that raises control axis `axis` ([T, P, vent, dT/dt, V_ext, I_uv]), if any result
+    /// a person can bring about moves it.
+    pub const fn for_axis(axis: usize) -> Option<Self> {
+        match axis {
+            0 => Some(Self::Heat),
+            4 => Some(Self::Voltage),
+            _ => None,
+        }
     }
 }
 
@@ -254,8 +316,13 @@ impl CausalRule {
     pub fn learning_progress(&self, beta_novel: f32) -> f32 {
         let lp = (self.mse_prev - self.mse_curr).max(0.0);
         let novel = if self.samples < 3 { beta_novel } else { 0.0 };
-        let noise_penalty = if self.stagnant_trials >= 10 { 0.05 } else { 1.0 };
-        (lp + novel) * noise_penalty * self.risk_discount
+        (lp + novel) * self.noise_penalty()
+    }
+
+    /// A rule whose error has stopped falling for 10 trials is penalized, so people walk away
+    /// from randomness (mind_spec.md, guardrails).
+    pub fn noise_penalty(&self) -> f32 {
+        if self.stagnant_trials >= 10 { 0.05 } else { 1.0 }
     }
 
     pub fn max_gradient(&self) -> (usize, f32) {
@@ -340,6 +407,9 @@ pub struct BundledSkill {
     pub steps: [u8; 4],
     pub step_count: u8,
     pub success_count: u16,
+    /// The [`Goal`] the bundled plan achieves.
+    #[serde(default)]
+    pub goal: u8,
 }
 
 impl BundledSkill {
@@ -348,6 +418,7 @@ impl BundledSkill {
         hasher.write_bytes(&self.steps);
         hasher.write_u8(self.step_count);
         hasher.write_u16(self.success_count);
+        hasher.write_u8(self.goal);
     }
 }
 
@@ -392,11 +463,14 @@ impl RuleBank {
         action: ActionOp,
         obs_a: &ObsVec,
         env_vals: [f32; 6],
-        actual: OutcomeVec,
+        mut actual: OutcomeVec,
         tick: u32,
         senses: &SenseProfile,
     ) {
         const SURPRISE_ERR_THRESHOLD: f32 = 0.25;
+        if !senses.can_observe_axis(4) {
+            actual.voltage_gain_v = 0.0;
+        }
 
         // Look for an existing matching rule.
         let matched_idx = self.rules.iter().position(|r| {
@@ -439,6 +513,7 @@ impl RuleBank {
                 r.delta_pred.voltage_gain_v += alpha * (actual.voltage_gain_v - r.delta_pred.voltage_gain_v);
                 r.delta_pred.signal_gain += alpha * (actual.signal_gain - r.delta_pred.signal_gain);
                 r.delta_pred.pain_incurred += alpha * (actual.pain_incurred - r.delta_pred.pain_incurred);
+                r.delta_pred.water_gain += alpha * (actual.water_gain - r.delta_pred.water_gain);
 
                 for i in 0..10 {
                     if senses.precision[i] == 0.0 {
@@ -457,6 +532,9 @@ impl RuleBank {
                 // Update control axis bounds & gradient hints.
                 let out_mag = actual.utility_magnitude();
                 for (ax, &env_v) in env_vals.iter().enumerate() {
+                    if !senses.can_observe_axis(ax) {
+                        continue;
+                    }
                     let prev_mid = r.env[ax].midpoint();
                     if r.env[ax].active {
                         let dx = env_v - prev_mid;
@@ -472,6 +550,10 @@ impl RuleBank {
                 }
             } else {
                 // ON SURPRISE: find dimension d* furthest from past successes, narrow old rule, spawn sibling!
+                // A surprise is a failure to predict: it counts toward giving up on noise.
+                let r = &mut self.rules[idx];
+                r.stagnant_trials = r.stagnant_trials.saturating_add(1);
+                r.last_used_tick = tick;
                 let mut d_star = 0usize;
                 let mut best_z = -1.0f32;
                 for i in 0..10 {
@@ -521,7 +603,9 @@ impl RuleBank {
         }
         let mut env = [PropInterval::inactive(); 6];
         for ax in 0..6 {
-            env[ax] = PropInterval::around(env_vals[ax], 0.1 * env_vals[ax].abs().max(1.0));
+            if senses.can_observe_axis(ax) {
+                env[ax] = PropInterval::around(env_vals[ax], 0.1 * env_vals[ax].abs().max(1.0));
+            }
         }
         let id = self.next_rule_id;
         self.next_rule_id = self.next_rule_id.wrapping_add(1).max(1);
@@ -533,7 +617,8 @@ impl RuleBank {
             env,
             action,
             delta_pred: actual,
-            mse_prev: 0.8,
+            // No progress has been measured yet: the novelty bonus alone carries a new rule.
+            mse_prev: 0.3,
             mse_curr: 0.3,
             samples: 1,
             last_used_tick: tick,
@@ -553,6 +638,15 @@ impl RuleBank {
                 src.pre_b[i] = PropInterval::inactive();
             }
         }
+        for ax in 3..6 {
+            if !senses.can_observe_axis(ax) {
+                src.env[ax] = PropInterval::inactive();
+                src.grad_hint[ax] = 0.0;
+            }
+        }
+        if !senses.can_observe_axis(4) {
+            src.delta_pred.voltage_gain_v = 0.0;
+        }
         // Avoid duplicating an identical fingerprint.
         let fp = src.fingerprint();
         if self.rules.iter().any(|r| r.occupied && r.fingerprint() == fp) {
@@ -567,8 +661,9 @@ impl RuleBank {
         self.rules[slot] = src;
     }
 
-    /// Record a multi-step plan success; after 5 successes collapse into a bundled skill (mind_spec.md).
-    pub fn register_plan_success(&mut self, plan: &[ActionOp]) {
+    /// Record that a multi-step plan reached its goal; after 5 successes it collapses into one
+    /// bundled skill (mind_spec.md).
+    pub fn register_plan_success(&mut self, plan: &[ActionOp], goal: Goal) {
         if plan.len() < 2 || plan.len() > 4 {
             return;
         }
@@ -577,7 +672,7 @@ impl RuleBank {
             steps[i] = op as u8;
         }
         let len = plan.len() as u8;
-        if let Some(s) = self.skills.iter_mut().find(|s| s.step_count == len && s.steps == steps) {
+        if let Some(s) = self.skills.iter_mut().find(|s| s.step_count == len && s.steps == steps && s.goal == goal as u8) {
             s.success_count = s.success_count.saturating_add(1);
             if s.success_count >= 5 {
                 s.active = true;
@@ -590,8 +685,21 @@ impl RuleBank {
                 steps,
                 step_count: len,
                 success_count: 1,
+                goal: goal as u8,
             };
         }
+    }
+
+    /// How many trials of `op` this person has learned from, across all rules.
+    pub fn samples_of(&self, op: ActionOp) -> u32 {
+        self.rules.iter().filter(|r| r.occupied && r.action == op).map(|r| u32::from(r.samples)).sum()
+    }
+
+    /// The rule that would predict the result of `op` on a thing perceived as `obs_a`.
+    pub fn matching(&self, op: ActionOp, obs_a: &ObsVec, senses: &SenseProfile) -> Option<&CausalRule> {
+        self.rules.iter().find(|r| {
+            r.occupied && r.action == op && (0..10).all(|i| senses.precision[i] == 0.0 || r.pre_a[i].contains(obs_a.channels[i].value))
+        })
     }
 
     fn find_or_evict_slot(&self) -> usize {
@@ -622,6 +730,11 @@ impl RuleBank {
                 if senses.precision[i] == 0.0 && (r.pre_a[i].active || r.pre_b[i].active) {
                     return false;
                 }
+            }
+            if (3..6).any(|axis| !senses.can_observe_axis(axis) && (r.env[axis].active || r.grad_hint[axis] != 0.0))
+                || (!senses.can_observe_axis(4) && r.delta_pred.voltage_gain_v != 0.0)
+            {
+                return false;
             }
         }
         true

@@ -1,3 +1,4 @@
+pub mod chem;
 pub mod condition_rates;
 pub mod mix;
 pub mod rules;

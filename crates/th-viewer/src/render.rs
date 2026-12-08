@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn offscreen_render_is_deterministic_across_overlays() {
         let cfg = ScenarioConfig {
-            seed: 11,
+            seed: th_core::SeedSpec::Fixed(11),
             fine_grid_size: 16,
             ..Default::default()
         };
@@ -223,5 +223,38 @@ mod tests {
         let img_b = render_offscreen_png(&sim, OverlayMode::Terrain, 0, 8);
         assert_eq!(img_a.as_raw(), img_b.as_raw());
         assert_eq!(img_a.dimensions(), (128, 128));
+    }
+
+    /// PRD 11.1 check 7: the 2D view is drawn off-screen and compared against saved reference
+    /// frames. Run with `TH_BLESS=1` to rewrite the references after an intended change.
+    #[test]
+    fn offscreen_frames_match_saved_reference_frames() {
+        let cfg = ScenarioConfig {
+            seed: th_core::SeedSpec::Fixed(11),
+            fine_grid_size: 16,
+            ..Default::default()
+        };
+        let mut sim = Simulation::new(cfg).unwrap();
+        sim.set_threads(1);
+        for _ in 0..10 {
+            sim.step();
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("reference");
+        let bless = std::env::var_os("TH_BLESS").is_some();
+        for overlay in OverlayMode::ALL {
+            let img = render_offscreen_png(&sim, overlay, 0, 8);
+            let path = dir.join(format!("seed11_step10_{overlay:?}.png").to_lowercase());
+            if bless {
+                std::fs::create_dir_all(&dir).unwrap();
+                img.save(&path).unwrap();
+                continue;
+            }
+            let reference = image::open(&path)
+                .unwrap_or_else(|e| panic!("missing reference frame {} ({e}); run with TH_BLESS=1", path.display()))
+                .to_rgb8();
+            assert_eq!(reference.dimensions(), img.dimensions(), "{overlay:?} frame size changed");
+            let differing = reference.as_raw().iter().zip(img.as_raw()).filter(|(a, b)| a != b).count();
+            assert_eq!(differing, 0, "{overlay:?} frame differs from {} in {differing} bytes", path.display());
+        }
     }
 }

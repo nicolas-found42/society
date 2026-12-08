@@ -6,7 +6,7 @@ pub mod tool_math;
 pub use cache::{BehaviorCache, BehaviorCacheKind, CacheStatus};
 pub use marks::{MarkKind, PhysicalMark};
 pub use part::{
-    AssemblyInstance, EnclosureMetrics, PartGeometry, PhysicalJoint, PhysicalPart,
+    AssemblyInstance, EnclosureMetrics, PartGeometry, PartSlice, PhysicalJoint, PhysicalPart, StoragePlacement,
     describe_assembly,
 };
 pub use tool_math::{

@@ -1,6 +1,58 @@
 use serde::{Deserialize, Serialize};
 use th_core::{AgentId, AssemblyId, CanonicalHasher};
 
+/// Layout version of telemetry files (PRD 10: telemetry carries a schema version).
+pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TelemetryError {
+    #[error("unsupported telemetry schema version {found} (expected {TELEMETRY_SCHEMA_VERSION})")]
+    UnsupportedSchema { found: u32 },
+    #[error("telemetry decoding error: {0}")]
+    Decode(String),
+}
+
+/// JSONL telemetry: a header line with the schema version, then one sample per line.
+pub fn telemetry_to_jsonl(samples: &[WorldEnvelopeSample]) -> String {
+    let mut out = format!("{{\"telemetry_schema_version\":{TELEMETRY_SCHEMA_VERSION}}}\n");
+    for s in samples {
+        if let Ok(line) = serde_json::to_string(s) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Read JSONL telemetry written by [`telemetry_to_jsonl`].
+pub fn telemetry_from_jsonl(text: &str) -> Result<Vec<WorldEnvelopeSample>, TelemetryError> {
+    #[derive(Deserialize)]
+    struct Header {
+        telemetry_schema_version: u32,
+    }
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header: Header = serde_json::from_str(lines.next().unwrap_or("{}")).map_err(|e| TelemetryError::Decode(e.to_string()))?;
+    if header.telemetry_schema_version != TELEMETRY_SCHEMA_VERSION {
+        return Err(TelemetryError::UnsupportedSchema { found: header.telemetry_schema_version });
+    }
+    lines.map(|l| serde_json::from_str(l).map_err(|e| TelemetryError::Decode(e.to_string()))).collect()
+}
+
+/// Binary column file: the schema version, then the samples.
+pub fn telemetry_to_bin(samples: &[WorldEnvelopeSample]) -> Vec<u8> {
+    bincode::serialize(&(TELEMETRY_SCHEMA_VERSION, samples)).unwrap_or_default()
+}
+
+/// Read a binary file written by [`telemetry_to_bin`]; the version is checked first.
+pub fn telemetry_from_bin(bytes: &[u8]) -> Result<Vec<WorldEnvelopeSample>, TelemetryError> {
+    let version: u32 = bincode::deserialize(bytes).map_err(|e| TelemetryError::Decode(e.to_string()))?;
+    if version != TELEMETRY_SCHEMA_VERSION {
+        return Err(TelemetryError::UnsupportedSchema { found: version });
+    }
+    let (_, samples): (u32, Vec<WorldEnvelopeSample>) = bincode::deserialize(bytes).map_err(|e| TelemetryError::Decode(e.to_string()))?;
+    Ok(samples)
+}
+
 /// Exact telemetry sample from test_spec.md (all 6 capability axes).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldEnvelopeSample {
@@ -265,4 +317,28 @@ pub struct CausalEvent {
     pub subject_agent: Option<AgentId>,
     pub subject_assembly: Option<AssemblyId>,
     pub summary: String,
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use crate::Simulation;
+    use th_core::{ScenarioConfig, SeedSpec};
+
+    #[test]
+    fn telemetry_files_round_trip_and_reject_other_versions() {
+        let mut sim = Simulation::new(ScenarioConfig { seed: SeedSpec::Fixed(3), fine_grid_size: 16, ..Default::default() }).unwrap();
+        for _ in 0..30 {
+            sim.step();
+        }
+        let samples = vec![sim.build_telemetry_sample(), sim.build_telemetry_sample()];
+        assert_eq!(telemetry_from_jsonl(&telemetry_to_jsonl(&samples)).unwrap(), samples);
+        assert_eq!(telemetry_from_bin(&telemetry_to_bin(&samples)).unwrap(), samples);
+
+        let old_jsonl = "{\"telemetry_schema_version\":0}\n";
+        assert!(matches!(telemetry_from_jsonl(old_jsonl), Err(TelemetryError::UnsupportedSchema { found: 0 })));
+        let old_bin = bincode::serialize(&(0u32, Vec::<u8>::new())).unwrap();
+        let err = telemetry_from_bin(&old_bin).unwrap_err();
+        assert!(err.to_string().contains("unsupported telemetry schema version 0"));
+    }
 }

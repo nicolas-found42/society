@@ -50,6 +50,7 @@ pub struct BehaviorCache {
 }
 
 impl BehaviorCache {
+    pub const STABLE_OBSERVATIONS: u32 = 10;
     pub fn new(
         functional_tag: String,
         kind: BehaviorCacheKind,
@@ -61,10 +62,17 @@ impl BehaviorCache {
             functional_tag,
             kind,
             status: CacheStatus::Active,
-            stable_steps: 10,
+            stable_steps: Self::STABLE_OBSERVATIONS,
             baseline_temp_k,
             baseline_fatigue,
             baseline_part_count,
+        }
+    }
+
+    pub fn observe_stable_behavior(&mut self) {
+        self.stable_steps = self.stable_steps.saturating_add(1);
+        if self.status == CacheStatus::Uncached && self.stable_steps >= Self::STABLE_OBSERVATIONS {
+            self.status = CacheStatus::Active;
         }
     }
 
@@ -82,7 +90,7 @@ impl BehaviorCache {
             self.status = CacheStatus::Invalidated;
             false
         } else {
-            self.status == CacheStatus::Active
+            self.status != CacheStatus::Invalidated
         }
     }
 
