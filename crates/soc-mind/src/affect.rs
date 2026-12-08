@@ -13,6 +13,10 @@ pub struct AffectMemory {
 }
 
 impl AffectMemory {
+    pub fn witness_conflict(&mut self, intensity: f32) {
+        self.arousal = (self.arousal + intensity.clamp(0.0, 1.0)).min(1.0);
+    }
+
     pub fn witness_loss(&mut self, familiarity: f32) {
         self.episode = (self.episode + 0.25 + 0.5 * familiarity.clamp(0.0, 1.0)).min(1.0);
         self.caution = (self.caution + self.episode * 0.25).min(1.0);

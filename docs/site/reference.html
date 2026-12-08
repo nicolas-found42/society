@@ -104,6 +104,7 @@
             <tr><td><code>--threads &lt;USIZE&gt;</code></td><td>usize</td><td><code>1</code></td><td>Rayon worker threads for Stage 4 mind thinking.</td></tr>
             <tr><td><code>--save-out &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write final binary <a href="#ref-save-file"><code>SaveFile</code></a> checkpoint.</td></tr>
             <tr><td><code>--telemetry-jsonl &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write daily <a href="#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> JSONL (versioned header line) and a companion versioned <code>.cols.bin</code> file.</td></tr>
+            <tr><td><code>--chronicle</code></td><td>bool</td><td><code>false</code></td><td>Print recent simulation events in order, including households, exchanges, and agreements between bands.</td></tr>
             <tr><td><code>--stop-on-stall</code></td><td>bool</td><td><code>false</code></td><td>Halt early when <a href="#ref-stall-detector"><code>StallDetector</code></a> flags a stall.</td></tr>
           </tbody>
         </table>

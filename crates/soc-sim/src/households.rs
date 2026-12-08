@@ -39,7 +39,9 @@ pub(crate) fn update(sim: &mut Simulation) {
             let nearest = sim
                 .humans
                 .iter()
-                .filter(|o| o.alive && o.is_adult() && h.band_id == o.band_id)
+                .filter(|o| {
+                    o.alive && o.is_adult() && h.band_id == o.band_id && h.pos.layer == o.pos.layer
+                })
                 .filter_map(|o| {
                     let d = h.pos.distance_2d_m(o.pos);
                     (d <= 30.0).then_some((d, o.id))
@@ -73,6 +75,7 @@ pub(crate) fn update(sim: &mut Simulation) {
                     (peer.band_id != h.band_id
                         && counts.get(&peer.band_id)?.living >= 6
                         && t.familiarity_0_1 > 0.15
+                        && peer.pos.layer == h.pos.layer
                         && peer.pos.distance_2d_m(h.pos) < 15.0)
                         .then_some((peer.band_id, peer.id))
                 })
@@ -109,6 +112,7 @@ pub(crate) fn update(sim: &mut Simulation) {
                 (j != i
                     && other.is_adult()
                     && !family_alive(other.bond)
+                    && other.pos.layer == h.pos.layer
                     && other.pos.distance_2d_m(h.pos) < 5.0
                     && other
                         .mind
@@ -149,7 +153,11 @@ pub(crate) fn mark_resting_place(
         .humans
         .iter()
         .enumerate()
-        .filter(|(_, h)| h.alive && h.pos.distance_2d_m(pos) <= crate::engine::REACH_M)
+        .filter(|(_, h)| {
+            h.alive
+                && h.pos.layer == pos.layer
+                && h.pos.distance_2d_m(pos) <= crate::engine::REACH_M
+        })
         .filter(|(_, h)| {
             h.mind
                 .peers
@@ -188,6 +196,47 @@ pub(crate) fn mark_resting_place(
 mod tests {
     use super::*;
     use soc_core::{ScenarioConfig, SeedSpec, WorldPos};
+
+    #[test]
+    fn a_displaced_person_joins_a_familiar_host_and_a_witness_sets_down_a_real_marker() {
+        let mut s = Simulation::new(ScenarioConfig {
+            seed: SeedSpec::Fixed(9),
+            fine_grid_size: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        let pos = WorldPos::new(30.0, 30.0, 0);
+        for h in &mut s.humans {
+            h.pos = pos;
+        }
+        s.humans[0].band_id = 8;
+        let host = s.humans[1].id;
+        let migrant = s.humans[0].id;
+        s.humans[0].mind.peers.touch(host, 0.0, 0.8);
+        s.humans[0].pos.x_m += 80.0;
+        update(&mut s);
+        assert_eq!(s.humans[0].band_id, 8);
+        s.humans[0].pos = pos;
+        update(&mut s);
+        assert_eq!(s.humans[0].band_id, s.humans[1].band_id);
+        let stone = soc_objects::PhysicalPart::from_matter(
+            soc_core::PartId(999),
+            soc_matter::archetype_sample(4, 1.0, 293.0),
+            0.0,
+            soc_objects::PartGeometry::from_box_and_edge(0.2, 0.1, 0.1, 1.0, 100.0, 0.9),
+        );
+        let i = s.spawn_assembly(stone, pos, None, Some(migrant));
+        s.humans[1].alive = false;
+        let table = soc_matter::MaterialTable::builtin().unwrap();
+        mark_resting_place(&mut s, host, pos, table);
+        assert_eq!(s.assemblies[i].holder, None);
+        assert!(
+            s.causal_log
+                .iter()
+                .any(|e| e.subject_assembly == Some(s.assemblies[i].instance_id)
+                    && e.summary.contains("resting place"))
+        );
+    }
 
     #[test]
     fn repeated_contact_forms_reciprocal_bonds_and_an_orphan_keeps_their_ancestry() {

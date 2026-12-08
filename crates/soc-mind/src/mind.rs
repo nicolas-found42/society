@@ -721,8 +721,12 @@ impl AgentMind {
         // 5. TransferMatter: scoop water into vessel, stack parts into shelter/hearth, plant seed, share food.
         let (tx_src, tx_dst, tx_aff, tx_ok) = if f.surface_water_underfoot && f.held_count >= 1 && !f.holding_liquid {
             (MatterEndpoint::SurfaceWater, MatterEndpoint::LeftHand, 0.45 * i.hydration_deficit + 0.25, true)
+        } else if f.nearest_peer.is_some_and(|p| p.dist_m <= 3.5) && !f.holding_edible && i.energy_deficit > 0.4 {
+            (MatterEndpoint::NearbyPeer, MatterEndpoint::LeftHand, 1.2 * i.energy_deficit, true)
         } else if f.holding_edible && f.nearest_peer.is_some_and(|p| p.dist_m <= 3.5) && i.energy_deficit < 0.10 {
             (MatterEndpoint::LeftHand, MatterEndpoint::NearbyPeer, 0.38 * i.social_affiliation_drive, true)
+        } else if f.holding_liquid && f.dry_ground_with_plants && i.hydration_deficit < 0.10 && i.surplus_margin > 0.25 {
+            (MatterEndpoint::LeftHand, MatterEndpoint::GroundPatch, 0.45 * i.surplus_margin, true)
         } else if f.held_count >= 1 && f.nearest_loose_solid.is_some_and(|l| l.dist_m <= 3.5) {
             (MatterEndpoint::LeftHand, MatterEndpoint::NearbyCavity, 0.34 * i.surplus_margin + 0.35 * i.thermal_cold_error, true)
         } else if f.holding_seed && i.surplus_margin > 0.25 {

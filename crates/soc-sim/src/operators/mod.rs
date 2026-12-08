@@ -191,7 +191,7 @@ pub(crate) fn walk_heading(
         (pos.y_m + f64::from(dir_rad.sin()) * want).clamp(1.0, world_span - 1.0),
         pos.layer,
     );
-    if cur_patch.ground.water_depth_m(cur_patch.area_m2) > 0.1
+    if (cur_patch.ground.water_depth_m(cur_patch.area_m2) > 0.1 || cur_patch.ground.landings > 0)
         && let Some(sailed) = crate::watercraft::travel(sim, idx, to, table)
     {
         return sailed;
@@ -200,17 +200,23 @@ pub(crate) fn walk_heading(
     let deck_load = sim.humans[idx].total_kg() + carried;
     let side = sim.region.patch_size_m;
     let n = usize::from(sim.region.size);
+    let axle_capacity: f64 = sim.held_indices(sim.humans[idx].id).iter().map(|&i| sim.assemblies[i].axle_load_kg()).sum();
+    let guide = if axle_capacity > 0.0 && !wading {
+        sim.nearby_loose_assemblies(pos, side).into_iter()
+            .find_map(|i| sim.assemblies[i].guided_destination(pos, to))
+    } else { None };
+    let to = guide.unwrap_or(to);
     let route = crate::navigation::route(&sim.region, pos, to, &|pi| {
         let center = WorldPos::new((pi % n) as f64 * side + side * 0.5,
             (pi / n) as f64 * side + side * 0.5, pos.layer);
         sim.nearest_loose(center, side * 0.5, |a| a.deck_load_kg(side) >= deck_load).is_some()
     });
+    if guide.is_some() && route.as_slice() != [to] { return 0.0; }
     let (_, distance) = crate::navigation::advance(pos, &route, want);
     if distance < 1e-3 { return 0.0; }
     let cargo = carried;
-    let axle_capacity: f64 = sim.held_indices(sim.humans[idx].id).iter().map(|&i| sim.assemblies[i].axle_load_kg()).sum();
     let rolling = if wading { 0.0 } else { cargo.min(axle_capacity) };
-    let load = sim.humans[idx].total_kg() + cargo - rolling * (0.5 + 0.4 * path_wear);
+    let load = sim.humans[idx].total_kg() + cargo - rolling * if guide.is_some() { 0.95 } else { 0.5 + 0.4 * path_wear };
     let cost = WALK_J_PER_KG_M * terrain_energy_mult * load;
     let got = exert_into_patch(sim, idx, cost * distance, table);
     let (end, step) = crate::navigation::advance(pos, &route, (got / cost).min(distance));

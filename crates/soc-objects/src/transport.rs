@@ -44,6 +44,76 @@ impl AssemblyInstance {
             * f64::from(self.structural_condition_0_1)
     }
 
+    /// Project a cart's motion between two fixed, parallel rails and stop at their common end.
+    pub fn guided_destination(
+        &self,
+        from: soc_core::WorldPos,
+        to: soc_core::WorldPos,
+    ) -> Option<soc_core::WorldPos> {
+        if self.is_carried_or_worn()
+            || self.structural_condition_0_1 < 0.5
+            || self.pos.layer != from.layer
+        {
+            return None;
+        }
+        for joint in &self.joints {
+            if joint.dof != JointDof::Rigid || joint.tightness_0_1 < 0.25 {
+                continue;
+            }
+            let a = &self.parts.get(usize::from(joint.part_a_idx))?.geom;
+            let b = &self.parts.get(usize::from(joint.part_b_idx))?.geom;
+            if [a, b].iter().any(|g| {
+                g.shape != ShapePrimitive::Rod || g.length_m < 1.5 || g.local_axis[2].abs() > 0.1
+            }) {
+                continue;
+            }
+            let ax = f64::from(a.local_axis[0]);
+            let ay = f64::from(a.local_axis[1]);
+            let norm = ax.hypot(ay);
+            if norm < 0.9 {
+                continue;
+            }
+            let (ux, uy) = (ax / norm, ay / norm);
+            let dot = ux * f64::from(b.local_axis[0]) + uy * f64::from(b.local_axis[1]);
+            if dot.abs() < 0.995 {
+                continue;
+            }
+            let (dx, dy) = (
+                f64::from(b.local_offset_m[0] - a.local_offset_m[0]),
+                f64::from(b.local_offset_m[1] - a.local_offset_m[1]),
+            );
+            let gauge = (-uy * dx + ux * dy).abs();
+            if !(0.3..=2.0).contains(&gauge) {
+                continue;
+            }
+            let (x, y) = (
+                from.x_m - self.pos.x_m - f64::from(a.local_offset_m[0]),
+                from.y_m - self.pos.y_m - f64::from(a.local_offset_m[1]),
+            );
+            let center = 0.5 * (-uy * dx + ux * dy);
+            if (-uy * x + ux * y - center).abs() > gauge * 0.5 {
+                continue;
+            }
+            let along = ux * x + uy * y;
+            let offset = ux * dx + uy * dy;
+            let half_a = 0.5 * f64::from(a.length_m);
+            let half_b = 0.5 * f64::from(b.length_m);
+            let lo = (-half_a).max(offset - half_b);
+            let hi = half_a.min(offset + half_b);
+            if along < lo || along > hi {
+                continue;
+            }
+            let target =
+                (along + ux * (to.x_m - from.x_m) + uy * (to.y_m - from.y_m)).clamp(lo, hi);
+            return Some(soc_core::WorldPos::new(
+                from.x_m + (target - along) * ux,
+                from.y_m + (target - along) * uy,
+                from.layer,
+            ));
+        }
+        None
+    }
+
     /// Buoyant reserve below the rim after subtracting the actual assembly and contained liquid.
     pub fn buoyant_payload_kg(&self) -> f64 {
         let displacement: f64 = self
@@ -72,6 +142,38 @@ mod tests {
     use crate::{PartGeometry, PhysicalJoint, PhysicalPart};
     use soc_core::{AssemblyId, PartId, WorldPos};
     use soc_matter::{MatterSample, archetype_sample};
+
+    #[test]
+    fn parallel_grounded_rails_guide_travel_only_between_their_ends() {
+        let make = |id| {
+            PhysicalPart::from_matter(
+                PartId(id),
+                archetype_sample(4, 8.0, 293.0),
+                0.0,
+                PartGeometry::rod(6.0, 0.2, 8.0),
+            )
+        };
+        let mut rails =
+            AssemblyInstance::single_part(AssemblyId(1), WorldPos::default(), make(1), None, 0);
+        rails.parts.push(make(2));
+        rails.parts[1].geom.local_offset_m[1] = 0.7;
+        rails
+            .joints
+            .push(PhysicalJoint::rigid(0, 1, MatterSample::default(), 0.8));
+        let from = WorldPos::new(0.0, 0.4, 0);
+        let to = WorldPos::new(12.0, 5.0, 0);
+        assert_eq!(
+            rails.guided_destination(from, to),
+            Some(WorldPos::new(3.0, 0.4, 0))
+        );
+        assert!(
+            rails
+                .guided_destination(WorldPos::new(0.0, 1.0, 0), to)
+                .is_none()
+        );
+        rails.parts[1].geom.local_axis = [0.0, 1.0, 0.0];
+        assert!(rails.guided_destination(from, to).is_none());
+    }
 
     #[test]
     fn a_short_beam_or_locked_axle_cannot_support_transport() {

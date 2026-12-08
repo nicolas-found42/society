@@ -17,7 +17,7 @@ use super::{
     held_by_mass, make_part, patch_index, pick_up, place_new, rub_pair, walk_heading,
 };
 use crate::body;
-use crate::engine::{REACH_M, Simulation, edible_energy_j};
+use crate::engine::{REACH_M, Simulation};
 use soc_biology::{FloraGenome, evaluate_garment_protection};
 use soc_core::{SkinZone, SplitMix64};
 use soc_matter::{Element, MaterialTable};
@@ -713,7 +713,6 @@ fn exec_transfer_matter(
     table: &MaterialTable,
 ) {
     let idx = ctx.idx;
-    let agent_id = ctx.agent_id;
     let pos = sim.humans[idx].pos;
     let pi = patch_index(sim, pos);
     let held = held_by_mass(sim, idx);
@@ -748,31 +747,8 @@ fn exec_transfer_matter(
     }
 
     // Hand held edible/item to a nearby peer!
-    if matches!(dest, MatterEndpoint::NearbyPeer) {
-        let Some(food_ai) = held
-            .iter()
-            .copied()
-            .find(|&a| sim.assemblies[a].parts.iter().any(|p| edible_energy_j(p, table) > 0.0))
-        else {
-            return;
-        };
-        let mine = sim.humans[idx].tissue_ratio();
-        let kg = sim.assemblies[food_ai].total_mass_kg();
-        let recipient = sim
-            .humans
-            .iter()
-            .enumerate()
-            .filter(|(j, o)| *j != idx && o.alive && o.pos.distance_2d_m(pos) <= REACH_M * 2.5 && o.tissue_ratio() < mine)
-            .min_by(|(_, a), (_, b)| a.tissue_ratio().total_cmp(&b.tissue_ratio()).then(a.id.raw().cmp(&b.id.raw())))
-            .map(|(j, o)| (j, o.id, o.pos));
-        if let Some((j, oid, opos)) = recipient
-            && can_carry(sim, j, kg)
-        {
-            sim.set_holder(food_ai, Some(oid));
-            sim.move_assembly(food_ai, opos);
-            sim.humans[idx].mind.peers.touch(oid, 0.0, 0.14);
-            sim.humans[j].mind.peers.touch(agent_id, 0.0, 0.20);
-        }
+    if dest == MatterEndpoint::NearbyPeer || source == MatterEndpoint::NearbyPeer {
+        crate::civic::exchange(sim, idx, source == MatterEndpoint::NearbyPeer, table);
         return;
     }
 
@@ -825,6 +801,13 @@ fn exec_transfer_matter(
                 5 => [0.0, 0.0, 1.15],
                 _ => [0.0, 0.0, 1.25],
             };
+            let base = &sim.assemblies[dst_ai].parts[0].geom;
+            if n_existing == 1 && base.shape == soc_objects::ShapePrimitive::Rod
+                && moved_part.geom.shape == base.shape && moved_part.geom.length_m >= 1.5
+            {
+                moved_part.geom.local_axis = base.local_axis;
+                moved_part.geom.local_offset_m = [-0.65 * base.local_axis[1], 0.65 * base.local_axis[0], 0.0];
+            }
             let new_idx = sim.assemblies[dst_ai].parts.len() as u16;
             let wheel = moved_part.geom.shape == soc_objects::ShapePrimitive::Plate
                 && (moved_part.geom.length_m / moved_part.geom.width_m - 1.0).abs() < 0.2
@@ -850,7 +833,8 @@ fn exec_transfer_matter(
         && matches!(source, MatterEndpoint::LeftHand | MatterEndpoint::RightHand)
     {
         let hand = usize::from(source == MatterEndpoint::RightHand);
-        if let Some(&ai) = held.get(hand).or_else(|| held.first())
+        if let Some(&ai) = held.iter().cycle().skip(hand).take(held.len()).find(|&&ai|
+            sim.assemblies[ai].parts.iter().any(|p| p.free_liquid_kg() > 0.05))
             && let Some(vessel) = sim.assemblies[ai].parts.iter_mut().find(|p| p.free_liquid_kg() > 0.05)
         {
             let kg = vessel.free_liquid_kg() * f64::from(rate_frac.clamp(0.0, 1.0));

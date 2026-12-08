@@ -146,7 +146,7 @@ fn run_worker(
     let mut auto_pause_firsts = true;
     let mut auto_pause_stall = true;
     let mut auto_pause_extinction = true;
-    let mut last_first_count = sim.causal_log.len();
+    let mut last_first_count = sim.next_causal_event_id;
     let mut status_msg = "Observer mode active — zero intervention enforced.".to_string();
 
     let publish = |sim: &Simulation, paused: bool, status_msg: &str| {
@@ -235,7 +235,7 @@ fn run_worker(
                         json!({ "command": "run_days", "days": days, "start_tick": sim.time.tick }),
                     );
                     let (outcome, viol) = sim.run_for_days(days, false);
-                    last_first_count = sim.causal_log.len();
+                    last_first_count = sim.next_causal_event_id;
                     if let Some(v) = viol {
                         status_msg = format!("Paused: invariant violation {v}");
                         record_state_transition(
@@ -268,7 +268,7 @@ fn run_worker(
                             sim = loaded.sim;
                             sim.set_op_context(worker_ctx.clone());
                             paused = true;
-                            last_first_count = sim.causal_log.len();
+                            last_first_count = sim.next_causal_event_id;
                             status_msg = format!("Loaded snapshot from {}", path.display());
                             record_state_transition(
                                 &cmd_ctx,
@@ -294,7 +294,7 @@ fn run_worker(
                     );
                     sim = forked.sim;
                     sim.set_op_context(worker_ctx.clone());
-                    last_first_count = sim.causal_log.len();
+                    last_first_count = sim.next_causal_event_id;
                     status_msg = format!("Forked run with curiosity x{scale:.2}.");
                     publish(&sim, paused, &status_msg);
                 }
@@ -356,7 +356,7 @@ fn advance_steps(
     n: usize,
     paused: &mut bool,
     status_msg: &mut String,
-    last_first_count: &mut usize,
+    last_first_count: &mut u64,
     auto_pause_firsts: bool,
     auto_pause_stall: bool,
     auto_pause_extinction: bool,
@@ -406,11 +406,11 @@ fn advance_steps(
             );
             break;
         }
-        let firsts = sim.causal_log.len();
+        let firsts = sim.next_causal_event_id;
         if auto_pause_firsts && firsts > *last_first_count {
             *last_first_count = firsts;
             *paused = true;
-            if let Some(ev) = sim.causal_log.last() {
+            if let Some(ev) = sim.causal_log.back() {
                 *status_msg = format!("Auto-paused on event: {}", ev.summary);
                 record_state_transition(
                     worker_ctx,

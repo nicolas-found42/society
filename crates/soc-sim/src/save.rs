@@ -7,7 +7,7 @@ use soc_core::observability::{EventLevel, OpContext, build_version, events, reco
 use soc_core::{RunMode, SimulationConstants};
 use thiserror::Error;
 
-/// Version 7 includes conserved ice, lava and carcasses plus local hunting disturbance.
+/// Version 7 includes land and wildlife history, household memories, transport use and band relations.
 pub const SAVE_SCHEMA_VERSION: u32 = 7;
 pub const ENGINE_BUILD_TAG: &str = "society-0.1.0";
 

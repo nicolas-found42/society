@@ -221,6 +221,51 @@ mod tests {
     use soc_core::{ClimatePreset, SplitMix64};
 
     #[test]
+    fn a_sound_deck_opens_a_crossing_and_feet_wear_the_traveled_route() {
+        use crate::{Simulation, operators};
+        use soc_core::{PartId, ScenarioConfig, SeedSpec};
+        use soc_matter::{MaterialTable, archetype_sample};
+        use soc_objects::{PartGeometry, PhysicalPart};
+        let mut s = Simulation::new(ScenarioConfig {
+            seed: SeedSpec::Fixed(4),
+            fine_grid_size: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        let side = s.region.patch_size_m;
+        let span = 16.0 * side;
+        let pos = WorldPos::new(4.5 * side, 4.5 * side, 0);
+        s.humans.truncate(2);
+        for h in &mut s.humans {
+            h.pos = pos;
+        }
+        for (i, p) in s.region.patches.iter_mut().enumerate() {
+            p.ground.surface_ice_kg = 0.0;
+            p.ground.lava_kg = 0.0;
+            p.ground.flowing_water_kg = 0.0;
+            p.ground.standing_water_kg = if i % 16 == 5 { 2400.0 * p.area_m2 } else { 0.0 };
+        }
+        assert!(separate(&mut s));
+        assert!(s.humans[0].pos.distance_2d_m(s.humans[1].pos) > 0.6);
+        s.humans[0].pos = pos;
+        let table = MaterialTable::builtin().unwrap();
+        let walk = |s: &mut Simulation| {
+            operators::walk_heading(s, 0, 0.0, 1.0, 600.0, Some(2.0 * side), span, table)
+        };
+        walk(&mut s);
+        assert!(s.humans[0].pos.x_m < 5.0 * side);
+        s.humans[0].pos = pos;
+        let beam =
+            PartGeometry::from_box_and_edge((side + 1.0) as f32, 1.5, 0.8, 400.0, 200.0, 0.7);
+        let deck =
+            PhysicalPart::from_matter(PartId(990), archetype_sample(4, 400.0, 293.0), 0.0, beam);
+        s.spawn_assembly(deck, WorldPos::new(5.5 * side, pos.y_m, 0), None, None);
+        assert!(walk(&mut s) > 1.9 * side);
+        assert!(s.humans[0].pos.x_m > 6.0 * side);
+        assert!(s.region.patch_at_pos(5.5 * side, pos.y_m).ground.path_wear > 0.0);
+    }
+
+    #[test]
     fn detours_respect_energy_distance_and_enclosed_targets() {
         let mut region =
             FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut SplitMix64::new(12));

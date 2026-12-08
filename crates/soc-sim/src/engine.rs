@@ -359,6 +359,7 @@ pub struct Simulation {
     pub humans: Vec<HumanAgent>,
     pub assemblies: Vec<AssemblyInstance>,
     pub settlements: Vec<SummarizedSettlement>,
+    pub civic: crate::civic::CivicState,
     pub next_agent_id: u64,
     pub next_part_id: u64,
     pub next_assembly_id: u64,
@@ -393,7 +394,7 @@ pub struct Simulation {
     pub flight_recorder: FlightRecorder,
     pub stall_detector: StallDetector,
     pub samples: Vec<WorldEnvelopeSample>,
-    pub causal_log: Vec<CausalEvent>,
+    pub causal_log: std::collections::VecDeque<CausalEvent>,
     /// Runtime thread count (never affects state hash, INV-04).
     #[serde(skip)]
     pub threads: usize,
@@ -625,6 +626,7 @@ impl Simulation {
             humans,
             assemblies,
             settlements: Vec::new(),
+            civic: Default::default(),
             next_agent_id,
             next_part_id,
             next_assembly_id,
@@ -648,7 +650,7 @@ impl Simulation {
             flight_recorder: FlightRecorder::default(),
             stall_detector: StallDetector::default(),
             samples: Vec::new(),
-            causal_log: Vec::new(),
+            causal_log: Default::default(),
             threads: 1,
             compute_backend: Some(ComputeBackendKind::Auto),
             dirty_hasher: DirtyChunkHasher::new(HASH_TOTAL_CHUNKS),
@@ -986,6 +988,7 @@ impl Simulation {
                     h.write_f64(s);
                 }
                 self.capabilities.hash_into(h);
+                self.civic.hash_into(h);
                 self.stall_detector.hash_into(h);
             }
             1..=HASH_PATCH_CHUNKS => {
@@ -1134,6 +1137,7 @@ impl Simulation {
         self.dirty_hasher.mark_dirty(0);
 
         // === STAGE 1: Sky & outside inputs ===
+        let was_daylight = self.sky.sun_elevation_rad >= 0.0;
         let was_lean = self.sky.season_factor < LEAN_SEASON_THRESHOLD;
         self.sky = compute_sky_with_planet(&self.time, self.region.latitude_deg, &self.config.planet);
         if self.config.hazards.climate_drift_enabled {
@@ -1234,6 +1238,10 @@ impl Simulation {
 
         // === STAGE 6: Life, structures, enclosures, caches ===
         self.stage6_life_and_structures(dt_s, table);
+        if was_daylight && self.sky.sun_elevation_rad < 0.0 {
+            crate::civic::gather_at_dusk(self);
+            self.dirty_hasher.mark_dirty(19);
+        }
         self.observe_storage(was_lean, table);
         if build_index {
             self.action_objects = None;
@@ -2856,6 +2864,7 @@ impl Simulation {
                 has_uncovered_zone,
                 near_fire_ember: patch.active_fire_temp_k > 420.0,
                 surface_water_underfoot,
+                dry_ground_with_plants: patch.ground.soil_moisture_0_1 < 0.25 && nearest_edible.is_some_and(|b| b.dist_m <= 2.0),
                 ambient_temp_k: patch.air.temp_k,
                 ambient_wind_m_s: patch.air.wind_speed_m_s(),
                 ambient_light_0_1: (sky.solar_irradiance_w_m2 / 800.0).clamp(0.0, 1.0),
@@ -3090,13 +3099,18 @@ impl Simulation {
                     }
                 }
             }
+            if (self.time.total_days() / 7.0).floor() != ((self.time.elapsed_s - macro_dt) / (7.0 * 86_400.0)).floor()
+                || self.civic.bands.is_empty()
+            {
+                crate::civic::census(self, if self.civic.bands.is_empty() { 1.0 } else { 7.0 });
+            }
             crate::households::update(self);
             if self.sky.season_factor < -0.5 && (self.time.total_days().floor() as u64).is_multiple_of(7) {
                 let exposed = self.humans.iter().filter(|h| h.alive && h.intero.thermal_cold_error > 0.4
                     && h.intero.energy_deficit > 0.3).count();
                 if exposed > 0 {
                     self.push_causal_event(None, None, None,
-                        format!("Hard winter: {exposed} people experienced cold and hunger together"));
+                        format!("Hard winter brought cold and hunger to {exposed} {}", if exposed == 1 { "person" } else { "people" }));
                 }
             }
             let separated = crate::navigation::separate(self);
@@ -4257,7 +4271,7 @@ impl Simulation {
 
     pub(crate) fn push_causal_event(&mut self, parent: Option<u64>, agent: Option<AgentId>, assembly: Option<AssemblyId>, summary: String) {
         if self.causal_log.len() >= 4096 {
-            return;
+            self.causal_log.pop_front();
         }
         let resolved_parent = parent.or_else(|| {
             self.causal_log
@@ -4268,7 +4282,7 @@ impl Simulation {
         });
         let id = self.next_causal_event_id;
         self.next_causal_event_id += 1;
-        self.causal_log.push(CausalEvent {
+        self.causal_log.push_back(CausalEvent {
             event_id: id,
             tick: self.time.tick,
             parent_event_id: resolved_parent,

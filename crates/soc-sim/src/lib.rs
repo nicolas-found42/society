@@ -1,4 +1,5 @@
 pub mod body;
+pub mod civic;
 pub mod engine;
 mod households;
 pub mod human;
@@ -9,7 +10,7 @@ pub mod physics_lab;
 pub mod save;
 pub mod settlement;
 pub mod telemetry;
-mod watercraft;
+pub mod watercraft;
 
 pub use engine::{CapabilityRecords, RunOutcome, Simulation, StepResult};
 pub use human::{DeathCause, HumanAgent, HumanSex, InheritedTraits};
