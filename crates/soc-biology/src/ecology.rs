@@ -711,9 +711,16 @@ impl EcologyState {
                             any_rx = true;
                         }
                     }
-                    // Natural seed dispersal scales continuously with the `shattering_0_1` gene!
+                    // Natural seed dispersal scales continuously with the `shattering_0_1` gene,
+                    // with boosted pioneer regrowth onto recovering deforested land!
                     let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
-                    let shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+                    let mut shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+                    if p.genome.lignin_alloc() >= 0.35
+                        && patch.ground.deforestation_0_1 > 0.05
+                        && patch.ground.deforestation_0_1 < 0.70
+                    {
+                        shatter_rate *= 2.2;
+                    }
                     if p.maturity_0_1 > 0.90
                         && p.harvest_kg > 0.2
                         && plant_len + new_plants.len() < cap
@@ -723,6 +730,9 @@ impl EcologyState {
                         let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
                         let child_genome = FloraGenome::inherit(&p.genome, &p.genome, 1.0, plant_rng);
                         p.harvest_kg -= seed_kg;
+                        if p.genome.lignin_alloc() >= 0.35 {
+                            patch.ground.deforestation_0_1 = (patch.ground.deforestation_0_1 - 0.08).max(0.0);
+                        }
                         let mut child = PlantIndividual {
                             id: self.next_entity_id,
                             pos: WorldPos::new(nx, ny, 0),

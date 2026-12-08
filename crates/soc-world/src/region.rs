@@ -1,5 +1,5 @@
 use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
-use crate::hazards::{step_smog_and_fallout, step_volcanic_lava_and_floods};
+use crate::hazards::{step_land_memory, step_smog_and_fallout, step_volcanic_lava_and_floods};
 use crate::hydrology::{HydrologyScratch, step_mace_hydrology, step_surface_ice};
 use crate::patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
@@ -390,6 +390,8 @@ impl FineRegion {
                         flood_silt_bonus_0_1: 0.0,
                         soil_acidity_0_1: 0.0,
                         toxic_fallout_0_1: 0.0,
+                        soil_exhaustion_0_1: 0.0,
+                        deforestation_0_1: 0.0,
                         water_vel_x_m_s: 0.0,
                         water_vel_y_m_s: init_vy,
                         discharge_m3_s: init_q,
@@ -789,8 +791,9 @@ impl FineRegion {
         );
         flux.boundary_energy_j += geo_j;
 
-        // 4d. Atmospheric smog buildup/washout, soil acidification, and toxic fallout decay.
+        // 4d. Atmospheric smog buildup/washout, soil acidification, toxic fallout, and fallow land memory.
         step_smog_and_fallout(&mut self.patches, n, dt_s);
+        step_land_memory(&mut self.patches, n, dt_s);
 
         // 4e. Rare conserved meteoritic iron infall during peak astronomical meteor showers.
         if sky.meteor_shower_0_1 > 0.72 {

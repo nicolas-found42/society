@@ -12,7 +12,8 @@ pub use atmosphere::{AtmosphereScratch, ClimateAnomalyState, SynopticAtmosphere,
 pub use condition::{ConditionOutcome, ReactionTerms, pair_exchange_j, surface_conductance_w_k, update_part_condition};
 pub use fire::{FireOutcome, ignition_temp_k, step_part_fire, step_reduction};
 pub use hazards::{
-    LAVA_MAT_ID, apply_canopy_smog_scrub, lay_toxic_fallout, step_smog_and_fallout,
+    LAVA_MAT_ID, apply_canopy_smog_scrub, lay_toxic_fallout, record_canopy_clearing,
+    record_harvest_exhaustion, step_land_memory, step_smog_and_fallout,
     step_volcanic_lava_and_floods, trigger_volcanic_eruption,
 };
 pub use hydrology::{

@@ -334,6 +334,7 @@ fn harvest_edible_bout(
             sim.ecology.cultivated_harvests += 1;
         }
         let pi = patch_index(sim, pos);
+        soc_world::record_harvest_exhaustion(&mut sim.region.patches[pi], kg);
         let Some(mut part) = make_part(sim, pi, &[(mat, kg)], 0.0, (1.0, 1.0, 1.0), 2000.0, table) else {
             break;
         };

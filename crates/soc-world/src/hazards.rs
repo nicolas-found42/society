@@ -311,6 +311,63 @@ pub fn step_smog_and_fallout(patches: &mut [WorldPatch], size: usize, dt_s: f64)
     }
 }
 
+/// Record localized soil exhaustion from intensive harvesting on a patch.
+#[inline]
+pub fn record_harvest_exhaustion(patch: &mut WorldPatch, harvested_kg: f64) {
+    if harvested_kg <= 0.0 {
+        return;
+    }
+    let delta = ((harvested_kg / (patch.area_m2 * 0.45).max(5.0)) as f32).clamp(0.0, 0.25);
+    patch.ground.soil_exhaustion_0_1 = (patch.ground.soil_exhaustion_0_1 + delta).clamp(0.0, 1.0);
+    patch.sync();
+}
+
+/// Record woodland canopy clearing scar when trees/woody biomass are felled or burned on a patch.
+#[inline]
+pub fn record_canopy_clearing(patch: &mut WorldPatch, felled_wood_kg: f64) {
+    if felled_wood_kg <= 0.0 {
+        return;
+    }
+    let delta = ((felled_wood_kg / (patch.area_m2 * 2.5).max(20.0)) as f32).clamp(0.0, 0.60);
+    patch.ground.deforestation_0_1 = (patch.ground.deforestation_0_1 + delta).clamp(0.0, 1.0);
+}
+
+/// Advance fallow soil recovery and woodland canopy regrowth memory over `dt_s`.
+/// Moist organic fallow soils restore fertility cleanly; cleared woodland slowly recovers
+/// pioneer canopy readiness when moisture is adequate and toxic contamination is absent.
+pub fn step_land_memory(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
+    let total = size * size;
+    if dt_s <= 0.0 || patches.len() != total || size == 0 {
+        return;
+    }
+    let dt_days = (dt_s / 86_400.0) as f32;
+    let base_fallow = (1.0 - (-dt_days / 45.0).exp()).clamp(0.0, 0.5);
+    let base_regrow = (1.0 - (-dt_days / 65.0).exp()).clamp(0.0, 0.5);
+
+    for p in patches.iter_mut().take(total) {
+        if p.ground.soil_exhaustion_0_1 > 0.0 {
+            let moist_factor = (0.25 + 1.25 * p.ground.soil_moisture_0_1).clamp(0.15, 1.5);
+            let organic_factor = ((p.ground.soil_organic_kg / (p.area_m2 * 2.5).max(1.0)) as f32).clamp(0.3, 1.4);
+            let rec = (base_fallow * moist_factor * organic_factor).clamp(0.0, 0.65);
+            p.ground.soil_exhaustion_0_1 = (p.ground.soil_exhaustion_0_1 * (1.0 - rec)).max(0.0);
+            if p.ground.soil_exhaustion_0_1 < 1e-4 {
+                p.ground.soil_exhaustion_0_1 = 0.0;
+            }
+        }
+        if p.ground.deforestation_0_1 > 0.0
+            && p.ground.soil_moisture_0_1 > 0.20
+            && p.ground.toxic_fallout_0_1 < 0.25
+        {
+            let moist_factor = (p.ground.soil_moisture_0_1 * 1.4).clamp(0.25, 1.3);
+            let rec = (base_regrow * moist_factor).clamp(0.0, 0.50);
+            p.ground.deforestation_0_1 = (p.ground.deforestation_0_1 * (1.0 - rec)).max(0.0);
+            if p.ground.deforestation_0_1 < 1e-4 {
+                p.ground.deforestation_0_1 = 0.0;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +522,42 @@ mod tests {
             r.patches[f_idx].ground.toxic_fallout_0_1 < 0.15,
             "toxic fallout must weather away over multi-season timescales"
         );
+    }
+
+    #[test]
+    fn land_memory_exhausts_soil_on_heavy_harvest_and_recovers_when_fallow() {
+        let mut rng = SplitMix64::new(101);
+        let mut r = FineRegion::generate(6, 10.0, ClimatePreset::CoolTemperate, 1.0, &mut rng);
+        let n = r.size as usize;
+        let idx = 2 * n + 2;
+        r.patches[idx].ground.soil_organic_kg = r.patches[idx].area_m2 * 4.5;
+        r.patches[idx].ground.soil_water_kg = r.patches[idx].area_m2 * 22.0;
+        r.patches[idx].sync();
+        let fert_init = r.patches[idx].ground.soil_fertility_0_1;
+
+        for _ in 0..8 {
+            record_harvest_exhaustion(&mut r.patches[idx], 8.0);
+        }
+        assert!(r.patches[idx].ground.soil_exhaustion_0_1 > 0.5);
+        assert!(
+            r.patches[idx].ground.soil_fertility_0_1 < fert_init * 0.78,
+            "soil exhaustion must depress effective fertility"
+        );
+        record_canopy_clearing(&mut r.patches[idx], 180.0);
+        assert!(r.patches[idx].ground.deforestation_0_1 > 0.4);
+
+        for _ in 0..90 {
+            step_land_memory(&mut r.patches, n, 86_400.0);
+        }
+        r.patches[idx].sync();
+        assert!(
+            r.patches[idx].ground.soil_exhaustion_0_1 < 0.15,
+            "moist fallow soil must recover from exhaustion"
+        );
+        assert!(
+            r.patches[idx].ground.deforestation_0_1 < 0.25,
+            "cleared woodland must recover canopy readiness when left undisturbed"
+        );
+        assert!(r.patches[idx].ground.soil_fertility_0_1 > fert_init * 0.85);
     }
 }

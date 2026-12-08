@@ -2248,6 +2248,8 @@ impl Simulation {
                 break;
             }
             self.ecology.plants[pli].harvest_kg -= take_kg;
+            let p_pi = self.region.patch_index_at_pos(self.ecology.plants[pli].pos.x_m, self.ecology.plants[pli].pos.y_m);
+            soc_world::record_harvest_exhaustion(&mut self.region.patches[p_pi], take_kg);
             let c_spec = chem::specific_heat_j_kg_k(props);
             let q = crate::operators::heat_from_patch(self, pi_here, take_kg * c_spec);
             let meal = self.eat_food_with_room(idx, pi_here, &[(mat, take_kg)], 0.0, q, 0.0, take_kg, table);

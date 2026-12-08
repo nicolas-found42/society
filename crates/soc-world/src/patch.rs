@@ -199,6 +199,12 @@ pub struct GroundState {
     /// Lingering toxic fallout/ash contamination `[0..1]` that degrades soil fertility and harms organisms.
     #[serde(default)]
     pub toxic_fallout_0_1: f32,
+    /// Soil exhaustion `[0..1]` from repeated harvesting/tillage (recovers smoothly when left fallow).
+    #[serde(default)]
+    pub soil_exhaustion_0_1: f32,
+    /// Cleared woodland canopy memory `[0..1]` (recovers via pioneer forest regrowth from adjacent woods).
+    #[serde(default)]
+    pub deforestation_0_1: f32,
     #[serde(default)]
     pub water_vel_x_m_s: f32,
     #[serde(default)]
@@ -263,6 +269,10 @@ impl GroundState {
             && (0.0..=1.0).contains(&self.soil_acidity_0_1)
             && self.toxic_fallout_0_1.is_finite()
             && (0.0..=1.0).contains(&self.toxic_fallout_0_1)
+            && self.soil_exhaustion_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.soil_exhaustion_0_1)
+            && self.deforestation_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.deforestation_0_1)
             && self.water_microbes.is_valid()
             && (1..=200).contains(&self.bedrock_mat_id)
             && (1..=200).contains(&self.surface_mat_id)
@@ -436,6 +446,8 @@ impl GroundState {
         hasher.write_f32(self.flood_silt_bonus_0_1);
         hasher.write_f32(self.soil_acidity_0_1);
         hasher.write_f32(self.toxic_fallout_0_1);
+        hasher.write_f32(self.soil_exhaustion_0_1);
+        hasher.write_f32(self.deforestation_0_1);
         hasher.write_f64(self.aquifer_water_kg);
         hasher.write_f64(self.soil_water_kg);
         hasher.write_f64(self.soil_organic_kg);
@@ -533,7 +545,8 @@ impl WorldPatch {
             + 0.25 * f64::from(self.ground.flood_silt_bonus_0_1))
         .clamp(0.0, 1.0);
         let env_penalty = (1.0 - 0.50 * f64::from(self.ground.soil_acidity_0_1))
-            * (1.0 - 0.85 * f64::from(self.ground.toxic_fallout_0_1));
+            * (1.0 - 0.85 * f64::from(self.ground.toxic_fallout_0_1))
+            * (1.0 - 0.55 * f64::from(self.ground.soil_exhaustion_0_1));
         self.ground.soil_fertility_0_1 = (raw_fert * env_penalty).clamp(0.0, 1.0) as f32;
     }
 
