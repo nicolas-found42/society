@@ -2961,17 +2961,23 @@ impl Simulation {
             let macro_dt = self.time.elapsed_s - self.last_macro_s;
             self.last_macro_s = self.time.elapsed_s;
             let census_before = self.op_ctx.as_ref().map(|_| self.ecology.wildlife_census());
-            let boundary_energy_j = self.ecology.step_ecology_into_ledger(
-                &mut self.region,
-                macro_dt,
-                &mut self.plant_rng,
-                &mut self.wildlife_rng,
-                table,
-                &mut self.mass_ledger,
-            );
+            let habitat = soc_biology::habitat::FaunaHabitat {
+                pens: self.assemblies.iter().filter_map(|a| {
+                    let c = a.cavity.as_ref()?;
+                    (!a.is_carried_or_worn() && a.structural_condition_0_1 > 0.4
+                        && c.lateral_enclosure_0_1 >= 0.75 && c.footprint_radius_m >= 1.0)
+                        .then_some((a.pos, f64::from(c.footprint_radius_m)))
+                }).collect(),
+                migration_y_m: -12.0 * (self.time.day_of_year() * std::f64::consts::TAU / 365.0).cos()
+                    * self.region.latitude_deg.signum() * macro_dt / 86_400.0,
+            };
             self.ecology.hunting_pressure.respond(
                 &mut self.ecology.animals, &self.region,
-                self.humans.iter().filter(|h| h.alive).map(|h| h.pos), macro_dt / 86_400.0,
+                self.humans.iter().filter(|h| h.alive).map(|h| h.pos), macro_dt / 86_400.0, &habitat,
+            );
+            let boundary_energy_j = self.ecology.step_ecology_in_habitat(
+                &mut self.region, macro_dt, &mut self.plant_rng, &mut self.wildlife_rng,
+                table, &mut self.mass_ledger, &habitat,
             );
             if let (Some(ctx), Some(before)) = (&self.op_ctx, census_before) {
                 let after = self.ecology.wildlife_census();

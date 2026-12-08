@@ -646,6 +646,20 @@ impl EcologyState {
         table: &MaterialTable,
         mass_ledger: &mut MassLedger,
     ) -> f64 {
+        self.step_ecology_in_habitat(region, dt_s, plant_rng, animal_rng, table, mass_ledger, &Default::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_ecology_in_habitat(
+        &mut self,
+        region: &mut FineRegion,
+        dt_s: f64,
+        plant_rng: &mut SplitMix64,
+        animal_rng: &mut SplitMix64,
+        table: &MaterialTable,
+        mass_ledger: &mut MassLedger,
+        habitat: &crate::habitat::FaunaHabitat,
+    ) -> f64 {
         let dt_days = dt_s / 86_400.0;
         if dt_days <= 0.0 {
             return 0.0;
@@ -833,7 +847,8 @@ impl EcologyState {
         }
 
         let mut flux = EcoFlux::default();
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux);
+        crate::habitat::crop_losses(&mut self.plants, region, dt_days, table, &mut flux);
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, habitat);
         for mut r in flux.reactions {
             chem::book_reaction(mass_ledger, &mut r);
         }
@@ -1010,7 +1025,8 @@ impl EcologyState {
             self.reindex(region);
         }
 
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux);
+        crate::habitat::crop_losses(&mut self.plants, region, dt_days, table, &mut flux);
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, &Default::default());
         flux
     }
 
@@ -1024,6 +1040,7 @@ impl EcologyState {
         animal_rng: &mut SplitMix64,
         table: &MaterialTable,
         flux: &mut EcoFlux,
+        habitat: &crate::habitat::FaunaHabitat,
     ) {
         let neighbors = crate::collective::Neighbors::observe(&self.animals, region);
         let n_animals = self.animals.len();
@@ -1073,6 +1090,7 @@ impl EcologyState {
             };
             {
                 let a = &mut self.animals[ai];
+                let previous = a.pos;
                 a.age_days += dt_days as f32;
                 let step_m = f64::from(a.genome.speed_m_s()) * dt_s.min(180.0) * 0.15;
                 // Emergent grazing restraint from continuous sensorimotor neural reflex calm!
@@ -1087,7 +1105,7 @@ impl EcologyState {
                     let move_m = (step_m * 1.15).min(dist - 2.0).max(0.0);
                     a.pos.x_m = (a.pos.x_m + dir.cos() * move_m).clamp(4.0, world_span - 4.0);
                     a.pos.y_m = (a.pos.y_m + dir.sin() * move_m).clamp(4.0, world_span - 4.0);
-                } else if let Some((dx, dy)) = neighbors.steer(a) {
+                } else if let Some((dx, dy)) = neighbors.steer_in_season(a, habitat.migration_y_m) {
                     let distance = dx.hypot(dy);
                     if distance > 0.01 {
                         let fraction = (step_m * roam_scale / distance).min(0.8);
@@ -1112,7 +1130,9 @@ impl EcologyState {
                     a.pos.x_m = (a.pos.x_m + dx).clamp(4.0, world_span - 4.0);
                     a.pos.y_m = (a.pos.y_m + dy).clamp(4.0, world_span - 4.0);
                 }
+                habitat.constrain(previous, &mut a.pos);
             }
+            let pi = region.patch_index_at_pos(self.animals[ai].pos.x_m, self.animals[ai].pos.y_m);
 
             // Metabolism: Kleiber's law burns body tissue with the patch's oxygen.
             {
@@ -1443,6 +1463,9 @@ mod tests {
             crate::collective::Neighbors::observe(a, r).steer(&a[0])
         };
         assert!(steer(&herd, &region).unwrap().0 > 15.0);
+        let snapshot = crate::collective::Neighbors::observe(&herd, &region);
+        assert_eq!(snapshot.steer_in_season(&herd[1], -12.0), Some((0.0, -12.0)));
+        assert_eq!(snapshot.steer_in_season(&herd[1], 12.0), Some((0.0, 12.0)));
         herd[1].dead = true;
         assert_eq!(steer(&herd, &region), None);
         let mut flock = vec![animal(1, 30.0, 0.1, 0.2), animal(2, 35.0, 0.1, 0.2)];
@@ -1454,6 +1477,51 @@ mod tests {
         let snapshot = crate::collective::Neighbors::observe(&pack, &region);
         assert_eq!(snapshot.steer(&pack[0]), Some((37.0, 0.0)));
         assert_eq!(snapshot.steer(&pack[1]), Some((32.0, 0.0)));
+    }
+
+    #[test]
+    fn irrigation_protects_crop_yield_and_ruined_grain_returns_to_soil() {
+        let mut rng = SplitMix64::new(31);
+        let region = FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let eco = EcologyState::generate(&region, 1.0, 0.0, &mut rng);
+        let mut crop = eco.plants.into_iter().find(|p| p.genome.harvest_is_edible()).unwrap();
+        crop.generation = 1;
+        crop.harvest_kg = 2.0;
+        let table = MaterialTable::builtin().unwrap();
+        let simulate = |moisture: f32, humidity: f32| {
+            let mut region = region.clone();
+            let mut plant = crop.clone();
+            region.synoptic.anomalies.drought_intensity_0_1 = 1.0;
+            let pi = region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
+            let patch = &mut region.patches[pi];
+            patch.ground.soil_moisture_0_1 = moisture;
+            patch.ground.flood_depth_m = 0.0;
+            patch.air.humidity_0_1 = humidity;
+            patch.air.temp_k = 298.0;
+            let soil = patch.ground.soil_organic_kg;
+            let energy = region.stored_energy_j(table) + plant.chemical_energy_j(table);
+            crate::habitat::crop_losses(std::slice::from_mut(&mut plant), &mut region, 4.0, table, &mut Default::default());
+            let end = region.stored_energy_j(table) + plant.chemical_energy_j(table);
+            assert!((end - energy).abs() < 1.0);
+            (plant.harvest_kg, region.patches[pi].ground.soil_organic_kg - soil)
+        };
+        assert_eq!(simulate(0.6, 0.5), (2.0, 0.0));
+        for (remaining, humus) in [simulate(0.0, 0.5), simulate(0.95, 0.95)] {
+            assert!(remaining < 1.9 && humus > 0.0);
+        }
+    }
+
+    #[test]
+    fn only_enclosed_animals_are_kept_within_the_wall() {
+        let center = WorldPos::new(30.0, 40.0, 0);
+        let pen = crate::habitat::FaunaHabitat { pens: vec![(center, 5.0)], migration_y_m: 0.0 };
+        let mut destination = WorldPos::new(50.0, 40.0, 0);
+        pen.constrain(center, &mut destination);
+        assert!((4.9..5.0).contains(&destination.distance_2d_m(center)));
+        let outside = WorldPos::new(36.0, 40.0, 0);
+        destination = WorldPos::new(50.0, 40.0, 0);
+        pen.constrain(outside, &mut destination);
+        assert_eq!(destination.x_m, 50.0);
     }
 
     #[test]
@@ -1470,11 +1538,11 @@ mod tests {
         let baseline = eco.wildlife_census();
         assert_eq!(baseline.carcasses, 1);
         eco.hunting_pressure.disturb(origin, &region, 1.0);
-        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 25.0);
+        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 25.0, &Default::default());
         assert!(eco.animals[0].pos.x_m > 60.0);
         assert_eq!(eco.animals[1].pos, origin);
         eco.animals[0].pos = origin;
-        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 1.0);
+        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 1.0, &Default::default());
         assert_eq!(eco.animals[0].pos, origin);
         assert_eq!(baseline, eco.wildlife_census());
     }

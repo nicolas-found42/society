@@ -25,6 +25,7 @@ impl HuntingPressure {
         region: &FineRegion,
         people: impl Iterator<Item = WorldPos>,
         days: f64,
+        habitat: &crate::habitat::FaunaHabitat,
     ) {
         if self.0.is_empty() {
             return;
@@ -50,8 +51,10 @@ impl HuntingPressure {
                 };
                 let travel =
                     (range - distance).min(f64::from(a.genome.speed_m_s()) * days * 86_400.0);
+                let previous = a.pos;
                 a.pos.x_m = (a.pos.x_m + travel * heading.cos()).clamp(4.0, edge);
                 a.pos.y_m = (a.pos.y_m + travel * heading.sin()).clamp(4.0, edge);
+                habitat.constrain(previous, &mut a.pos);
                 a.heading_rad = heading as f32;
             }
         }

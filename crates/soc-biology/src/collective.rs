@@ -42,7 +42,12 @@ impl Neighbors {
     }
 
     /// Preferred displacement. Limited to the animal's travel budget by the caller.
+    #[cfg(test)]
     pub fn steer(&self, a: &AnimalIndividual) -> Option<(f64, f64)> {
+        self.steer_in_season(a, 0.0)
+    }
+
+    pub fn steer_in_season(&self, a: &AnimalIndividual, migration_y_m: f64) -> Option<(f64, f64)> {
         let affinity = f64::from(a.genome.herding_affinity());
         if affinity < 0.25 {
             return None;
@@ -98,6 +103,9 @@ impl Neighbors {
                 (0.35 * center.0 + 8.0 * alignment.0) / count,
                 (0.35 * center.1 + 8.0 * alignment.1) / count,
             ));
+        }
+        if leader.id == me.id && !me.predator && migration_y_m.abs() > 1.0 {
+            return Some((0.0, migration_y_m));
         }
         (leader.id != me.id).then_some({
             (

@@ -818,6 +818,24 @@ fn exec_transfer_matter(
         }
     }
 
+    if dest == MatterEndpoint::GroundPatch
+        && matches!(source, MatterEndpoint::LeftHand | MatterEndpoint::RightHand)
+    {
+        let hand = usize::from(source == MatterEndpoint::RightHand);
+        if let Some(&ai) = held.get(hand).or_else(|| held.first())
+            && let Some(vessel) = sim.assemblies[ai].parts.iter_mut().find(|p| p.free_liquid_kg() > 0.05)
+        {
+            let kg = vessel.free_liquid_kg() * f64::from(rate_frac.clamp(0.0, 1.0));
+            let heat = (kg * 4184.0 * f64::from(vessel.temp_k)).min(vessel.heat_j);
+            vessel.water_kg -= kg;
+            vessel.heat_j -= heat;
+            vessel.sync();
+            let patch = &mut sim.region.patches[pi];
+            patch.ground.standing_water_kg += kg;
+            patch.add_heat(heat);
+            return;
+        }
+    }
     // GroundPatch drop: germinate edible seed into disturbed soil if held, else set item down.
     if let Some(&src_ai) = held.last() {
         if try_germinate_from_assembly(sim, idx, src_ai, table) {
