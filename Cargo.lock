@@ -3197,6 +3197,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "serde_json",
  "th-core",
  "th-materials",
  "th-objects",
