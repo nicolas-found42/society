@@ -195,7 +195,7 @@ pre code {
   background: #12141a;
   border-top: 1px solid var(--border-hairline);
   font-family: var(--font-mono);
-  font-size: 0.74rem;
+  font-size: 1rem;
   color: var(--text-secondary);
   padding: 0.32rem 1.25rem;
 }
@@ -554,8 +554,8 @@ details.aside[open] summary {
 
 .ref-concept-link {
   font-family: var(--font-mono);
-  font-size: 0.74rem;
-  color: var(--ore-malachite);
+  font-size: 1rem;
+  color: #6ab79a;
   border: 1px solid rgba(48, 138, 108, 0.45);
   background: rgba(48, 138, 108, 0.12);
   padding: 0.14rem 0.45rem;
