@@ -768,6 +768,10 @@ impl Simulation {
         self.config.seed_value()
     }
 
+    pub(crate) fn mark_fauna_changed(&mut self) {
+        self.dirty_hasher.mark_dirty(17);
+    }
+
     pub fn set_threads(&mut self, threads: usize) {
         self.threads = threads.max(1);
     }
@@ -2956,6 +2960,7 @@ impl Simulation {
         if self.time.elapsed_s - self.last_macro_s >= MACRO_ECOLOGY_INTERVAL_S {
             let macro_dt = self.time.elapsed_s - self.last_macro_s;
             self.last_macro_s = self.time.elapsed_s;
+            let census_before = self.op_ctx.as_ref().map(|_| self.ecology.wildlife_census());
             let boundary_energy_j = self.ecology.step_ecology_into_ledger(
                 &mut self.region,
                 macro_dt,
@@ -2964,6 +2969,17 @@ impl Simulation {
                 table,
                 &mut self.mass_ledger,
             );
+            self.ecology.hunting_pressure.respond(
+                &mut self.ecology.animals, &self.region,
+                self.humans.iter().filter(|h| h.alive).map(|h| h.pos), macro_dt / 86_400.0,
+            );
+            if let (Some(ctx), Some(before)) = (&self.op_ctx, census_before) {
+                let after = self.ecology.wildlife_census();
+                if after != before {
+                    record_event(ctx, events::WILDLIFE_CENSUS, EventLevel::Info,
+                        json!({"day": self.time.total_days(), "before": before, "after": after}));
+                }
+            }
             // Woodland canopy smog scrubbing: woody flora biomass absorbs airborne smog particulates.
             if self.region.patches.iter().any(|p| p.air.smog_ppm > 1.0) {
                 for plant in &self.ecology.plants {

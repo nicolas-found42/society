@@ -2,6 +2,7 @@ pub mod anatomy;
 mod collective;
 pub mod ecology;
 pub mod genome;
+pub mod wildlife;
 
 pub use anatomy::{
     ADIPOSE_LIPID_FRAC, ActiveInfection, BONE_MINERAL_FRAC, CirculatoryImmune, EpitopeAntibody,

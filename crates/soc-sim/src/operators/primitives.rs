@@ -460,6 +460,8 @@ fn exec_apply_impulse(
             if a.health_0_1 <= 0.0 {
                 a.dead = true;
             }
+            sim.ecology.hunting_pressure.disturb(a.pos, &sim.region, if a.dead { 0.5 } else { dmg });
+            sim.mark_fauna_changed();
         } else {
             exert_into_patch(sim, idx, blow_j * 0.5, table);
         }

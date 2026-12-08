@@ -7,9 +7,8 @@ use soc_core::observability::{EventLevel, OpContext, build_version, events, reco
 use soc_core::{RunMode, SimulationConstants};
 use thiserror::Error;
 
-/// Version 6: Phase 4 10 pure embodied `MotorPrimitive`s, Two-Timescale Homeostatic
-/// Active-Inference + Decentralized CPC mind, and 16×16 physical `SurfaceMarkGrid`s.
-pub const SAVE_SCHEMA_VERSION: u32 = 6;
+/// Version 7 includes conserved ice, lava and carcasses plus local hunting disturbance.
+pub const SAVE_SCHEMA_VERSION: u32 = 7;
 pub const ENGINE_BUILD_TAG: &str = "society-0.1.0";
 
 fn hex_hash(h: &[u8; 32]) -> String {

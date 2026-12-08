@@ -362,9 +362,14 @@ pub struct EcologyState {
     /// Pure observer telemetry counters for emergent agricultural selection & herding lineage births.
     pub cultivated_harvests: u32,
     pub tamed_births: u32,
+    pub hunting_pressure: crate::wildlife::HuntingPressure,
 }
 
 impl EcologyState {
+    pub fn wildlife_census(&self) -> crate::wildlife::WildlifeCensus {
+        crate::wildlife::WildlifeCensus::count(&self.animals)
+    }
+
     pub fn generate(region: &FineRegion, resource_richness: f32, predator_density: f32, rng: &mut SplitMix64) -> Self {
         let mut next_id = 1u64;
         let world_span = f64::from(region.size) * region.patch_size_m;
@@ -457,6 +462,7 @@ impl EcologyState {
             coarse_fauna_biomass_t: (km2 as f32 * 8.5 * resource_richness).max(1.0),
             cultivated_harvests: 0,
             tamed_births: 0,
+            hunting_pressure: Default::default(),
         }
     }
 
@@ -1361,6 +1367,7 @@ impl EcologyState {
         hasher.write_f32(self.coarse_fauna_biomass_t);
         hasher.write_u32(self.cultivated_harvests);
         hasher.write_u32(self.tamed_births);
+        self.hunting_pressure.hash_into(hasher);
     }
 }
 
@@ -1447,6 +1454,29 @@ mod tests {
         let snapshot = crate::collective::Neighbors::observe(&pack, &region);
         assert_eq!(snapshot.steer(&pack[0]), Some((37.0, 0.0)));
         assert_eq!(snapshot.steer(&pack[1]), Some((32.0, 0.0)));
+    }
+
+    #[test]
+    fn hunted_ground_startles_living_game_then_recovers() {
+        let mut rng = SplitMix64::new(16);
+        let region = FineRegion::generate(16, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let mut eco = EcologyState::generate(&region, 1.0, 0.0, &mut rng);
+        eco.animals.truncate(2);
+        let origin = WorldPos::new(60.0, 60.0, 0);
+        let hunter = WorldPos::new(57.0, 60.0, 0);
+        eco.animals[0].pos = origin;
+        eco.animals[1].pos = origin;
+        eco.animals[1].dead = true;
+        let baseline = eco.wildlife_census();
+        assert_eq!(baseline.carcasses, 1);
+        eco.hunting_pressure.disturb(origin, &region, 1.0);
+        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 25.0);
+        assert!(eco.animals[0].pos.x_m > 60.0);
+        assert_eq!(eco.animals[1].pos, origin);
+        eco.animals[0].pos = origin;
+        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 1.0);
+        assert_eq!(eco.animals[0].pos, origin);
+        assert_eq!(baseline, eco.wildlife_census());
     }
 
     #[test]

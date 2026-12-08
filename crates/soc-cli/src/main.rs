@@ -539,6 +539,9 @@ fn main() -> ExitCode {
                     "samples_collected": sim.samples.len(),
                 }),
             );
+            let wildlife = sim.ecology.wildlife_census();
+            println!("Wildlife: {} large grazers, {} small game, {} predators, {} carcasses",
+                wildlife.large_grazers, wildlife.small_game, wildlife.predators, wildlife.carcasses);
             println!("Deaths by cause: {deaths:?}");
             println!(
                 "Run seed={} outcome={:?} days={:.1} living={} births={} v1=[fire={},edge={},shelter={},winter={},gen2={}] maxT={:.0}K minEdge={:.2}um maxV={:.2}V maxFreq={:.0}Hz maxRange={:.0}m hash={} wall={:.2}s",
