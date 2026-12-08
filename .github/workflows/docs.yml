@@ -1,0 +1,56 @@
+name: Deploy Twelve Humans Docs to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: twelve-humans-pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate 200-material explorer page
+        run: python3 scripts/build_docs.py
+
+      - name: Run perfect-docs automated checks (links, anchors, coverage, redirects)
+        env:
+          PREVIOUS_COMMIT: ${{ github.event.before }}
+        run: |
+          previous_urls="$RUNNER_TEMP/previous-urls.txt"
+          if [ -n "$PREVIOUS_COMMIT" ] && git show "$PREVIOUS_COMMIT:docs/urls.txt" > "$previous_urls" 2>/dev/null; then
+            python3 scripts/check_docs.py --previous-urls "$previous_urls"
+          else
+            python3 scripts/check_docs.py
+          fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload docs site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reference — Twelve Humans Documentation</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Twelve Humans</span>
+        <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a href="index.html">Quick Starts</a>
+        <a href="learn.html">Learn</a>
+        <a href="guides.html">Guides</a>
+        <a href="reference.html" class="active">Reference</a>
+        <a href="materials.html">200 Materials</a>
+      </nav>
+    </div>
+    <div class="telemetry-strip">
+      <div class="telemetry-strip-inner">
+        <span>SECTION: <strong>COMPLETE PUBLIC REFERENCE</strong></span>
+        <span>CRATES: <strong>9 WORKSPACE CRATES</strong></span>
+        <span>COVERAGE: <strong>CLI · SCENARIOS · RUST API · INVARIANTS · TELEMETRY</strong></span>
+      </div>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Reference index">
+      <h4>CLI Binaries</h4>
+      <ul>
+        <li><a href="#ref-cli">twelve-humans-cli</a></li>
+        <li><a href="#ref-cli-run">run</a></li>
+        <li><a href="#ref-cli-sweep">sweep</a></li>
+        <li><a href="#ref-cli-determinism-audit">determinism-audit</a></li>
+        <li><a href="#ref-cli-fuzz-tools">fuzz-tools</a></li>
+        <li><a href="#ref-cli-fork-replay">fork-replay</a></li>
+        <li><a href="#ref-cli-benchmark">benchmark</a></li>
+        <li><a href="#ref-cli-validate-materials">validate-materials</a></li>
+        <li><a href="#ref-viewer-cli">twelve-humans-viewer</a></li>
+      </ul>
+      <h4>Configuration</h4>
+      <ul>
+        <li><a href="#ref-scenario-config">ScenarioConfig</a></li>
+        <li><a href="#ref-simulation-constants">SimulationConstants</a></li>
+      </ul>
+      <h4>Rust Engine Exports</h4>
+      <ul>
+        <li><a href="#ref-splitmix64">SplitMix64 &amp; SeedStreams</a></li>
+        <li><a href="#ref-world-pos">WorldPos &amp; CadenceTier</a></li>
+        <li><a href="#ref-canonical-hasher">CanonicalHasher</a></li>
+        <li><a href="#ref-material-table">MaterialTable &amp; MaterialMix</a></li>
+        <li><a href="#ref-battery-voltage">Rx Rules (Battery/Refining/Diode)</a></li>
+        <li><a href="#ref-assembly-instance">PhysicalPart &amp; AssemblyInstance</a></li>
+        <li><a href="#ref-evaluate-cut">Tool &amp; Enclosure Math</a></li>
+        <li><a href="#ref-behavior-cache">BehaviorCache &amp; PhysicalMark</a></li>
+        <li><a href="#ref-fine-region">Sky, FineRegion &amp; Decay</a></li>
+        <li><a href="#ref-ecology-state">EcologyState</a></li>
+        <li><a href="#ref-agent-mind">ObsVec, RuleBank, Lexicon &amp; Social</a></li>
+        <li><a href="#ref-simulation">Simulation, SaveFile &amp; Settlements</a></li>
+        <li><a href="#ref-sim-controller">SimController &amp; ObserverCommand</a></li>
+      </ul>
+      <h4>Invariants &amp; Telemetry</h4>
+      <ul>
+        <li><a href="#ref-invariants">INV-01 through INV-07</a></li>
+        <li><a href="#ref-world-envelope-sample">WorldEnvelopeSample</a></li>
+        <li><a href="#ref-stall-detector">StallDetector &amp; FlightRecorder</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <h1>Reference</h1>
+      <p class="lead">
+        Handwritten reference for every CLI subcommand, flag, scenario field, public Rust export, invariant, and telemetry structure. Every entry links to its concept home in <a href="learn.html">Learn</a>.
+      </p>
+
+      <h2 id="ref-cli">CLI: <code>twelve-humans-cli</code></h2>
+
+      <article class="ref-entry" id="ref-cli-run">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli run</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p>Run a single simulation seed headlessly. Writes <code>repro_&lt;seed&gt;_&lt;tick&gt;.bin</code> and exits non-zero on any invariant failure.</p>
+        <table>
+          <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
+          <tbody>
+            <tr><td><code>--scenario &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Load versioned TOML <a href="#ref-scenario-config"><code>ScenarioConfig</code></a>.</td></tr>
+            <tr><td><code>--seed &lt;U64&gt;</code></td><td>u64</td><td><code>1</code></td><td>Master world seed when <code>--scenario</code> is omitted.</td></tr>
+            <tr><td><code>--days &lt;F64&gt;</code></td><td>f64</td><td><code>365.0</code></td><td>Simulated duration in days.</td></tr>
+            <tr><td><code>--threads &lt;USIZE&gt;</code></td><td>usize</td><td><code>1</code></td><td>Rayon worker threads for Stage 4 mind thinking.</td></tr>
+            <tr><td><code>--save-out &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write final binary <a href="#ref-save-file"><code>SaveFile</code></a> checkpoint.</td></tr>
+            <tr><td><code>--telemetry-jsonl &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write daily <a href="#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> JSONL index and companion <code>.cols.bin</code> file.</td></tr>
+            <tr><td><code>--stop-on-stall</code></td><td>bool</td><td><code>false</code></td><td>Halt early when <a href="#ref-stall-detector"><code>StallDetector</code></a> flags a stall.</td></tr>
+          </tbody>
+        </table>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-sweep">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli sweep</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p>Execute a parallel multi-seed sweep across CPU cores and report invariant failures, extinctions, and Milestone 1–7 emergence rates.</p>
+        <table>
+          <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
+          <tbody>
+            <tr><td><code>--seeds &lt;U64&gt;</code></td><td>u64</td><td><code>30</code></td><td>Number of consecutive seeds to run.</td></tr>
+            <tr><td><code>--start-seed &lt;U64&gt;</code></td><td>u64</td><td><code>1</code></td><td>First seed in the sweep range.</td></tr>
+            <tr><td><code>--days &lt;F64&gt;</code></td><td>f64</td><td><code>7300.0</code></td><td>Simulated span per seed (days).</td></tr>
+            <tr><td><code>--grid-size &lt;U16&gt;</code></td><td>u16</td><td><code>32</code></td><td>Side length of the fine-detail region in patches.</td></tr>
+            <tr><td><code>--small-cache</code></td><td>bool</td><td><code>false</code></td><td>Use <code>StartKit::SmallCache</code> instead of bare hands.</td></tr>
+            <tr><td><code>--with-distant-settlement</code></td><td>bool</td><td><code>false</code></td><td>Add a distant <a href="#ref-summarized-settlement"><code>SummarizedSettlement</code></a> at 1,500 m for Milestone 7 signal testing.</td></tr>
+          </tbody>
+        </table>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-determinism-audit">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli determinism-audit</h3>
+          <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
+        </div>
+        <p>Runs one seed straight through (1 thread), again with a halfway save/reload, and again with N threads, asserting bit-identical BLAKE3 state hashes (<a href="#ref-inv-04"><code>INV-04</code></a>). Flags: <code>--seed</code> (default <code>42</code>), <code>--steps</code> (default <code>120</code>), <code>--threads</code> (default <code>8</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-fuzz-tools">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli fuzz-tools</h3>
+          <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
+        </div>
+        <p>Generates random physical assemblies and checks <a href="#ref-inv-06"><code>INV-06</code></a> across cutting, heating, brittle fracture vs. ductile bending, and electrolyte conducting. Flags: <code>--trials</code> (default <code>5000</code>), <code>--seed</code> (default <code>2026</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-fork-replay">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli fork-replay</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p>Loads a binary <a href="#ref-save-file"><code>SaveFile</code></a>, runs both baseline and a constant-modified fork for <code>--days</code> (default <code>365.0</code>), and compares population, temperature, rules, and state hashes. Flags: <code>--save &lt;PATH&gt;</code>, <code>--days</code>, <code>--curiosity-w-max</code>, <code>--airflow-heat-boost</code>, <code>--decay-rate-scale</code>.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-benchmark">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli benchmark</h3>
+          <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
+        </div>
+        <p>Measures wall time, sim-years per real minute, step/patch/person latency, and save/load latency on host hardware. Flags: <code>--days</code> (default <code>365.0</code>), <code>--grid-size</code> (default <code>32</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-validate-materials">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli validate-materials</h3>
+          <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
+        </div>
+        <p>Validates all 200 rows of <code>docs/plan/materials_basis_v1.csv</code> against physical bounds and prints raw/made/fold-in counts.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-viewer-cli">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-viewer</h3>
+          <a class="ref-concept-link" href="learn.html#learn-observer">Concept: Model-View &amp; Observation</a>
+        </div>
+        <p>Launches the interactive 2D macOS observer or renders an offscreen 512×512 PNG frame headlessly.</p>
+        <table>
+          <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
+          <tbody>
+            <tr><td><code>--seed &lt;U64&gt;</code></td><td>u64</td><td><code>1</code></td><td>World seed when no scenario or save is provided.</td></tr>
+            <tr><td><code>--scenario &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Start from a TOML scenario file.</td></tr>
+            <tr><td><code>--load-save &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Start from a saved binary checkpoint.</td></tr>
+            <tr><td><code>--render-offscreen &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Render a PNG offscreen and exit without opening a window.</td></tr>
+            <tr><td><code>--offscreen-days &lt;F64&gt;</code></td><td>f64</td><td><code>10.0</code></td><td>Simulated days to advance before offscreen capture.</td></tr>
+            <tr><td><code>--overlay &lt;NAME&gt;</code></td><td>String</td><td><code>terrain</code></td><td>Overlay mode: <code>terrain</code>, <code>temperature</code>, <code>moisture</code>, <code>smoke</code>, <code>light</code>, <code>fertility</code>, <code>condition</code>, <code>sickness</code>, <code>knowledge</code>.</td></tr>
+            <tr><td><code>--layer &lt;I8&gt;</code></td><td>i8</td><td><code>0</code></td><td>Vertical slice from <code>-2</code> (deep ore) to <code>+2</code> (canopy/roof).</td></tr>
+          </tbody>
+        </table>
+      </article>
+
+      <h2 id="ref-config">Scenario Configuration</h2>
+
+      <article class="ref-entry" id="ref-scenario-config">
+        <div class="ref-entry-header">
+          <h3>ScenarioConfig &amp; HarshnessConfig (th-core)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
+        </div>
+        <pre><code>pub struct ScenarioConfig {
+    pub schema_version: u32,          // must equal 1
+    pub seed: u64,
+    pub climate: ClimatePreset,       // mild | cool_temperate | warm_savanna | harsh_winter | arid_steppe
+    pub start_day_of_year: u16,       // 0..365 (default 110, late spring)
+    pub start_kit: StartKit,          // nothing | small_cache
+    pub starting_females: u8,         // 0..=12 (default 6; 12 adults total)
+    pub harshness: HarshnessConfig,   // predator_density, disease_strength, resource_richness, inbreeding_harm
+    pub fine_grid_size: u16,          // 16..=256 (default 64)
+    pub patch_size_m: f64,            // 2.0..=100.0 (default 16.0)
+    pub constants: SimulationConstants,
+}</code></pre>
+      </article>
+
+      <article class="ref-entry" id="ref-simulation-constants">
+        <div class="ref-entry-header">
+          <h3>SimulationConstants (th-core)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-why">Concept: Why Twelve Humans</a>
+        </div>
+        <p>Universal physical and cognitive tuning parameters that apply globally and never reference a specific material or invention: <code>curiosity_w_max</code> (<code>1.0</code>), <code>curiosity_beta_novel</code> (<code>0.35</code>), <code>hidden_sense_wake_threshold</code> (<code>0.15</code>), <code>decay_rate_scale</code> (<code>1.0</code>), <code>foraging_cost_scale</code> (<code>1.0</code>), <code>airflow_heat_boost</code> (<code>1.0</code>), <code>lexicon_coin_rate</code> (<code>1.0</code>), <code>stall_window_days</code> (<code>180</code>), <code>stall_velocity_threshold</code> (<code>0.002</code>), <code>energy_tolerance_rel</code> (<code>1e-4</code>).</p>
+      </article>
+
+      <h2 id="ref-rust-api">Rust Engine Exports</h2>
+
+      <article class="ref-entry" id="ref-splitmix64">
+        <div class="ref-entry-header">
+          <h3 id="ref-seed-streams">SplitMix64 &amp; SeedStreams (th-core)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
+        </div>
+        <pre><code>pub struct SplitMix64 { /* deterministic 64-bit state */ }
+pub struct SeedStreams { /* derives isolated streams per StreamDomain + sub_key */ }</code></pre>
+        <p>Guarantees independent random streams across <code>WorldGen</code>, <code>Weather</code>, <code>Wildlife</code>, <code>Plants</code>, <code>Germs</code>, <code>Agent</code>, <code>Reactions</code>, and <code>Fuzzer</code>.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-world-pos">
+        <div class="ref-entry-header">
+          <h3 id="ref-cadence-tier">WorldPos &amp; CadenceTier (th-core)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
+        </div>
+        <pre><code>pub struct WorldPos { pub x_m: f64, pub y_m: f64, pub layer: i8 }
+pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
+        <p><code>WorldPos</code> stores planetary meter coordinates plus vertical layer <code>-2..=2</code>. <code>CadenceTier::dt_seconds()</code> maps to <code>1/60 s</code>, <code>0.25 s</code>, <code>60 s</code>, and <code>3600 s</code>.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-canonical-hasher">
+        <div class="ref-entry-header">
+          <h3>CanonicalHasher (th-core)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
+        </div>
+        <p>Canonical little-endian BLAKE3 digest builder normalizing <code>-0.0</code> to <code>+0.0</code> before hashing for bit-identical state verification.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-material-table">
+        <div class="ref-entry-header">
+          <h3 id="ref-material-props">MaterialTable, MaterialProps &amp; MaterialMix (th-materials)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
+        </div>
+        <p id="ref-material-mix"><code>MaterialTable::builtin()</code> loads and validates all 200 substances. <code>MaterialMix</code> blends up to 4 material IDs with normalized mass fractions and computes effective 13-property records via <code>effective_props(table)</code>.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-battery-voltage">
+        <div class="ref-entry-header">
+          <h3 id="ref-rx-reaction">battery_voltage_v, rx_reaction_rate &amp; is_diode_junction (th-materials)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
+        </div>
+        <p id="ref-diode-junction">First-principles functions operating strictly on <code>MaterialProps</code>: open-circuit galvanic voltage in conducting fluids, temperature-activated opposite-Rx reaction rate, and opposite-Rx semiconductor junction detection (<code>0.5 &lt;= Eg &lt;= 3.6 eV</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-assembly-instance">
+        <div class="ref-entry-header">
+          <h3 id="ref-physical-part">PartGeometry, PhysicalPart &amp; AssemblyInstance (th-objects)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
+        </div>
+        <p id="ref-part-geometry">Represents every tool, vessel, shelter, kiln, machine, and circuit as joined parts with continuous dimensions, sharpness (<code>edge_radius_um</code>), processing state, and condition fields (<code>moisture</code>, <code>temp_history</code>, <code>microbe_load</code>, <code>chem_change</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-evaluate-cut">
+        <div class="ref-entry-header">
+          <h3 id="ref-evaluate-strike">evaluate_cut, evaluate_strike_fracture &amp; evaluate_enclosure (th-objects)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
+        </div>
+        <p id="ref-evaluate-enclosure">Computes cutting pressure, crush waste, grip stamina cost, mass-conserving brittle flaking vs. ductile work-hardening, abrasive grinding, and emergent enclosed volume/insulation metrics.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-behavior-cache">
+        <div class="ref-entry-header">
+          <h3 id="ref-physical-mark">BehaviorCache &amp; PhysicalMark (th-objects)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
+        </div>
+        <p><code>BehaviorCache</code> stores <code>ContinuousMap</code>, <code>LookupTable</code>, or <code>ChannelModel</code> input-output maps and invalidates on thermal, fatigue, or structural disturbance. <code>PhysicalMark</code> stores serialized rule records on physical media.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-fine-region">
+        <div class="ref-entry-header">
+          <h3 id="ref-world-patch">compute_sky, FineRegion, WorldPatch &amp; update_part_condition (th-world)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-world">Concept: World, Decay &amp; Ecology</a>
+        </div>
+        <p id="ref-compute-sky">Drives deterministic sun/moon/tide forcing, conservative <code>f64</code>-mass water/atmosphere diffusion, active combustion with forced airflow, and <span id="ref-update-part-condition"><code>update_part_condition</code></span> unified decay.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-ecology-state">
+        <div class="ref-entry-header">
+          <h3>EcologyState (th-ecology)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-world">Concept: World, Decay &amp; Ecology</a>
+        </div>
+        <p>Manages individual plants and animals near humans, coarse far-away species counts, seasonal frost die-back, heritable trait mutation, seed cultivation, and multi-generation habituation/taming.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-agent-mind">
+        <div class="ref-entry-header">
+          <h3 id="ref-obs-vec">ObsVec, SenseProfile, RuleBank, Lexicon &amp; SocialMemory (th-mind)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-minds">Concept: Masked Minds &amp; Language</a>
+        </div>
+        <p id="ref-sense-profile">Complete numeric cognition with <span id="ref-rule-bank">256-slot <code>RuleBank</code></span>, <span id="ref-causal-rule"><code>CausalRule</code></span> surprise splitting, 4-step backward planning and skill bundling, <span id="ref-lexicon">emergent <code>Lexicon</code></span>, and <span id="ref-social-memory">64-slot <code>SocialMemory</code></span>. Audited for zero leaked knowledge by <code>RuleBank::audit_no_leak</code>.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-simulation">
+        <div class="ref-entry-header">
+          <h3 id="ref-save-file">Simulation, SaveFile &amp; SummarizedSettlement (th-sim)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p id="ref-summarized-settlement"><code>Simulation</code> runs the strict 7-stage Master Tick DAG across 6 domain operator modules. <code>SaveFile</code> serializes versioned binary checkpoints and forks with BLAKE3 hashes. <code>SummarizedSettlement</code> conserves distant population, goods, knowledge, and decoded signal links.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-sim-controller">
+        <div class="ref-entry-header">
+          <h3 id="ref-observer-command">SimController, ObserverCommand &amp; SnapshotFrame (th-viewer)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-observer">Concept: Model-View &amp; Observation</a>
+        </div>
+        <p id="ref-snapshot-frame">Runs mutable <code>Simulation</code> exclusively on a background thread and publishes immutable <code>Arc&lt;Simulation&gt;</code> snapshots over a non-blocking channel to the UI thread.</p>
+      </article>
+
+      <h2 id="ref-invariants">Invariants &amp; Telemetry</h2>
+
+      <article class="ref-entry" id="ref-inv-01">
+        <div class="ref-entry-header">
+          <h3>INV-01 through INV-07</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <table>
+          <thead><tr><th>ID</th><th>Law</th><th>Enforcement</th></tr></thead>
+          <tbody>
+            <tr><td><code>INV-01</code></td><td>Mass conservation</td><td>Checked every 60 s against <code>0.0001 kg</code> tolerance with exact <code>f64</code> boundary deltas.</td></tr>
+            <tr><td id="ref-inv-02"><code>INV-02</code></td><td>Energy conservation</td><td>Checked every 60 s against <code>max(100 J, 1e-4 * E)</code>.</td></tr>
+            <tr><td id="ref-inv-03"><code>INV-03</code></td><td>Numeric validity</td><td>Checked every step: finite values, mass &gt;= 0, edge radius &gt; 0, temperature &gt;= 2.7 K, blend sum == 1.0.</td></tr>
+            <tr><td id="ref-inv-04"><code>INV-04</code></td><td>Bit-identical determinism</td><td>Verified via BLAKE3 hash across repeat runs, save/reload, and 1 vs. N threads.</td></tr>
+            <tr><td id="ref-inv-05"><code>INV-05</code></td><td>No leaked knowledge</td><td>Audits every living mind every 240 s; zero rules may reference unwoken hidden senses.</td></tr>
+            <tr><td id="ref-inv-06"><code>INV-06</code></td><td>Realistic tool monotonicity</td><td>Verified across 5,000 random trials by <code>fuzz-tools</code>.</td></tr>
+            <tr><td id="ref-inv-07"><code>INV-07</code></td><td>Cause before effect</td><td>Enforced structurally by the strict 7-stage Master Tick DAG.</td></tr>
+          </tbody>
+        </table>
+      </article>
+
+      <article class="ref-entry" id="ref-world-envelope-sample">
+        <div class="ref-entry-header">
+          <h3>WorldEnvelopeSample (th-sim)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p>Daily telemetry snapshot covering all 6 capability axes: People (<code>living_agents</code>, <code>births_cum</code>, <code>deaths_by_cause[7]</code>), Survival &amp; Free Time, Heat &amp; Chemistry, Mechanics &amp; Precision, Electricity &amp; Light, and Knowledge &amp; Language.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-stall-detector">
+        <div class="ref-entry-header">
+          <h3 id="ref-flight-recorder">StallDetector &amp; FlightRecorder (th-sim)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p><code>StallDetector</code> computes log-scale frontier velocity over a sliding window and assigns one of six <code>StallSignature</code> diagnoses (<code>SurvivalTrap</code>, <code>KnowledgeErosion</code>, <code>BlindSpot</code>, <code>StuckControlAxis</code>, <code>ClumsyTools</code>, <code>SplitLanguage</code>). <code>FlightRecorder</code> retains the last 4,096 forensic events in a fixed ring buffer.</p>
+      </article>
+    </main>
+  </div>
+
+  <footer>
+    Twelve Humans Documentation · <a href="index.html">Quick Starts</a> · <a href="learn.html">Learn</a> · <a href="guides.html">Guides</a> · <a href="materials.html">200 Materials</a>
+  </footer>
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guides — Twelve Humans Documentation</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Twelve Humans</span>
+        <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a href="index.html">Quick Starts</a>
+        <a href="learn.html">Learn</a>
+        <a href="guides.html" class="active">Guides</a>
+        <a href="reference.html">Reference</a>
+        <a href="materials.html">200 Materials</a>
+      </nav>
+    </div>
+    <div class="telemetry-strip">
+      <div class="telemetry-strip-inner">
+        <span>SECTION: <strong>TASK GUIDES</strong></span>
+        <span>COVERS: <strong>SCENARIOS · SWEEPS · AUDITS · OFFSCREEN RENDERS</strong></span>
+      </div>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Guides navigation">
+      <h4>Task Guides</h4>
+      <ul>
+        <li><a href="#guide-scenarios">Author &amp; Validate Scenarios</a></li>
+        <li><a href="#guide-sweeps">Sweeps &amp; Fork-Replay</a></li>
+        <li><a href="#guide-audit">Determinism &amp; Tool Fuzzing</a></li>
+        <li><a href="#guide-offscreen">Offscreen Reference Renders</a></li>
+      </ul>
+      <h4>Related</h4>
+      <ul>
+        <li><a href="learn.html">Learn Concepts</a></li>
+        <li><a href="reference.html">Full Reference</a></li>
+        <li><a href="materials.html">200 Materials Table</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <h1>Guides</h1>
+      <p class="lead">
+        Step-by-step procedures for configuring scenarios, running multi-decade sweeps, verifying physical invariants, and capturing deterministic viewer renders.
+      </p>
+
+      <h2 id="guide-scenarios">Author and Validate Scenario Files</h2>
+      <p>
+        Every run begins from a versioned TOML <a href="reference.html#ref-scenario-config"><code>ScenarioConfig</code></a>. Unknown fields are rejected at parse time (<code>deny_unknown_fields</code>), and physical bounds are validated before the first tick (see <a href="learn.html#learn-determinism">Determinism &amp; Cadence</a>).
+      </p>
+      <ol>
+        <li>Create a TOML file under <code>scenarios/</code> setting <code>schema_version = 1</code>, <code>seed</code>, <code>climate</code>, <code>start_day_of_year</code>, <code>start_kit</code>, <code>starting_females</code>, <code>fine_grid_size</code>, <code>patch_size_m</code>, and <code>[harshness]</code>.</li>
+        <li>Optionally override universal <a href="reference.html#ref-simulation-constants"><code>SimulationConstants</code></a> under <code>[constants]</code>. Never tune for a specific material or invention.</li>
+        <li>Run the scenario headlessly with <a href="reference.html#ref-cli-run"><code>twelve-humans-cli run</code></a>.</li>
+      </ol>
+      <pre><code>schema_version = 1
+seed = 42
+climate = "mild"
+start_day_of_year = 110
+start_kit = "nothing"
+starting_females = 6
+fine_grid_size = 64
+patch_size_m = 16.0
+
+[harshness]
+predator_density = 1.0
+disease_strength = 1.0
+resource_richness = 1.0
+inbreeding_harm = true
+
+[constants]
+curiosity_w_max = 1.0
+airflow_heat_boost = 1.0
+decay_rate_scale = 1.0</code></pre>
+      <pre><code>./target/release/twelve-humans-cli run \
+  --scenario scenarios/default_mild_bare_hands.toml \
+  --days 365 \
+  --telemetry-jsonl out_seed1.jsonl</code></pre>
+      <p>
+        The runner writes both <code>out_seed1.jsonl</code> (human-readable daily <a href="reference.html#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> index) and <code>out_seed1.cols.bin</code> (compact binary column archive).
+      </p>
+
+      <h2 id="guide-sweeps">Run Long-Horizon Sweeps and Diagnose Stalls with Fork-Replay</h2>
+      <p>
+        Use <a href="reference.html#ref-cli-sweep"><code>twelve-humans-cli sweep</code></a> to run dozens of independent seeds in parallel across CPU cores and measure emergent capability rates across Milestones 1–7 (see <a href="learn.html#learn-simulation">7-Stage Tick &amp; Invariants</a>).
+      </p>
+      <pre><code># 30 bare-hands seeds over 22 simulated years (8,030 days)
+./target/release/twelve-humans-cli sweep \
+  --seeds 30 \
+  --days 8030 \
+  --grid-size 32 \
+  --with-distant-settlement</code></pre>
+      <p>
+        When a run stalls or hits an interesting plateau, save a checkpoint just before the stall with <a href="reference.html#ref-cli-run"><code>--save-out</code></a> and compare universal constants using <a href="reference.html#ref-cli-fork-replay"><code>twelve-humans-cli fork-replay</code></a>:
+      </p>
+      <pre><code># 1. Capture a checkpoint at day 30
+./target/release/twelve-humans-cli run --seed 2 --days 30 --save-out checkpoint.bin
+
+# 2. Fork from the checkpoint with higher curiosity and airflow boost
+./target/release/twelve-humans-cli fork-replay \
+  --save checkpoint.bin \
+  --days 60 \
+  --curiosity-w-max 1.5 \
+  --airflow-heat-boost 1.4</code></pre>
+      <p>
+        The tool prints baseline and forked outcomes side by side with their final BLAKE3 state hashes, isolating which universal constant shifts capability growth.
+      </p>
+
+      <h2 id="guide-audit">Audit Determinism (INV-04) and Fuzz Tool Physics (INV-06)</h2>
+      <p>
+        Run these three automated checks after every engine edit to guarantee bit-identical reproducibility (<a href="reference.html#ref-inv-04"><code>INV-04</code></a>), realistic tool monotonicity (<a href="reference.html#ref-inv-06"><code>INV-06</code></a>), and valid material records (<a href="learn.html#learn-materials">200-Material Basis</a>):
+      </p>
+      <pre><code># Unit tests and zero-warning Clippy gate
+cargo test --workspace
+cargo clippy --workspace --all-targets
+
+# Release verification gates
+./target/release/twelve-humans-cli validate-materials
+./target/release/twelve-humans-cli determinism-audit --seed 42 --steps 200 --threads 8
+./target/release/twelve-humans-cli fuzz-tools --trials 5000 --seed 2026</code></pre>
+      <p>
+        <a href="reference.html#ref-cli-fuzz-tools"><code>fuzz-tools</code></a> tests 5,000 random trials across four physical domains: cutting pressure/waste/stamina, thermal energy monotonicity, brittle fracture vs. ductile work-hardening, and electrolyte battery voltage vs. <code>Rx</code> gap.
+      </p>
+
+      <h2 id="guide-offscreen">Render Offscreen Reference Frames and Inspect Overlays</h2>
+      <p>
+        Use <a href="reference.html#ref-viewer-cli"><code>twelve-humans-viewer</code></a> with <code>--render-offscreen</code> to generate deterministic 512×512 PNG frames for any overlay and vertical layer (<code>-2</code> to <code>+2</code>) without opening a window (see <a href="learn.html#learn-observer">Model-View &amp; Observation</a>).
+      </p>
+      <pre><code>./target/release/twelve-humans-viewer \
+  --seed 42 \
+  --offscreen-days 45 \
+  --overlay temperature \
+  --layer 0 \
+  --render-offscreen temp_day45.png</code></pre>
+      <figure class="shot-grid">
+        <div class="shot-card">
+          <img src="assets/temperature_overlay.png" alt="Temperature overlay rendered offscreen">
+          <figcaption><strong><code>--overlay temperature --layer 0</code></strong>Heat distribution across the settlement and valley.</figcaption>
+        </div>
+        <div class="shot-card">
+          <img src="assets/deep_ore_layer.png" alt="Deep ore layer rendered offscreen">
+          <figcaption><strong><code>--overlay terrain --layer -2</code></strong>Subsurface ore provinces before extraction.</figcaption>
+        </div>
+      </figure>
+    </main>
+  </div>
+
+  <footer>
+    Twelve Humans Documentation · <a href="index.html">Quick Starts</a> · <a href="learn.html">Learn</a> · <a href="reference.html">Reference</a> · <a href="materials.html">200 Materials</a>
+  </footer>
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -26,6 +26,12 @@ struct Args {
     render_offscreen: Option<PathBuf>,
     #[arg(long, default_value_t = 10.0)]
     offscreen_days: f64,
+    /// Overlay for offscreen render: terrain, temperature, moisture, smoke, light, fertility, condition, sickness, knowledge.
+    #[arg(long, default_value = "terrain")]
+    overlay: String,
+    /// Vertical layer for offscreen render (-2..=2).
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    layer: i8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,10 +407,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(png_path) = args.render_offscreen {
         let _ = sim.run_for_days(args.offscreen_days, false);
-        let img = render_offscreen_png(&sim, OverlayMode::Terrain, 0, 8);
+        let overlay = match args.overlay.as_str() {
+            "temperature" => OverlayMode::Temperature,
+            "moisture" => OverlayMode::Moisture,
+            "smoke" => OverlayMode::AirSmoke,
+            "light" => OverlayMode::Light,
+            "fertility" => OverlayMode::SoilFertility,
+            "condition" => OverlayMode::ObjectCondition,
+            "sickness" => OverlayMode::Sickness,
+            "knowledge" => OverlayMode::KnowledgeAndKinship,
+            _ => OverlayMode::Terrain,
+        };
+        let layer = args.layer.clamp(-2, 2);
+        let img = render_offscreen_png(&sim, overlay, layer, 8);
         img.save(&png_path)?;
         println!(
-            "Rendered offscreen reference frame {}x{} to {}",
+            "Rendered offscreen reference frame ({:?}, layer {}) {}x{} to {}",
+            overlay,
+            layer,
             img.width(),
             img.height(),
             png_path.display()

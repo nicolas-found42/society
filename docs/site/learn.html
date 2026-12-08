@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Learn — Twelve Humans Documentation</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Twelve Humans</span>
+        <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary">
+        <a href="index.html">Quick Starts</a>
+        <a href="learn.html" class="active">Learn</a>
+        <a href="guides.html">Guides</a>
+        <a href="reference.html">Reference</a>
+        <a href="materials.html">200 Materials</a>
+      </nav>
+    </div>
+    <div class="telemetry-strip">
+      <div class="telemetry-strip-inner">
+        <span>SECTION: <strong>LEARN (DEPENDENCY ORDER)</strong></span>
+        <span>CONCEPTS: <strong>8 FOUNDATIONAL HOMES</strong></span>
+        <span>PILLARS: <strong>EMERGENCE · NO LEAKS · CONSERVATION · LEGIBILITY · SPEED</strong></span>
+      </div>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Learn concepts">
+      <h4>Learning Graph Order</h4>
+      <ul>
+        <li><a href="#learn-why">1. Why Twelve Humans</a></li>
+        <li><a href="#learn-determinism">2. Determinism &amp; Cadence</a></li>
+        <li><a href="#learn-materials">3. 200-Material Basis &amp; Rx</a></li>
+        <li><a href="#learn-objects">4. Objects, Tools &amp; Caches</a></li>
+        <li><a href="#learn-world">5. World, Decay &amp; Ecology</a></li>
+        <li><a href="#learn-minds">6. Masked Minds &amp; Language</a></li>
+        <li><a href="#learn-simulation">7. 7-Stage Tick &amp; Invariants</a></li>
+        <li><a href="#learn-observer">8. Model-View &amp; Observation</a></li>
+      </ul>
+      <h4>Related</h4>
+      <ul>
+        <li><a href="index.html">Quick Starts</a></li>
+        <li><a href="guides.html">Task Guides</a></li>
+        <li><a href="reference.html">Full Reference</a></li>
+        <li><a href="materials.html">200 Materials Table</a></li>
+      </ul>
+    </aside>
+
+    <main class="content">
+      <h1>Learn Twelve Humans</h1>
+      <p class="lead">
+        This section introduces every concept in dependency order. Each concept has one home here; every guide and reference entry links back to its heading.
+      </p>
+
+      <h2 id="learn-why">1. Why Twelve Humans</h2>
+      <p>
+        Strategy games script history. They hardcode item types, building menus, recipes of the form <code>A + B = C</code>, and named eras. When a player unlocks "Bronze Working", the engine flips a flag. Nothing physical happened.
+      </p>
+      <p>
+        Twelve Humans removes every shortcut. Twelve adult humans start with zero knowledge, zero language, and bare hands (or an unlabelled physical cache). The observer can never intervene after start. Tools, fire, shelters, food storage, farming, smelting, batteries, switching circuits, written records, and long-distance signal links must emerge solely from continuous material properties, physical operators, and numeric cause-and-effect learning.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Priority</th><th>Design Pillar</th><th>Enforcement</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>1</td><td>Everything emerges from primitives</td><td>No recipes, tech trees, eras, or pre-named item/building classes.</td></tr>
+          <tr><td>2</td><td>No intervention and no leaked knowledge</td><td>Villagers perceive only noisy <a href="reference.html#ref-obs-vec"><code>ObsVec</code></a> channels; <a href="reference.html#ref-inv-05"><code>INV-05</code></a> audits every mind.</td></tr>
+          <tr><td>3</td><td>Conservation and determinism</td><td><a href="reference.html#ref-inv-01"><code>INV-01</code></a>–<a href="reference.html#ref-inv-04"><code>INV-04</code></a> checked automatically; failures dump <code>repro_&lt;seed&gt;_&lt;tick&gt;.bin</code>.</td></tr>
+          <tr><td>4</td><td>Legibility for the observer</td><td>Descriptive physical labels, <a href="reference.html#ref-flight-recorder"><code>FlightRecorder</code></a>, and backward causal chains.</td></tr>
+          <tr><td>5</td><td>Long-horizon speed</td><td>Measured 34.0 sim-years/min (32×32) and 14.7 sim-years/min (64×64) on M5 Pro.</td></tr>
+        </tbody>
+      </table>
+      <p>This foundation unlocks the deterministic execution model in <a href="#learn-determinism">Determinism &amp; Cadence</a>.</p>
+
+      <h2 id="learn-determinism">2. Determinism, Coordinates &amp; Variable Cadence</h2>
+      <p>
+        Multi-decade emergent runs are impossible to debug if re-running the same seed diverges or if saving and reloading shifts the timeline. Wall-clock step sizes, shared RNGs, and unordered hash maps break reproducibility.
+      </p>
+      <p>
+        <code>th-core</code> enforces same-architecture bit-identical determinism on Apple silicon. One 64-bit master seed splits via <a href="reference.html#ref-seed-streams"><code>SeedStreams</code></a> into isolated <a href="reference.html#ref-splitmix64"><code>SplitMix64</code></a> streams for world generation, weather, wildlife, plants, reactions, and every individual human. Changing one human's thinking logic never shifts the weather.
+      </p>
+      <p>
+        World coordinates use IEEE-754 <code>f64</code> meters plus a discrete vertical layer (<code>-2</code> deep ore through <code>+2</code> canopy/roof) in <a href="reference.html#ref-world-pos"><code>WorldPos</code></a>. All floating-point sorts use canonical <code>total_cmp</code>. Step sizes are selected strictly from world state through <a href="reference.html#ref-cadence-tier"><code>CadenceTier</code></a> (<code>Fast</code> 1/60 s, <code>Thinking</code> 0.25 s, <code>Body</code> 60 s, <code>Macro</code> 3600 s). Full world snapshots hash to a 32-byte BLAKE3 digest via <a href="reference.html#ref-canonical-hasher"><code>CanonicalHasher</code></a>.
+      </p>
+      <details class="aside">
+        <summary>Aside: Why canonical negative-zero normalization matters</summary>
+        <p>IEEE-754 distinguishes <code>+0.0</code> and <code>-0.0</code> at the bit level even though they compare equal. <a href="reference.html#ref-canonical-hasher"><code>CanonicalHasher</code></a> maps <code>-0.0</code> to <code>0u32</code>/<code>0u64</code> before hashing so parallel reductions never produce spurious hash mismatches.</p>
+      </details>
+      <p>With deterministic time and space in place, the world can hold physical matter in <a href="#learn-materials">200-Material Basis &amp; Rx</a>.</p>
+
+      <h2 id="learn-materials">3. Matter, Blends &amp; The 200-Material Basis</h2>
+      <p>
+        Modeling individual atoms is too slow for generational runs, yet hardcoding named substances ("iron", "silicon") creates hidden tech trees.
+      </p>
+      <p>
+        <code>th-materials</code> loads all 200 substances from <code>docs/plan/materials_basis_v1.csv</code> into <a href="reference.html#ref-material-table"><code>MaterialTable</code></a>. Every substance is a fixed record of 13 continuous numbers (<a href="reference.html#ref-material-props"><code>MaterialProps</code></a>) measured at 293 K and 1 atm. Fifty-eight substances are raw and can spawn at world creation; 142 are made and appear only through physical transformation. Any solid or fluid part blends up to four materials via <a href="reference.html#ref-material-mix"><code>MaterialMix</code></a> whose fractions normalize and sum to <code>1.0</code> within <code>1e-5</code>.
+      </p>
+      <p>
+        A single signed polarity scale, <code>rx_polarity</code> (<code>-1.0</code> electron donor to <code>+1.0</code> oxidizer/acceptor), unifies three domains without separate recipe tables:
+      </p>
+      <ul>
+        <li><strong>Batteries</strong> (<a href="reference.html#ref-battery-voltage"><code>battery_voltage_v</code></a>): two conductors with distinct <code>Rx</code> in a conducting fluid (<code>H == 0</code>, <code>logσe &gt; -1.0</code>) generate voltage proportional to <code>|Rx_a - Rx_b|</code>.</li>
+        <li><strong>Etching &amp; Refining</strong> (<a href="reference.html#ref-rx-reaction"><code>rx_reaction_rate</code></a>): strong opposite-sign <code>Rx</code> pairs react proportionally to their gap and temperature (e.g., coke reducing hematite ore).</li>
+        <li><strong>Semiconductor Junctions</strong> (<a href="reference.html#ref-diode-junction"><code>is_diode_junction</code></a>): two solids with bandgap <code>0.5–3.6 eV</code> and opposite effective <code>Rx</code> form a one-way junction.</li>
+      </ul>
+      <p>Browse all 200 rows interactively in the <a href="materials.html">200-Material Basis Explorer</a>. Matter becomes shaped tools and structures in <a href="#learn-objects">Objects, Tools &amp; Caches</a>.</p>
+
+      <h2 id="learn-objects">4. Parts, Assemblies, Tool Physics &amp; Behavior Caches</h2>
+      <p>
+        When an engine defines a <code>Knife</code> class or a <code>Shelter</code> class, it restricts what villagers can invent. Instead, every object in Twelve Humans is an <a href="reference.html#ref-assembly-instance"><code>AssemblyInstance</code></a> made of <a href="reference.html#ref-physical-part"><code>PhysicalPart</code></a>s connected by <code>PhysicalJoint</code>s.
+      </p>
+      <p>
+        Any object can be used for any task. Performance comes strictly from geometry (<a href="reference.html#ref-part-geometry"><code>PartGeometry</code></a>) and contact material properties:
+      </p>
+      <ul>
+        <li><strong>Cutting</strong> (<a href="reference.html#ref-evaluate-cut"><code>evaluate_cut</code></a>): cutting pressure is <code>σ_cut = F / (w · 2r)</code>. A sharper edge radius <code>r</code> lowers required force; a thicker spine raises crush waste; higher grip inertia raises stamina cost (<a href="reference.html#ref-inv-06"><code>INV-06</code></a>).</li>
+        <li><strong>Fracture &amp; Work-Hardening</strong> (<a href="reference.html#ref-evaluate-strike"><code>evaluate_strike_fracture</code></a>): striking brittle stone (<code>B &gt; 0.65</code>) flakes off a sharp edge while conserving mass; striking ductile metal (<code>B &lt; 0.35</code>) deforms and work-hardens it.</li>
+        <li><strong>Enclosures</strong> (<a href="reference.html#ref-evaluate-enclosure"><code>evaluate_enclosure</code></a>): joined surfaces that block air and rain create an enclosed interior with its own thermal resistance <code>insulation_r</code> and rain shield.</li>
+        <li><strong>Behavior Caches</strong> (<a href="reference.html#ref-behavior-cache"><code>BehaviorCache</code></a>): stable machines, circuits, and links cache into one of three functional formats (<code>ContinuousMap</code>, <code>LookupTable</code>, <code>ChannelModel</code>) and invalidate immediately if temperature, fatigue, or part count shifts.</li>
+        <li><strong>Physical Marks</strong> (<a href="reference.html#ref-physical-mark"><code>PhysicalMark</code></a>): incised, pigmented, or magnetic marks store serialized rules on objects so knowledge can outlive its author.</li>
+      </ul>
+      <p>Assemblies live inside a dynamic planet governed by <a href="#learn-world">World, Decay &amp; Ecology</a>.</p>
+
+      <h2 id="learn-world">5. Sky, Atmosphere, Unified Decay &amp; Heritable Ecology</h2>
+      <p>
+        Without seasonal scarcity, weather, and spoilage, humans have no physical reason to invent fire, shelter, or storage. <code>th-world</code> and <code>th-ecology</code> couple four continuous systems:
+      </p>
+      <ul>
+        <li><strong>Sky</strong> (<a href="reference.html#ref-compute-sky"><code>compute_sky</code></a>): a pure function of simulation time and latitude driving solar irradiance, day/night light, seasons, and lunar tides.</li>
+        <li><strong>Atmosphere &amp; Water</strong> (<a href="reference.html#ref-fine-region"><code>FineRegion</code></a>): per-patch <a href="reference.html#ref-world-patch"><code>WorldPatch</code></a> tracks O₂, CO₂, water vapor, smoke, pressure, temperature, humidity, wind, rain/snow, downhill water flow, active fires, and forced airflow.</li>
+        <li><strong>Unified Condition &amp; Decay</strong> (<a href="reference.html#ref-update-part-condition"><code>update_part_condition</code></a>): one physical rule drives moisture equilibrium, microbial spoilage, corrosion, and thermal cooking/firing for every object. Cool, dry enclosures slow spoilage naturally.</li>
+        <li><strong>Heritable Ecology</strong> (<a href="reference.html#ref-ecology-state"><code>EcologyState</code></a>): 8 plant species, 7 animal species, and 5 germ species reproduce with inherited traits and small deterministic mutations, enabling emergent farming and multi-generation taming.</li>
+      </ul>
+
+      <figure class="shot-grid">
+        <div class="shot-card">
+          <img src="assets/deep_ore_layer.png" alt="Deep ore layer -2 showing mineral deposits">
+          <figcaption><strong>Layer -2: Deep Mineral Seams</strong>Malachite, iron/magnetite, coal, and halite deposits fixed at world generation.</figcaption>
+        </div>
+        <div class="shot-card">
+          <img src="assets/moisture_overlay.png" alt="Moisture and water overlay">
+          <figcaption><strong>Moisture &amp; Water Flow</strong>Standing and flowing river channels coupled to soil moisture and evaporation.</figcaption>
+        </div>
+        <div class="shot-card">
+          <img src="assets/soil_fertility_overlay.png" alt="Soil fertility overlay">
+          <figcaption><strong>Soil Fertility Gradient</strong>Floodplain fertility driving wild regrowth and cultivated crop harvests.</figcaption>
+        </div>
+      </figure>
+      <p>Surviving this environment requires learning agents, covered in <a href="#learn-minds">Masked Minds &amp; Language</a>.</p>
+
+      <h2 id="learn-minds">6. Masked Minds, Causal Rules, Emergent Language &amp; Social Memory</h2>
+      <p>
+        If an agent can read material IDs or true property values, discovery is fake. <code>th-mind</code> enforces strict sensory masking and bounded numeric cognition with zero heap allocation on the hot thinking loop.
+      </p>
+      <ul>
+        <li><strong>Masked Perception</strong> (<a href="reference.html#ref-obs-vec"><code>ObsVec</code></a>, <a href="reference.html#ref-sense-profile"><code>SenseProfile</code></a>): 6 bare senses start at coarse precision (0.30–0.40); 4 hidden channels (heat flow, magnetism, electricity, bandgap) start strictly at <code>0.0</code> and wake at <code>0.25</code> only upon physical exposure.</li>
+        <li><strong>Survival-Gated Curiosity</strong> (<a href="reference.html#ref-agent-mind"><code>AgentMind</code></a>): curiosity weight scales with the square of survival surplus, <code>W_curiosity = W_max · surplus²</code>. Starving groups focus on survival; secure groups experiment.</li>
+        <li><strong>256-Slot Causal Rule Memory</strong> (<a href="reference.html#ref-rule-bank"><code>RuleBank</code></a>, <a href="reference.html#ref-causal-rule"><code>CausalRule</code></a>): successes widen property intervals and drop irrelevant dimensions (&gt;70% span). Surprises split along the most divergent dimension <code>d*</code> into a sibling rule rather than overwriting past knowledge. Multi-step backward plans (up to 4 steps) collapse into bundled skills after 5 successes.</li>
+        <li><strong>Emergent Language &amp; Society</strong> (<a href="reference.html#ref-lexicon"><code>Lexicon</code></a>, <a href="reference.html#ref-social-memory"><code>SocialMemory</code></a>): villagers start with zero words, coin non-English CV phonetic tokens while demonstrating actions, reach shared agreement at <code>≥ 0.5</code>, and remember up to 64 individuals by kinship, familiarity, trust, favors owed, and grievances.</li>
+      </ul>
+      <details class="aside">
+        <summary>Aside: How specialization emerges without job classes</summary>
+        <p>When a villager's 256 rule slots fill, <code>RuleBank</code> evicts the least-recently-used, lowest-value rule. A person fed by kin stops using foraging rules, evicts them, and fills those slots with craft, thermal, or electrical rules.</p>
+      </details>
+      <p>All subsystems synchronize inside the deterministic loop in <a href="#learn-simulation">7-Stage Tick &amp; Invariants</a>.</p>
+
+      <h2 id="learn-simulation">7. The 7-Stage Master Tick DAG, 21 Operators &amp; Conservation</h2>
+      <p>
+        To prevent read-before-write hazards (<a href="reference.html#ref-inv-07"><code>INV-07</code></a>) and thread-order nondeterminism (<a href="reference.html#ref-inv-04"><code>INV-04</code></a>), every step of <a href="reference.html#ref-simulation"><code>Simulation</code></a> executes seven stages in strict order:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Stage</th><th>Name</th><th>Work Performed</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>1</td><td>Sky &amp; outside inputs</td><td>Compute sun elevation, irradiance, moon phase, and tides.</td></tr>
+          <tr><td>2</td><td>Environment</td><td>Step atmosphere, weather, fires, water flow, and object condition/decay.</td></tr>
+          <tr><td>3</td><td>Bodies &amp; senses</td><td>Update human energy, water, thermoregulation, illness/immunity, pregnancy, and drives.</td></tr>
+          <tr><td>4</td><td>Minds (parallel)</td><td>Run event-driven thinking into per-index buffers via Rayon; writes intentions only.</td></tr>
+          <tr><td>5</td><td>Resolve &amp; act</td><td>Dispatch all 21 physical operators plus survival/social actions in ascending <code>AgentId</code> order across 6 domain modules (<code>mechanical</code>, <code>thermal</code>, <code>chemical</code>, <code>electromagnetic</code>, <code>survival</code>, <code>social</code>).</td></tr>
+          <tr><td>6</td><td>Life &amp; structures</td><td>Step macro ecology, <a href="reference.html#ref-summarized-settlement"><code>SummarizedSettlement</code></a>s, births, deaths, enclosure refreshes, and cache invalidation.</td></tr>
+          <tr><td>7</td><td>Checks &amp; commit</td><td>Verify <a href="reference.html#ref-inv-01"><code>INV-01</code></a>–<a href="reference.html#ref-inv-05"><code>INV-05</code></a>, record <a href="reference.html#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> telemetry, run <a href="reference.html#ref-stall-detector"><code>StallDetector</code></a>, and hash state.</td></tr>
+        </tbody>
+      </table>
+      <p>How the user observes this running world without breaking determinism is the subject of <a href="#learn-observer">Model-View &amp; Observation</a>.</p>
+
+      <h2 id="learn-observer">8. Strict Model-View Separation &amp; Observation</h2>
+      <p>
+        The simulation engine crates (<code>th-core</code> through <code>th-sim</code>) compile with zero rendering, windowing, or UI dependencies. In <code>th-viewer</code>, <a href="reference.html#ref-sim-controller"><code>SimController</code></a> owns the mutable <a href="reference.html#ref-simulation"><code>Simulation</code></a> exclusively on a background thread and publishes immutable <code>Arc&lt;Simulation&gt;</code> <a href="reference.html#ref-snapshot-frame"><code>SnapshotFrame</code></a>s to the UI thread.
+      </p>
+      <p>
+        The UI thread sends only read-only <a href="reference.html#ref-observer-command"><code>ObserverCommand</code></a>s (pause, step, jump, speed, save, load, fork, auto-pause) and inspects state through 9 data overlays, 5 vertical layers, and 5 inspection tools (Person, Object, Patch, Cause Tracer, and the "How far did they get" report). Developer material names stay behind an explicit toggle and never enter villager minds.
+      </p>
+      <figure class="shot-grid">
+        <div class="shot-card">
+          <img src="assets/terrain_surface.png" alt="Base terrain surface view">
+          <figcaption><strong>Base 2D Surface View</strong>Plain physical descriptions plus villager speech tokens.</figcaption>
+        </div>
+        <div class="shot-card">
+          <img src="assets/knowledge_overlay.png" alt="Knowledge and kinship overlay">
+          <figcaption><strong>Who Knows What Overlay</strong>Visualizes rule accumulation across living individuals.</figcaption>
+        </div>
+      </figure>
+    </main>
+  </div>
+
+  <footer>
+    Twelve Humans Documentation · <a href="index.html">Quick Starts</a> · <a href="guides.html">Guides</a> · <a href="reference.html">Reference</a> · <a href="materials.html">200 Materials</a>
+  </footer>
+  <script src="assets/app.js"></script>
+</body>
+</html>
