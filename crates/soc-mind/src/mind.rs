@@ -417,6 +417,7 @@ pub struct AgentMind {
     pub world_model: LatentWorldModel,
     pub cpc: CpcCodec,
     pub peers: PeerFamiliarity,
+    pub affect: crate::affect::AffectMemory,
     pub last_think_s: f64,
     pub last_motor: MotorPrimitive,
     pub last_layer: PolicyLayer,
@@ -444,6 +445,7 @@ impl Default for AgentMind {
             world_model: LatentWorldModel::default(),
             cpc: CpcCodec::default(),
             peers: PeerFamiliarity::default(),
+            affect: Default::default(),
             last_think_s: -1.0,
             last_motor: MotorPrimitive::default(),
             last_layer: PolicyLayer::FastHabit,
@@ -868,6 +870,7 @@ impl AgentMind {
         self.world_model.hash_into(h);
         self.cpc.hash_into(h);
         self.peers.hash_into(h);
+        self.affect.hash_into(h);
         h.write_f64(self.last_think_s);
         self.last_motor.hash_into(h);
         h.write_u8(self.last_layer as u8);

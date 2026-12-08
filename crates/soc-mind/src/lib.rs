@@ -1,3 +1,4 @@
+pub mod affect;
 pub mod cpc;
 pub mod interoception;
 pub mod mind;

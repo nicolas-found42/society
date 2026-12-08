@@ -2562,10 +2562,10 @@ impl Simulation {
         let table = MaterialTable::builtin().expect("builtin 200-material table");
         let sight_r = crate::operators::COMPANY_SIGHT_M.max(40.0);
 
-        let peer_snap: Vec<(AgentId, WorldPos, bool)> = self
+        let peer_snap: Vec<(AgentId, WorldPos, bool, f32)> = self
             .humans
             .iter()
-            .map(|h| (h.id, h.pos, h.alive && !h.is_infant()))
+            .map(|h| (h.id, h.pos, h.alive && !h.is_infant(), h.intero.threat_arousal.max(h.injury_0_1)))
             .collect();
         let action_objects = self.action_objects.as_ref();
         let region = &self.region;
@@ -2759,23 +2759,30 @@ impl Simulation {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, p)| bearing_to(h.pos, p));
 
+            let mut local_distress = 0.0_f32;
             let mut best_peer: Option<(f64, WorldPos)> = None;
             if let Some(objects) = action_objects {
                 let mut nearby = Vec::new();
                 objects.human_grid.query_radius(h.pos.x_m, h.pos.y_m, sight_r, &mut nearby);
                 for &oi in &nearby {
-                    let (oid, opos, adult_alive) = peer_snap[oi as usize];
+                    let (oid, opos, adult_alive, distress) = peer_snap[oi as usize];
                     if adult_alive && oid != h.id {
                         let dist = h.pos.distance_2d_m(opos);
+                        if dist < 8.0 {
+                            local_distress = local_distress.max(distress * (1.0 - dist as f32 / 8.0));
+                        }
                         if best_peer.is_none_or(|(bd, _)| dist < bd) {
                             best_peer = Some((dist, opos));
                         }
                     }
                 }
             } else {
-                for &(oid, opos, adult_alive) in &peer_snap {
+                for &(oid, opos, adult_alive, distress) in &peer_snap {
                     if adult_alive && oid != h.id {
                         let dist = h.pos.distance_2d_m(opos);
+                        if dist < 8.0 {
+                            local_distress = local_distress.max(distress * (1.0 - dist as f32 / 8.0));
+                        }
                         if best_peer.is_none_or(|(bd, _)| dist < bd) {
                             best_peer = Some((dist, opos));
                         }
@@ -2812,8 +2819,10 @@ impl Simulation {
                 None
             };
 
+            let resting = sky.solar_irradiance_w_m2 < 5.0 && h.last_work_j < 1.0;
+            h.mind.affect.update((d / 86_400.0) as f32, local_distress, resting);
             let field = PerceptualField {
-                intero: h.intero,
+                intero: h.mind.affect.anticipate(h.intero, h.traits.emotional_sensitivity),
                 at_hand,
                 nearest_edible,
                 nearest_water,
@@ -3246,6 +3255,8 @@ impl Simulation {
             let mut infant = HumanAgent::new_infant(
                 cid, pos, child_sex, mother_id, father_id, child_gen, child_traits, tissue, water, heat, child_rng, table,
             );
+            infant.band_id = m.band_id;
+            infant.mind.affect.caution = 0.12 * m.mind.affect.caution;
             infant.paced_to_s = self.time.elapsed_s;
             infant.mind.peers.record_kinship(mother_id, 0.5);
             infant.mind.peers.record_kinship(father_id, 0.5);
@@ -3391,6 +3402,13 @@ impl Simulation {
                 agent_id: aid,
                 cause: format!("{c:?}"),
             });
+            for witness in &mut self.humans {
+                if witness.alive && witness.pos.distance_2d_m(pos) < 8.0 {
+                    let closeness = witness.mind.peers.get(aid)
+                        .map_or(0.0, |r| r.kinship_0_1.max(r.familiarity_0_1));
+                    witness.mind.affect.witness_loss(closeness);
+                }
+            }
             let age = self.humans[idx].age_days / 365.0;
             self.push_causal_event(None, Some(aid), None, format!("Agent {} died of {c:?} at age {age:.1} yr", aid.raw()));
         }

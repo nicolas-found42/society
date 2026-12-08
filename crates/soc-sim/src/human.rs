@@ -64,6 +64,7 @@ pub struct InheritedTraits {
     pub strength: f32,
     pub disease_resistance: f32,
     pub inbreeding_coeff: f32,
+    pub emotional_sensitivity: f32,
 }
 
 impl InheritedTraits {
@@ -78,6 +79,7 @@ impl InheritedTraits {
             strength: (1.0 + rng.range_f32(-0.15, 0.15) * s).clamp(0.50, 1.40),
             disease_resistance: (0.575 + rng.range_f32(-0.175, 0.175) * s).clamp(0.10, 0.95),
             inbreeding_coeff: 0.0,
+            emotional_sensitivity: (1.0 + rng.range_f32(-0.25, 0.25) * s).clamp(0.25, 1.75),
         }
     }
 
@@ -90,6 +92,8 @@ impl InheritedTraits {
                 - penalty * 0.40)
                 .clamp(0.10, 0.95),
             inbreeding_coeff: relatedness.clamp(0.0, 1.0),
+            emotional_sensitivity: ((a.emotional_sensitivity + b.emotional_sensitivity) * 0.5
+                + rng.next_normal_f32() * 0.03).clamp(0.25, 1.75),
         }
     }
 
@@ -98,6 +102,7 @@ impl InheritedTraits {
         hasher.write_f32(self.strength);
         hasher.write_f32(self.disease_resistance);
         hasher.write_f32(self.inbreeding_coeff);
+        hasher.write_f32(self.emotional_sensitivity);
     }
 }
 
