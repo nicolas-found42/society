@@ -13,8 +13,10 @@ use crate::settlement::SummarizedSettlement;
 use crate::telemetry::{CausalEvent, FlightEvent, FlightRecorder, StallDetector, StallSignature, WorldEnvelopeSample};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
+use th_core::observability::{EventLevel, OpContext, events, record_event, record_state_transition};
 use th_core::{
     AgentId, AssemblyId, CadenceTier, CanonicalHasher, EnergyLedger, Inventory, MassLedger, PartId, ScenarioConfig,
     SeedStreams, SimTime, SplitMix64, StartKit, StreamDomain, WorldPos,
@@ -265,6 +267,9 @@ pub struct Simulation {
     pub threads: usize,
     #[serde(skip)]
     action_objects: Option<ActionObjects>,
+    /// Optional observability correlation context (never serialized, never affects state hash).
+    #[serde(skip)]
+    pub op_ctx: Option<OpContext>,
 }
 
 impl Simulation {
@@ -385,10 +390,34 @@ impl Simulation {
             causal_log: Vec::new(),
             threads: 1,
             action_objects: None,
+            op_ctx: None,
         };
         sim.mass_ledger = MassLedger::from_start(&sim.inventory());
         sim.energy_ledger.start_j = sim.stored_energy_j(table);
         Ok(sim)
+    }
+
+    /// Attach an observability operation context (never affects deterministic state hash).
+    pub fn set_op_context(&mut self, ctx: OpContext) {
+        let sim_ctx = ctx.for_component("th-sim");
+        if self.time.tick == 0 {
+            let hash_hex: String = self.state_hash().iter().map(|b| format!("{b:02x}")).collect();
+            record_event(
+                &sim_ctx,
+                events::SIM_INITIALIZED,
+                EventLevel::Info,
+                json!({
+                    "seed": self.seed(),
+                    "fine_grid_size": self.config.fine_grid_size,
+                    "climate": format!("{:?}", self.config.climate),
+                    "start_kit": format!("{:?}", self.config.start_kit),
+                    "living_agents": self.living_count(),
+                    "assemblies": self.assemblies.len(),
+                    "state_hash": hash_hex,
+                }),
+            );
+        }
+        self.op_ctx = Some(sim_ctx);
     }
 
     /// The resolved world seed.
@@ -435,13 +464,33 @@ impl Simulation {
                 i += 1;
             }
         }
+        let people_count = people.len();
+        let goods_count = goods.len();
         self.settlements.push(SummarizedSettlement::new(id, pos, people, goods));
+        if let Some(ctx) = &self.op_ctx {
+            record_state_transition(
+                ctx,
+                &format!("settlement:{}", id.raw()),
+                "full",
+                "summarized",
+                "summarize_group",
+                json!({
+                    "tick": self.time.tick,
+                    "seed": self.seed(),
+                    "people_count": people_count,
+                    "goods_count": goods_count,
+                }),
+            );
+        }
         self.settlements.len() - 1
     }
 
     /// Return a summarized settlement's people and goods to full simulation.
     pub fn expand_settlement(&mut self, idx: usize) {
         let s = self.settlements.remove(idx);
+        let settlement_id = s.id;
+        let people_count = s.people.len();
+        let goods_count = s.goods.len();
         let now = self.time.elapsed_s;
         // The settlement stepped their bodies while they were away.
         self.humans.extend(s.people.into_iter().map(|mut h| {
@@ -451,6 +500,21 @@ impl Simulation {
         self.humans.sort_by_key(|h| h.id.raw());
         self.assemblies.extend(s.goods);
         self.assemblies.sort_by_key(|a| a.instance_id.raw());
+        if let Some(ctx) = &self.op_ctx {
+            record_state_transition(
+                ctx,
+                &format!("settlement:{}", settlement_id.raw()),
+                "summarized",
+                "full",
+                "expand_settlement",
+                json!({
+                    "tick": self.time.tick,
+                    "seed": self.seed(),
+                    "people_count": people_count,
+                    "goods_count": goods_count,
+                }),
+            );
+        }
     }
 
     /// Fresh per-material inventory of every store in the world.
@@ -1897,6 +1961,29 @@ impl Simulation {
         (self.energy_ledger.start_j.abs() * self.config.constants.energy_tolerance_rel).max(100.0)
     }
 
+    fn record_violation(&mut self, v: &InvariantViolation) {
+        self.flight_recorder.push(FlightEvent::InvariantWarning {
+            tick: v.tick,
+            detail: v.to_string(),
+        });
+        if let Some(ctx) = &self.op_ctx {
+            let hash_hex: String = self.state_hash().iter().map(|b| format!("{b:02x}")).collect();
+            record_event(
+                ctx,
+                events::SIM_INVARIANT_VIOLATION,
+                EventLevel::Error,
+                json!({
+                    "kind": format!("{:?}", v.kind),
+                    "tick": v.tick,
+                    "elapsed_days": self.time.total_days(),
+                    "seed": self.seed(),
+                    "message": v.message,
+                    "state_hash": hash_hex,
+                }),
+            );
+        }
+    }
+
     #[inline(never)]
     fn stage7_checks_and_commit(&mut self, table: &MaterialTable) -> (bool, Option<InvariantViolation>) {
         if !self.region.is_valid()
@@ -1904,19 +1991,19 @@ impl Simulation {
             || !self.assemblies.iter().all(AssemblyInstance::is_valid)
             || !self.settlements.iter().all(SummarizedSettlement::is_valid)
         {
-            return (
-                false,
-                Some(InvariantViolation {
-                    kind: InvariantKind::Inv03NumericValidity,
-                    tick: self.time.tick,
-                    message: "NaN, infinity, negative mass, or out-of-bounds value detected".into(),
-                }),
-            );
+            let v = InvariantViolation {
+                kind: InvariantKind::Inv03NumericValidity,
+                tick: self.time.tick,
+                message: "NaN, infinity, negative mass, or out-of-bounds value detected".into(),
+            };
+            self.record_violation(&v);
+            return (false, Some(v));
         }
 
         if self.time.elapsed_s - self.last_conservation_check_s >= 60.0 {
             self.last_conservation_check_s = self.time.elapsed_s;
             if let Some(v) = self.check_conservation(table) {
+                self.record_violation(&v);
                 return (false, Some(v));
             }
         }
@@ -1925,14 +2012,13 @@ impl Simulation {
             self.last_audit_check_s = self.time.elapsed_s;
             for h in self.humans.iter().chain(self.settlements.iter().flat_map(|st| &st.people)) {
                 if h.alive && !h.mind.rule_bank.audit_no_leak(&h.mind.senses) {
-                    return (
-                        false,
-                        Some(InvariantViolation {
-                            kind: InvariantKind::Inv05NoLeakedKnowledge,
-                            tick: self.time.tick,
-                            message: format!("Agent {} holds a rule referencing an unwoken hidden sense", h.id.raw()),
-                        }),
-                    );
+                    let v = InvariantViolation {
+                        kind: InvariantKind::Inv05NoLeakedKnowledge,
+                        tick: self.time.tick,
+                        message: format!("Agent {} holds a rule referencing an unwoken hidden sense", h.id.raw()),
+                    };
+                    self.record_violation(&v);
+                    return (false, Some(v));
                 }
             }
         }
@@ -1945,6 +2031,21 @@ impl Simulation {
             let thresh = self.config.constants.stall_velocity_threshold;
             if let Some(sig) = self.stall_detector.push_sample(&sample, win, thresh, self.capabilities.handled_em_matter) {
                 self.flight_recorder.push(FlightEvent::StallDetected { tick: self.time.tick, signature: sig });
+                if let Some(ctx) = &self.op_ctx {
+                    record_event(
+                        ctx,
+                        events::SIM_STALL_DETECTED,
+                        EventLevel::Warn,
+                        json!({
+                            "signature": format!("{sig:?}"),
+                            "description": sig.as_str(),
+                            "tick": self.time.tick,
+                            "elapsed_days": self.time.total_days(),
+                            "seed": self.seed(),
+                            "velocity": self.stall_detector.last_velocity,
+                        }),
+                    );
+                }
             }
             self.samples.push(sample);
             sampled = true;
@@ -2070,6 +2171,7 @@ impl Simulation {
         // current across steps and discard them before returning the world to its caller.
         self.action_objects = Some(ActionObjects::new(&self.region, &self.assemblies));
         let mut result = (RunOutcome::Completed, None);
+        let mut next_progress_day = (self.time.total_days() / 365.0).floor() * 365.0 + 365.0;
         while self.time.elapsed_s < end_s {
             let res = self.step();
             if let Some(v) = res.violation {
@@ -2088,6 +2190,24 @@ impl Simulation {
                 if stop_on_stall {
                     result = (RunOutcome::Stalled(sig), None);
                     break;
+                }
+            }
+            if self.op_ctx.is_some() && self.time.total_days() >= next_progress_day {
+                next_progress_day += 365.0;
+                if let Some(ctx) = &self.op_ctx {
+                    record_event(
+                        ctx,
+                        events::SIM_PROGRESS,
+                        EventLevel::Info,
+                        json!({
+                            "seed": self.seed(),
+                            "tick": self.time.tick,
+                            "elapsed_days": self.time.total_days(),
+                            "living_agents": self.living_count(),
+                            "births_cum": self.births_cum,
+                            "samples_collected": self.samples.len(),
+                        }),
+                    );
                 }
             }
         }
