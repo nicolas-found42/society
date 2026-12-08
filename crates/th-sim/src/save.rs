@@ -1,5 +1,9 @@
 use crate::engine::Simulation;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::Path;
+use std::time::Instant;
+use th_core::observability::{EventLevel, OpContext, build_version, events, record_event};
 use th_core::SimulationConstants;
 use thiserror::Error;
 
@@ -7,6 +11,19 @@ use thiserror::Error;
 /// and stored assemblies record their enclosure.
 pub const SAVE_SCHEMA_VERSION: u32 = 2;
 pub const ENGINE_BUILD_TAG: &str = "twelve-humans-0.1.0";
+
+fn hex_hash(h: &[u8; 32]) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn save_error_kind(err: &SaveError) -> (&'static str, &'static str) {
+    match err {
+        SaveError::UnsupportedSchema { .. } => ("save_decoder", "unsupported_schema"),
+        SaveError::StateMismatch => ("save_decoder", "state_mismatch"),
+        SaveError::Bincode(_) => ("save_decoder", "bincode"),
+        SaveError::Io(_) => ("filesystem", "io"),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SaveError {
@@ -43,7 +60,7 @@ impl SaveFile {
         Self {
             header: SaveHeader {
                 schema_version: SAVE_SCHEMA_VERSION,
-                engine_build: ENGINE_BUILD_TAG.to_string(),
+                engine_build: build_version(),
                 state_hash,
                 tick: sim.time.tick,
                 seed: sim.config.seed_value(),
@@ -79,22 +96,199 @@ impl SaveFile {
         Ok(save)
     }
 
-    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), SaveError> {
-        let bytes = self.to_bytes()?;
-        std::fs::write(path, bytes)?;
-        Ok(())
+    pub fn save_to_path(&self, path: &Path) -> Result<(), SaveError> {
+        let ctx = self
+            .sim
+            .op_ctx
+            .as_ref()
+            .map(|c| c.for_component("th-sim.save"))
+            .unwrap_or_else(|| OpContext::new("th-sim.save"));
+        self.save_to_path_with_ctx(path, &ctx)
     }
 
-    pub fn load_from_path(path: &std::path::Path) -> Result<Self, SaveError> {
-        let bytes = std::fs::read(path)?;
-        Self::from_bytes(&bytes)
+    /// Atomically write a save file (write temp sibling, then rename) and emit structured audit events.
+    pub fn save_to_path_with_ctx(&self, path: &Path, ctx: &OpContext) -> Result<(), SaveError> {
+        let ctx = ctx.for_component("th-sim.save");
+        let t0 = Instant::now();
+        record_event(
+            &ctx,
+            events::SAVE_STARTED,
+            EventLevel::Info,
+            json!({
+                "path": path.display().to_string(),
+                "tick": self.header.tick,
+                "seed": self.header.seed,
+                "schema_version": self.header.schema_version,
+                "state_hash": hex_hash(&self.header.state_hash),
+            }),
+        );
+
+        let result: Result<usize, SaveError> = (|| {
+            let bytes = self.to_bytes()?;
+            let len = bytes.len();
+            let tmp_name = format!(
+                "{}.tmp.{}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "save".to_string()),
+                std::process::id()
+            );
+            let tmp_path = path.with_file_name(tmp_name);
+            if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(SaveError::Io(e));
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(SaveError::Io(e));
+            }
+            Ok(len)
+        })();
+
+        let duration_ms = t0.elapsed().as_millis() as u64;
+        match result {
+            Ok(bytes_written) => {
+                record_event(
+                    &ctx,
+                    events::SAVE_COMPLETED,
+                    EventLevel::Info,
+                    json!({
+                        "path": path.display().to_string(),
+                        "bytes": bytes_written,
+                        "tick": self.header.tick,
+                        "seed": self.header.seed,
+                        "state_hash": hex_hash(&self.header.state_hash),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let (dependency, error_kind) = save_error_kind(&err);
+                record_event(
+                    &ctx,
+                    events::SAVE_FAILED,
+                    EventLevel::Error,
+                    json!({
+                        "path": path.display().to_string(),
+                        "tick": self.header.tick,
+                        "seed": self.header.seed,
+                        "dependency": dependency,
+                        "error_kind": error_kind,
+                        "error": err.to_string(),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, SaveError> {
+        let ctx = OpContext::new("th-sim.save");
+        Self::load_from_path_with_ctx(path, &ctx)
+    }
+
+    /// Load a save file from disk and emit structured start/complete/failure audit events.
+    pub fn load_from_path_with_ctx(path: &Path, ctx: &OpContext) -> Result<Self, SaveError> {
+        let ctx = ctx.for_component("th-sim.save");
+        let t0 = Instant::now();
+        record_event(
+            &ctx,
+            events::LOAD_STARTED,
+            EventLevel::Info,
+            json!({
+                "path": path.display().to_string(),
+                "expected_schema_version": SAVE_SCHEMA_VERSION,
+            }),
+        );
+
+        let result: Result<Self, SaveError> = (|| {
+            let bytes = std::fs::read(path)?;
+            Self::from_bytes(&bytes)
+        })();
+
+        let duration_ms = t0.elapsed().as_millis() as u64;
+        match result {
+            Ok(save) => {
+                record_event(
+                    &ctx,
+                    events::LOAD_COMPLETED,
+                    EventLevel::Info,
+                    json!({
+                        "path": path.display().to_string(),
+                        "schema_version": save.header.schema_version,
+                        "engine_build": save.header.engine_build,
+                        "tick": save.header.tick,
+                        "seed": save.header.seed,
+                        "state_hash": hex_hash(&save.header.state_hash),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+                Ok(save)
+            }
+            Err(err) => {
+                let (dependency, error_kind) = save_error_kind(&err);
+                let found_schema = match &err {
+                    SaveError::UnsupportedSchema { found } => Some(*found),
+                    _ => None,
+                };
+                record_event(
+                    &ctx,
+                    events::LOAD_FAILED,
+                    EventLevel::Error,
+                    json!({
+                        "path": path.display().to_string(),
+                        "expected_schema_version": SAVE_SCHEMA_VERSION,
+                        "found_schema_version": found_schema,
+                        "dependency": dependency,
+                        "error_kind": error_kind,
+                        "error": err.to_string(),
+                        "duration_ms": duration_ms,
+                    }),
+                );
+                Err(err)
+            }
+        }
     }
 
     /// Create a labeled "What-If" fork with modified universal constants (PRD 7.3).
     pub fn fork_with_constants(&self, new_constants: SimulationConstants, note: String) -> Self {
+        let ctx = self
+            .sim
+            .op_ctx
+            .as_ref()
+            .map(|c| c.for_component("th-sim.save"))
+            .unwrap_or_else(|| OpContext::new("th-sim.save"));
+        self.fork_with_constants_with_ctx(new_constants, note, &ctx)
+    }
+
+    pub fn fork_with_constants_with_ctx(
+        &self,
+        new_constants: SimulationConstants,
+        note: String,
+        ctx: &OpContext,
+    ) -> Self {
         let mut forked = self.sim.clone();
+        let prev = forked.config.constants;
         forked.config.constants = new_constants;
-        Self::from_sim(&forked, Some(self.header.state_hash), Some(note))
+        let out = Self::from_sim(&forked, Some(self.header.state_hash), Some(note.clone()));
+        record_event(
+            &ctx.for_component("th-sim.save"),
+            events::FORK_CREATED,
+            EventLevel::Info,
+            json!({
+                "seed": out.header.seed,
+                "tick": out.header.tick,
+                "parent_run_hash": hex_hash(&self.header.state_hash),
+                "fork_hash": hex_hash(&out.header.state_hash),
+                "note": note,
+                "curiosity_w_max": { "from": prev.curiosity_w_max, "to": new_constants.curiosity_w_max },
+                "airflow_heat_boost": { "from": prev.airflow_heat_boost, "to": new_constants.airflow_heat_boost },
+                "decay_rate_scale": { "from": prev.decay_rate_scale, "to": new_constants.decay_rate_scale },
+            }),
+        );
+        out
     }
 }
 

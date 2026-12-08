@@ -1,8 +1,13 @@
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
+use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
+use th_core::observability::{
+    EventLevel, OpContext, QueryFilter, SearchStatus, default_log_dir, events, parse_timestamp_ms,
+    query_evidence, record_event, record_op_completed, record_op_failed, record_op_started,
+};
 use th_core::{
     AssemblyId, ClimatePreset, PartId, ScenarioConfig, SettlementId, SplitMix64, StartKit, WorldPos,
 };
@@ -15,6 +20,9 @@ use th_sim::{RunOutcome, SaveFile, Simulation};
 #[derive(Parser)]
 #[command(name = "twelve-humans-cli", about = "Headless runner, fuzzer, determinism auditor, and benchmark for Twelve Humans")]
 struct Cli {
+    /// Optional operation ID to correlate events across invocations (defaults to TH_OP_ID or a fresh ID).
+    #[arg(long, global = true)]
+    op_id: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -96,6 +104,36 @@ enum Commands {
     },
     /// Validate the 200-material CSV table (PRD 12.1).
     ValidateMaterials,
+    /// Query persisted structured evidence by time range, operation ID, or event filters.
+    QueryEvidence {
+        /// Directory containing events.jsonl (defaults to TH_LOG_DIR or .th-logs).
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        /// Filter by operation ID (matches both op_id and parent_op_id).
+        #[arg(long)]
+        op_id: Option<String>,
+        /// Inclusive start time (UTC ISO-8601 e.g. 2026-12-08T00:00:00Z, or epoch milliseconds).
+        #[arg(long)]
+        since: Option<String>,
+        /// Inclusive end time (UTC ISO-8601 e.g. 2026-12-08T01:00:00Z, or epoch milliseconds).
+        #[arg(long)]
+        until: Option<String>,
+        /// Filter by event name prefix (e.g. "save." or "sim.invariant").
+        #[arg(long)]
+        event: Option<String>,
+        /// Filter by severity level (info, warn, error).
+        #[arg(long)]
+        level: Option<String>,
+        /// Filter by component name (e.g. "th-cli", "th-sim", "th-viewer").
+        #[arg(long)]
+        component: Option<String>,
+        /// Filter by environment tag (e.g. "local", "test").
+        #[arg(long)]
+        env: Option<String>,
+        /// Maximum number of matching events to return.
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+    },
 }
 
 fn load_scenario(path: Option<PathBuf>, seed: u64) -> Result<ScenarioConfig, String> {
@@ -114,25 +152,131 @@ fn format_hash(h: &[u8; 32]) -> String {
     h.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+fn format_full_hash(h: &[u8; 32]) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn make_ctx(op_id: Option<String>) -> OpContext {
+    let resolved = op_id
+        .or_else(|| std::env::var("TH_OP_ID").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match resolved {
+        Some(id) => OpContext::with_op_id("th-cli", id),
+        None => OpContext::new("th-cli"),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let ctx = make_ctx(cli.op_id);
     match cli.command {
-        Commands::ValidateMaterials => match MaterialTable::builtin() {
-            Ok(t) => {
-                println!(
-                    "PASS: validated {} materials ({} raw, {} made, {} fold-in candidates).",
-                    t.all().len(),
-                    t.raw_count(),
-                    t.all().len() - t.raw_count(),
-                    t.all().iter().filter(|r| r.fold_in_candidate).count()
-                );
+        Commands::QueryEvidence {
+            log_dir,
+            op_id,
+            since,
+            until,
+            event,
+            level,
+            component,
+            env,
+            limit,
+        } => {
+            let since_ms = match since {
+                Some(ref s) => match parse_timestamp_ms(s) {
+                    Ok(ms) => Some(ms),
+                    Err(e) => {
+                        eprintln!("Invalid --since timestamp: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let until_ms = match until {
+                Some(ref u) => match parse_timestamp_ms(u) {
+                    Ok(ms) => Some(ms),
+                    Err(e) => {
+                        eprintln!("Invalid --until timestamp: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let level_parsed = match level {
+                Some(ref l) => match EventLevel::parse(l) {
+                    Some(lv) => Some(lv),
+                    None => {
+                        eprintln!("Invalid --level '{l}' (expected info, warn, or error)");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let filter = QueryFilter {
+                log_dir: log_dir.unwrap_or_else(default_log_dir),
+                op_id,
+                since_ms,
+                until_ms,
+                event_prefix: event,
+                level: level_parsed,
+                component,
+                env,
+                limit,
+            };
+            let result = query_evidence(filter);
+            match serde_json::to_string_pretty(&result) {
+                Ok(out) => println!("{out}"),
+                Err(e) => {
+                    eprintln!("Failed to serialize query result: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if result.search_metadata.status == SearchStatus::Unavailable {
+                ExitCode::FAILURE
+            } else {
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                ExitCode::FAILURE
+        }
+        Commands::ValidateMaterials => {
+            let t0 = Instant::now();
+            record_op_started(&ctx, "validate-materials", json!({}));
+            match MaterialTable::builtin() {
+                Ok(t) => {
+                    let total = t.all().len();
+                    let raw = t.raw_count();
+                    let made = total - raw;
+                    let fold_in = t.all().iter().filter(|r| r.fold_in_candidate).count();
+                    record_op_completed(
+                        &ctx,
+                        "validate-materials",
+                        t0.elapsed().as_millis() as u64,
+                        json!({
+                            "total": total,
+                            "raw": raw,
+                            "made": made,
+                            "fold_in_candidates": fold_in,
+                        }),
+                    );
+                    println!(
+                        "PASS: validated {total} materials ({raw} raw, {made} made, {fold_in} fold-in candidates)."
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    record_op_failed(
+                        &ctx,
+                        "validate-materials",
+                        t0.elapsed().as_millis() as u64,
+                        "materials_csv",
+                        "validation_error",
+                        &e.to_string(),
+                        json!({}),
+                    );
+                    eprintln!("FAIL: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Commands::Run {
             scenario,
             seed,
@@ -142,9 +286,32 @@ fn main() -> ExitCode {
             telemetry_jsonl,
             stop_on_stall,
         } => {
+            let t0 = Instant::now();
+            record_op_started(
+                &ctx,
+                "run",
+                json!({
+                    "scenario": scenario.as_ref().map(|p| p.display().to_string()),
+                    "seed_arg": seed,
+                    "days": days,
+                    "threads": threads,
+                    "stop_on_stall": stop_on_stall,
+                    "has_save_out": save_out.is_some(),
+                    "has_telemetry_jsonl": telemetry_jsonl.is_some(),
+                }),
+            );
             let cfg = match load_scenario(scenario, seed) {
                 Ok(c) => c,
                 Err(e) => {
+                    record_op_failed(
+                        &ctx,
+                        "run",
+                        t0.elapsed().as_millis() as u64,
+                        "scenario_file",
+                        "scenario_error",
+                        &e,
+                        json!({}),
+                    );
                     eprintln!("Scenario error: {e}");
                     return ExitCode::FAILURE;
                 }
@@ -152,36 +319,127 @@ fn main() -> ExitCode {
             let mut sim = match Simulation::new(cfg) {
                 Ok(s) => s,
                 Err(e) => {
+                    record_op_failed(
+                        &ctx,
+                        "run",
+                        t0.elapsed().as_millis() as u64,
+                        "sim_init",
+                        "init_error",
+                        &e,
+                        json!({}),
+                    );
                     eprintln!("Init error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
             sim.set_threads(threads);
-            let t0 = Instant::now();
+            sim.set_op_context(ctx.clone());
+
             let (outcome, violation) = sim.run_for_days_with(days, stop_on_stall, write_stall_repro);
             let elapsed = t0.elapsed().as_secs_f64();
+            let duration_ms = t0.elapsed().as_millis() as u64;
 
             if let Some(v) = violation {
                 let repro_name = format!("repro_{}_{}.bin", sim.config.seed, sim.time.tick);
-                let _ = SaveFile::from_sim(&sim, None, Some(v.to_string()))
-                    .save_to_path(std::path::Path::new(&repro_name));
-                eprintln!("INVARIANT FAILURE: {v} (wrote {repro_name})");
+                let repro_res = SaveFile::from_sim(&sim, None, Some(v.to_string()))
+                    .save_to_path_with_ctx(std::path::Path::new(&repro_name), &ctx);
+                let repro_written = repro_res.is_ok();
+                if let Err(ref save_err) = repro_res {
+                    eprintln!("INVARIANT FAILURE: {v} (failed to write {repro_name}: {save_err})");
+                } else {
+                    eprintln!("INVARIANT FAILURE: {v} (wrote {repro_name})");
+                }
+                record_op_failed(
+                    &ctx,
+                    "run",
+                    duration_ms,
+                    "simulation",
+                    &format!("{:?}", v.kind),
+                    &v.to_string(),
+                    json!({
+                        "seed": sim.seed(),
+                        "tick": v.tick,
+                        "elapsed_days": sim.time.total_days(),
+                        "repro_path": repro_name,
+                        "repro_written": repro_written,
+                        "repro_error": repro_res.err().map(|e| e.to_string()),
+                    }),
+                );
                 return ExitCode::FAILURE;
             }
             if let Some(path) = save_out
-                && let Err(e) = SaveFile::from_sim(&sim, None, None).save_to_path(&path)
+                && let Err(e) = SaveFile::from_sim(&sim, None, None).save_to_path_with_ctx(&path, &ctx)
             {
+                record_op_failed(
+                    &ctx,
+                    "run",
+                    t0.elapsed().as_millis() as u64,
+                    "filesystem",
+                    "save_error",
+                    &e.to_string(),
+                    json!({ "path": path.display().to_string() }),
+                );
                 eprintln!("Failed to save {}: {e}", path.display());
                 return ExitCode::FAILURE;
             }
             if let Some(path) = telemetry_jsonl {
-                if let Err(e) = std::fs::write(&path, th_sim::telemetry::telemetry_to_jsonl(&sim.samples)) {
+                let jsonl = match th_sim::telemetry::try_telemetry_to_jsonl(&sim.samples) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        record_op_failed(
+                            &ctx,
+                            "run",
+                            t0.elapsed().as_millis() as u64,
+                            "telemetry_encoder",
+                            "encode_error",
+                            &e.to_string(),
+                            json!({ "path": path.display().to_string() }),
+                        );
+                        eprintln!("Failed to encode telemetry {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Err(e) = std::fs::write(&path, jsonl) {
+                    record_op_failed(
+                        &ctx,
+                        "run",
+                        t0.elapsed().as_millis() as u64,
+                        "filesystem",
+                        "io_error",
+                        &e.to_string(),
+                        json!({ "path": path.display().to_string() }),
+                    );
                     eprintln!("Failed to write telemetry {}: {e}", path.display());
                     return ExitCode::FAILURE;
                 }
                 // PRD 9.1: companion binary column file alongside the JSONL index.
                 let bin_path = path.with_extension("cols.bin");
-                if let Err(e) = std::fs::write(&bin_path, th_sim::telemetry::telemetry_to_bin(&sim.samples)) {
+                let bin = match th_sim::telemetry::try_telemetry_to_bin(&sim.samples) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        record_op_failed(
+                            &ctx,
+                            "run",
+                            t0.elapsed().as_millis() as u64,
+                            "telemetry_encoder",
+                            "encode_error",
+                            &e.to_string(),
+                            json!({ "path": bin_path.display().to_string() }),
+                        );
+                        eprintln!("Failed to encode telemetry {}: {e}", bin_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Err(e) = std::fs::write(&bin_path, bin) {
+                    record_op_failed(
+                        &ctx,
+                        "run",
+                        t0.elapsed().as_millis() as u64,
+                        "filesystem",
+                        "io_error",
+                        &e.to_string(),
+                        json!({ "path": bin_path.display().to_string() }),
+                    );
                     eprintln!("Failed to write telemetry {}: {e}", bin_path.display());
                     return ExitCode::FAILURE;
                 }
@@ -190,6 +448,22 @@ fn main() -> ExitCode {
             for h in sim.humans.iter().filter(|h| !h.alive) {
                 *deaths.entry(format!("{:?}", h.death_cause)).or_default() += 1;
             }
+            let final_hash = sim.state_hash();
+            record_op_completed(
+                &ctx,
+                "run",
+                t0.elapsed().as_millis() as u64,
+                json!({
+                    "seed": sim.seed(),
+                    "outcome": format!("{outcome:?}"),
+                    "tick": sim.time.tick,
+                    "elapsed_days": sim.time.total_days(),
+                    "living": sim.living_count(),
+                    "births": sim.births_cum,
+                    "state_hash": format_full_hash(&final_hash),
+                    "samples_collected": sim.samples.len(),
+                }),
+            );
             println!("Deaths by cause: {deaths:?}");
             println!(
                 "Run seed={} outcome={:?} days={:.1} living={} births={} v1=[fire={},edge={},shelter={},winter={},gen2={}] maxT={:.0}K minEdge={:.2}um maxV={:.2}V maxFreq={:.0}Hz maxRange={:.0}m hash={} wall={:.2}s",
@@ -208,7 +482,7 @@ fn main() -> ExitCode {
                 sim.capabilities.max_controlled_voltage_v,
                 sim.capabilities.max_switching_freq_hz,
                 sim.capabilities.max_signal_range_m,
-                format_hash(&sim.state_hash()),
+                format_hash(&final_hash),
                 elapsed
             );
             ExitCode::SUCCESS
@@ -222,20 +496,46 @@ fn main() -> ExitCode {
             with_distant_settlement,
             require_v1,
         } => {
+            let t0 = Instant::now();
+            record_op_started(
+                &ctx,
+                "sweep",
+                json!({
+                    "seeds": seeds,
+                    "start_seed": start_seed,
+                    "days": days,
+                    "grid_size": grid_size,
+                    "small_cache": small_cache,
+                    "with_distant_settlement": with_distant_settlement,
+                    "require_v1": require_v1,
+                }),
+            );
             if seeds == 0 || start_seed.checked_add(seeds - 1).is_none() || !days.is_finite() || days <= 0.0 {
-                eprintln!("A sweep needs a nonempty seed range and a positive, finite duration.");
+                let msg = "A sweep needs a nonempty seed range and a positive, finite duration.";
+                record_op_failed(&ctx, "sweep", 0, "cli_args", "invalid_args", msg, json!({}));
+                eprintln!("{msg}");
                 return ExitCode::FAILURE;
             }
             let base = ScenarioConfig { fine_grid_size: grid_size, ..Default::default() };
             if let Err(err) = base.validate() {
+                record_op_failed(
+                    &ctx,
+                    "sweep",
+                    0,
+                    "scenario_config",
+                    "invalid_config",
+                    &err.to_string(),
+                    json!({}),
+                );
                 eprintln!("Invalid sweep configuration: {err}");
                 return ExitCode::FAILURE;
             }
             if require_v1 && (seeds < 30 || days < 16.0 * 365.0 || small_cache || with_distant_settlement) {
-                eprintln!("The v1 gate requires at least 30 mild, bare-hands seeds, at least 16 simulated years, and all founders in full simulation.");
+                let msg = "The v1 gate requires at least 30 mild, bare-hands seeds, at least 16 simulated years, and all founders in full simulation.";
+                record_op_failed(&ctx, "sweep", 0, "cli_args", "invalid_v1_gate", msg, json!({}));
+                eprintln!("{msg}");
                 return ExitCode::FAILURE;
             }
-            let t0 = Instant::now();
             let mut inv_failures = 0u64;
             let mut v1_passed = 0u64;
             let mut v1_events = [0u64; 5];
@@ -270,6 +570,14 @@ fn main() -> ExitCode {
                 .into_par_iter()
                 .map(|i| {
                     let seed = start_seed + i;
+                    let seed_ctx = ctx.child("th-cli.sweep_seed");
+                    let seed_t0 = Instant::now();
+                    record_event(
+                        &seed_ctx,
+                        events::SWEEP_SEED_STARTED,
+                        EventLevel::Info,
+                        json!({ "seed": seed, "days": days, "grid_size": grid_size }),
+                    );
                     let cfg = ScenarioConfig {
                         seed: th_core::SeedSpec::Fixed(seed),
                         fine_grid_size: grid_size,
@@ -282,6 +590,7 @@ fn main() -> ExitCode {
                         ..base.clone()
                     };
                     let mut sim = Simulation::new(cfg).expect("valid sweep scenario");
+                    sim.set_op_context(seed_ctx.clone());
                     if with_distant_settlement {
                         let group: Vec<th_core::AgentId> = sim.humans.iter().rev().take(4).map(|h| h.id).collect();
                         sim.summarize_group(SettlementId(1), &group);
@@ -289,11 +598,26 @@ fn main() -> ExitCode {
                     let (outcome, violation) = sim.run_for_days_with(days, false, write_stall_repro);
                     if let Some(v) = violation {
                         let repro = format!("repro_{}_{}.bin", seed, sim.time.tick);
-                        if let Err(err) = SaveFile::from_sim(&sim, None, Some(v.to_string()))
-                            .save_to_path(std::path::Path::new(&repro))
-                        {
+                        let save_res = SaveFile::from_sim(&sim, None, Some(v.to_string()))
+                            .save_to_path_with_ctx(std::path::Path::new(&repro), &seed_ctx);
+                        let repro_written = save_res.is_ok();
+                        if let Err(ref err) = save_res {
                             eprintln!("Seed {seed}: could not write {repro}: {err}");
                         }
+                        record_event(
+                            &seed_ctx,
+                            events::SWEEP_SEED_FAILED,
+                            EventLevel::Error,
+                            json!({
+                                "seed": seed,
+                                "tick": v.tick,
+                                "kind": format!("{:?}", v.kind),
+                                "error": v.to_string(),
+                                "repro_path": repro,
+                                "repro_written": repro_written,
+                                "duration_ms": seed_t0.elapsed().as_millis() as u64,
+                            }),
+                        );
                         return SweepSeedResult {
                             seed,
                             outcome,
@@ -338,6 +662,20 @@ fn main() -> ExitCode {
                         m6: c.max_switching_freq_hz > 0.0,
                         m7: sim.settlements.iter().any(|s| s.symbols_received > 0),
                     };
+                    record_event(
+                        &seed_ctx,
+                        events::SWEEP_SEED_COMPLETED,
+                        EventLevel::Info,
+                        json!({
+                            "seed": result.seed,
+                            "outcome": format!("{:?}", result.outcome),
+                            "simulated_days": result.simulated_days,
+                            "living": result.living,
+                            "births": result.births,
+                            "v1": result.v1,
+                            "duration_ms": seed_t0.elapsed().as_millis() as u64,
+                        }),
+                    );
                     println!(
                         "Seed {}: {:?} after {:.2} days with {} alive and {} births, v1={:?}",
                         result.seed, result.outcome, result.simulated_days, result.living, result.births, result.v1_events,
@@ -397,13 +735,38 @@ fn main() -> ExitCode {
                     eprintln!("FAIL: v1 long-horizon gate (requires zero invariant failures and at least 10%, but fewer than 100%, reaching all five milestones)");
                 }
             }
+            let summary_payload = json!({
+                "seeds": seeds,
+                "start_seed": start_seed,
+                "inv_failures": inv_failures,
+                "extinctions": extinctions,
+                "v1_passed": v1_passed,
+                "require_v1": require_v1,
+                "v1_pass": v1_pass,
+            });
             if inv_failures > 0 || (require_v1 && !v1_pass) {
+                record_op_failed(
+                    &ctx,
+                    "sweep",
+                    t0.elapsed().as_millis() as u64,
+                    "simulation",
+                    if inv_failures > 0 { "invariant_failure" } else { "v1_gate_failed" },
+                    "sweep failed gate or invariants",
+                    summary_payload,
+                );
                 ExitCode::FAILURE
             } else {
+                record_op_completed(&ctx, "sweep", t0.elapsed().as_millis() as u64, summary_payload);
                 ExitCode::SUCCESS
             }
         }
         Commands::DeterminismAudit { seed, steps, threads } => {
+            let t0 = Instant::now();
+            record_op_started(
+                &ctx,
+                "determinism-audit",
+                json!({ "seed": seed, "steps": steps, "threads": threads }),
+            );
             let cfg = ScenarioConfig {
                 seed: th_core::SeedSpec::Fixed(seed),
                 fine_grid_size: 32,
@@ -414,6 +777,15 @@ fn main() -> ExitCode {
             s1.set_threads(1);
             for _ in 0..steps {
                 if let Some(v) = s1.step().violation {
+                    record_op_failed(
+                        &ctx,
+                        "determinism-audit",
+                        t0.elapsed().as_millis() as u64,
+                        "simulation",
+                        &format!("{:?}", v.kind),
+                        &v.to_string(),
+                        json!({ "branch": "straight_1t", "tick": v.tick }),
+                    );
                     eprintln!("FAIL: invariant violation during audit: {v}");
                     return ExitCode::FAILURE;
                 }
@@ -441,19 +813,52 @@ fn main() -> ExitCode {
             }
             let h_mt = s3.state_hash();
 
+            let reload_ok = h_straight == h_reload;
+            let mt_ok = h_straight == h_mt;
+            let passed = reload_ok && mt_ok;
+            let audit_payload = json!({
+                "seed": seed,
+                "steps": steps,
+                "threads": threads,
+                "straight_1t_hash": format_full_hash(&h_straight),
+                "save_reload_hash": format_full_hash(&h_reload),
+                "parallel_mt_hash": format_full_hash(&h_mt),
+                "save_reload_matches": reload_ok,
+                "parallel_matches": mt_ok,
+                "passed": passed,
+            });
+            record_event(
+                &ctx,
+                events::AUDIT_DETERMINISM_RESULT,
+                if passed { EventLevel::Info } else { EventLevel::Error },
+                audit_payload.clone(),
+            );
+
             println!("Straight (1T):   {}", format_hash(&h_straight));
             println!("Save/Reload:     {}", format_hash(&h_reload));
             println!("Parallel ({threads}T):   {}", format_hash(&h_mt));
 
-            if h_straight == h_reload && h_straight == h_mt {
+            if passed {
+                record_op_completed(&ctx, "determinism-audit", t0.elapsed().as_millis() as u64, audit_payload);
                 println!("PASS: INV-04 bit-identical across straight, save/reload, and {threads} threads.");
                 ExitCode::SUCCESS
             } else {
+                record_op_failed(
+                    &ctx,
+                    "determinism-audit",
+                    t0.elapsed().as_millis() as u64,
+                    "simulation",
+                    "inv04_divergence",
+                    "INV-04 hash divergence detected",
+                    audit_payload,
+                );
                 eprintln!("FAIL: INV-04 hash divergence detected!");
                 ExitCode::FAILURE
             }
         }
         Commands::FuzzTools { trials, seed } => {
+            let t0 = Instant::now();
+            record_op_started(&ctx, "fuzz-tools", json!({ "trials": trials, "seed": seed }));
             let table = MaterialTable::builtin().unwrap();
             let mut rng = SplitMix64::new(seed);
             let target = PhysicalPart::new(
@@ -464,6 +869,8 @@ fn main() -> ExitCode {
                 293.0,
             );
             let mut failures = 0usize;
+            let mut logged_failures = 0usize;
+            const MAX_LOGGED_FUZZ_FAILURES: usize = 50;
             for i in 0..trials {
                 let mat_id = 1 + (rng.next_usize(20) as u16); // solid lithics/metals
                 let sharp_r = rng.range_f32(0.05, 50.0);
@@ -507,12 +914,37 @@ fn main() -> ExitCode {
                     && out_a.control_cost_j < out_b.control_cost_j)
                 {
                     failures += 1;
+                    if logged_failures < MAX_LOGGED_FUZZ_FAILURES {
+                        logged_failures += 1;
+                        record_event(
+                            &ctx,
+                            events::FUZZ_TRIAL_FAILED,
+                            EventLevel::Error,
+                            json!({
+                                "trial": i,
+                                "seed": seed,
+                                "mat_id": mat_id,
+                                "domain": "cutting",
+                                "sharp_r": sharp_r,
+                                "blunt_r": blunt_r,
+                            }),
+                        );
+                    }
                 }
                 // 2. Heating: higher temperature raises thermal energy monotonically.
                 let cold_p = PhysicalPart::new(PartId(10), MaterialMix::pure(mat_id), a.parts[0].geom, light_m, 290.0);
                 let hot_p = PhysicalPart::new(PartId(11), MaterialMix::pure(mat_id), a.parts[0].geom, light_m, 650.0);
                 if hot_p.thermal_energy_j(table) <= cold_p.thermal_energy_j(table) {
                     failures += 1;
+                    if logged_failures < MAX_LOGGED_FUZZ_FAILURES {
+                        logged_failures += 1;
+                        record_event(
+                            &ctx,
+                            events::FUZZ_TRIAL_FAILED,
+                            EventLevel::Error,
+                            json!({ "trial": i, "seed": seed, "mat_id": mat_id, "domain": "heating" }),
+                        );
+                    }
                 }
                 // 3. Bending vs brittle fracture: brittle (B > 0.9) fractures; ductile (B < 0.15) work-hardens.
                 let striker = PhysicalPart::new(PartId(12), MaterialMix::pure(3), PartGeometry::from_box_and_edge(0.1, 0.1, 0.08, 0.8, 4000.0, 1.2), 0.8, 293.0);
@@ -522,18 +954,51 @@ fn main() -> ExitCode {
                 let f_ductile = evaluate_strike_fracture(&striker, &mut ductile, 18.0, PartId(16), table);
                 if !(f_brittle.fractured && !f_ductile.fractured && ductile.work_hardening > 0.0) {
                     failures += 1;
+                    if logged_failures < MAX_LOGGED_FUZZ_FAILURES {
+                        logged_failures += 1;
+                        record_event(
+                            &ctx,
+                            events::FUZZ_TRIAL_FAILED,
+                            EventLevel::Error,
+                            json!({ "trial": i, "seed": seed, "mat_id": mat_id, "domain": "fracture" }),
+                        );
+                    }
                 }
                 // 4. Conducting: larger Rx gap between conductors in electrolyte yields higher voltage.
                 let v_small = battery_voltage_v(&table.get(81).props, &table.get(82).props, &table.get(121).props);
                 let v_large = battery_voltage_v(&table.get(94).props, &table.get(81).props, &table.get(121).props);
                 if !(v_large > v_small && v_small > 0.0) {
                     failures += 1;
+                    if logged_failures < MAX_LOGGED_FUZZ_FAILURES {
+                        logged_failures += 1;
+                        record_event(
+                            &ctx,
+                            events::FUZZ_TRIAL_FAILED,
+                            EventLevel::Error,
+                            json!({ "trial": i, "seed": seed, "mat_id": mat_id, "domain": "conducting" }),
+                        );
+                    }
                 }
             }
             if failures == 0 {
+                record_op_completed(
+                    &ctx,
+                    "fuzz-tools",
+                    t0.elapsed().as_millis() as u64,
+                    json!({ "trials": trials, "seed": seed, "failures": 0 }),
+                );
                 println!("PASS: INV-06 tool-behavior fuzzer passed {trials}/{trials} random trials across cutting, heating, bending/fracture, and conducting.");
                 ExitCode::SUCCESS
             } else {
+                record_op_failed(
+                    &ctx,
+                    "fuzz-tools",
+                    t0.elapsed().as_millis() as u64,
+                    "tool_math",
+                    "inv06_violation",
+                    &format!("INV-06 violated in {failures}/{trials} pairs"),
+                    json!({ "trials": trials, "seed": seed, "failures": failures, "logged_failures": logged_failures }),
+                );
                 eprintln!("FAIL: INV-06 violated in {failures}/{trials} pairs.");
                 ExitCode::FAILURE
             }
@@ -545,9 +1010,30 @@ fn main() -> ExitCode {
             airflow_heat_boost,
             decay_rate_scale,
         } => {
-            let loaded = match SaveFile::load_from_path(&save) {
+            let t0 = Instant::now();
+            record_op_started(
+                &ctx,
+                "fork-replay",
+                json!({
+                    "save": save.display().to_string(),
+                    "days": days,
+                    "curiosity_w_max": curiosity_w_max,
+                    "airflow_heat_boost": airflow_heat_boost,
+                    "decay_rate_scale": decay_rate_scale,
+                }),
+            );
+            let loaded = match SaveFile::load_from_path_with_ctx(&save, &ctx) {
                 Ok(s) => s,
                 Err(e) => {
+                    record_op_failed(
+                        &ctx,
+                        "fork-replay",
+                        t0.elapsed().as_millis() as u64,
+                        "save_file",
+                        "load_error",
+                        &e.to_string(),
+                        json!({ "save": save.display().to_string() }),
+                    );
                     eprintln!("Failed to load save: {e}");
                     return ExitCode::FAILURE;
                 }
@@ -562,50 +1048,95 @@ fn main() -> ExitCode {
             if let Some(v) = decay_rate_scale {
                 new_c.decay_rate_scale = v;
             }
-            let forked_save = loaded.fork_with_constants(new_c, "CLI fork-replay".into());
+            let forked_save = loaded.fork_with_constants_with_ctx(new_c, "CLI fork-replay".into(), &ctx);
             if let Err(err) = forked_save.sim.config.validate() {
+                record_op_failed(
+                    &ctx,
+                    "fork-replay",
+                    t0.elapsed().as_millis() as u64,
+                    "scenario_config",
+                    "invalid_fork_settings",
+                    &err.to_string(),
+                    json!({}),
+                );
                 eprintln!("Invalid fork settings: {err}");
                 return ExitCode::FAILURE;
             }
             let mut base_sim = loaded.sim;
             let mut fork_sim = forked_save.sim;
+            base_sim.set_op_context(ctx.child("th-sim.baseline"));
+            fork_sim.set_op_context(ctx.child("th-sim.fork"));
             for (name, sim) in [("baseline", &mut base_sim), ("fork", &mut fork_sim)] {
                 let (_, violation) = sim.run_for_days_with(days, false, write_stall_repro);
                 if let Some(v) = violation {
+                    record_op_failed(
+                        &ctx,
+                        "fork-replay",
+                        t0.elapsed().as_millis() as u64,
+                        "simulation",
+                        &format!("{:?}", v.kind),
+                        &v.to_string(),
+                        json!({ "branch": name, "tick": v.tick }),
+                    );
                     eprintln!("{name} failed invariant: {v}");
                     return ExitCode::FAILURE;
                 }
             }
 
+            let base_hash = base_sim.state_hash();
+            let fork_hash = fork_sim.state_hash();
+            record_op_completed(
+                &ctx,
+                "fork-replay",
+                t0.elapsed().as_millis() as u64,
+                json!({
+                    "baseline_hash": format_full_hash(&base_hash),
+                    "fork_hash": format_full_hash(&fork_hash),
+                    "baseline_living": base_sim.living_count(),
+                    "fork_living": fork_sim.living_count(),
+                }),
+            );
             println!(
                 "Baseline after +{days:.0}d: living={} maxT={:.0}K rules={} hash={}",
                 base_sim.living_count(),
                 base_sim.capabilities.max_controlled_temp_k,
                 base_sim.samples.last().map_or(0, |s| s.total_unique_causal_rules),
-                format_hash(&base_sim.state_hash()),
+                format_hash(&base_hash),
             );
             println!(
                 "Forked   after +{days:.0}d: living={} maxT={:.0}K rules={} hash={}",
                 fork_sim.living_count(),
                 fork_sim.capabilities.max_controlled_temp_k,
                 fork_sim.samples.last().map_or(0, |s| s.total_unique_causal_rules),
-                format_hash(&fork_sim.state_hash()),
+                format_hash(&fork_hash),
             );
             ExitCode::SUCCESS
         }
         Commands::Benchmark { days, grid_size } => {
+            let t0 = Instant::now();
+            record_op_started(&ctx, "benchmark", json!({ "days": days, "grid_size": grid_size }));
             let cfg = ScenarioConfig {
                 seed: th_core::SeedSpec::Fixed(101),
                 fine_grid_size: grid_size,
                 ..Default::default()
             };
             let mut sim = Simulation::new(cfg).unwrap();
+            sim.set_op_context(ctx.clone());
             let initial_people = sim.living_count();
 
-            let t0 = Instant::now();
+            let t_run = Instant::now();
             let (outcome, viol) = sim.run_for_days(days, false);
-            let wall_s = t0.elapsed().as_secs_f64();
+            let wall_s = t_run.elapsed().as_secs_f64();
             if let Some(v) = viol {
+                record_op_failed(
+                    &ctx,
+                    "benchmark",
+                    t0.elapsed().as_millis() as u64,
+                    "simulation",
+                    &format!("{:?}", v.kind),
+                    &v.to_string(),
+                    json!({ "tick": v.tick }),
+                );
                 eprintln!("Benchmark failed invariant: {v}");
                 return ExitCode::FAILURE;
             }
@@ -628,6 +1159,19 @@ fn main() -> ExitCode {
             let us_per_patch = us_per_step / (patches as f64);
             let us_per_founder = us_per_step / f64::from(initial_people.max(1));
 
+            record_op_completed(
+                &ctx,
+                "benchmark",
+                t0.elapsed().as_millis() as u64,
+                json!({
+                    "outcome": format!("{outcome:?}"),
+                    "years_per_min": years_per_min,
+                    "us_per_step": us_per_step,
+                    "save_bytes": bytes.len(),
+                    "save_ms": save_ms,
+                    "load_ms": load_ms,
+                }),
+            );
             println!("=== Milestone 0 Benchmark (grid {grid_size}x{grid_size} = {patches} patches) ===");
             println!("Outcome:          {outcome:?}");
             println!("Population:       {initial_people} founders, {} alive at end", sim.living_count());

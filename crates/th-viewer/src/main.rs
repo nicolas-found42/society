@@ -5,8 +5,14 @@ use clap::Parser;
 use controller::{ObserverCommand, SimController};
 use eframe::egui;
 use render::{OverlayMode, patch_rgb, render_offscreen_png};
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
+use th_core::observability::{
+    EventLevel, OpContext, events, record_event, record_op_completed, record_op_failed,
+    record_op_started,
+};
 use th_core::{AgentId, AssemblyId, ScenarioConfig};
 use th_materials::MaterialTable;
 use th_objects::describe_assembly;
@@ -32,6 +38,9 @@ struct Args {
     /// Vertical layer for offscreen render (-2..=2).
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     layer: i8,
+    /// Optional operation ID to correlate events (defaults to TH_OP_ID or a fresh ID).
+    #[arg(long)]
+    op_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,21 +401,80 @@ impl eframe::App for ViewerApp {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let mut sim = if let Some(save_path) = args.load_save {
-        SaveFile::load_from_path(&save_path)?.sim
-    } else if let Some(scen_path) = args.scenario {
-        let src = std::fs::read_to_string(scen_path)?;
-        Simulation::new(ScenarioConfig::from_toml(&src)?)?
+    let t0 = Instant::now();
+    let ctx = args
+        .op_id
+        .clone()
+        .or_else(|| std::env::var("TH_OP_ID").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|id| OpContext::with_op_id("th-viewer", id))
+        .unwrap_or_else(|| OpContext::new("th-viewer"));
+    let mode = if args.render_offscreen.is_some() {
+        "offscreen"
     } else {
-        let cfg = ScenarioConfig {
-            seed: th_core::SeedSpec::Fixed(args.seed),
-            ..Default::default()
-        };
-        Simulation::new(cfg)?
+        "interactive"
     };
+    record_op_started(
+        &ctx,
+        "viewer",
+        json!({
+            "mode": mode,
+            "seed": args.seed,
+            "scenario": args.scenario.as_ref().map(|p| p.display().to_string()),
+            "load_save": args.load_save.as_ref().map(|p| p.display().to_string()),
+            "offscreen_days": args.offscreen_days,
+            "overlay": args.overlay,
+            "layer": args.layer,
+        }),
+    );
+
+    let sim_res: Result<Simulation, Box<dyn std::error::Error>> = (|| {
+        if let Some(save_path) = &args.load_save {
+            Ok(SaveFile::load_from_path_with_ctx(save_path, &ctx)?.sim)
+        } else if let Some(scen_path) = &args.scenario {
+            let src = std::fs::read_to_string(scen_path)?;
+            Ok(Simulation::new(ScenarioConfig::from_toml(&src)?)?)
+        } else {
+            let cfg = ScenarioConfig {
+                seed: th_core::SeedSpec::Fixed(args.seed),
+                ..Default::default()
+            };
+            Ok(Simulation::new(cfg)?)
+        }
+    })();
+
+    let mut sim = match sim_res {
+        Ok(s) => s,
+        Err(e) => {
+            record_op_failed(
+                &ctx,
+                "viewer",
+                t0.elapsed().as_millis() as u64,
+                "viewer_init",
+                "init_error",
+                &e.to_string(),
+                json!({ "mode": mode }),
+            );
+            return Err(e);
+        }
+    };
+    sim.set_op_context(ctx.clone());
 
     if let Some(png_path) = args.render_offscreen {
-        let _ = sim.run_for_days(args.offscreen_days, false);
+        let (outcome, violation) = sim.run_for_days(args.offscreen_days, false);
+        if let Some(v) = violation {
+            record_op_failed(
+                &ctx,
+                "viewer",
+                t0.elapsed().as_millis() as u64,
+                "simulation",
+                &format!("{:?}", v.kind),
+                &v.to_string(),
+                json!({ "mode": "offscreen", "tick": v.tick, "seed": sim.seed() }),
+            );
+            return Err(Box::new(v));
+        }
         let overlay = match args.overlay.as_str() {
             "temperature" => OverlayMode::Temperature,
             "moisture" => OverlayMode::Moisture,
@@ -420,7 +488,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let layer = args.layer.clamp(-2, 2);
         let img = render_offscreen_png(&sim, overlay, layer, 8);
-        img.save(&png_path)?;
+        if let Err(e) = img.save(&png_path) {
+            record_op_failed(
+                &ctx,
+                "viewer",
+                t0.elapsed().as_millis() as u64,
+                "filesystem",
+                "png_save_error",
+                &e.to_string(),
+                json!({ "path": png_path.display().to_string() }),
+            );
+            return Err(Box::new(e));
+        }
+        record_event(
+            &ctx,
+            events::VIEWER_OFFSCREEN_RENDERED,
+            EventLevel::Info,
+            json!({
+                "outcome": format!("{outcome:?}"),
+                "overlay": format!("{overlay:?}"),
+                "layer": layer,
+                "width": img.width(),
+                "height": img.height(),
+                "path": png_path.display().to_string(),
+                "tick": sim.time.tick,
+                "seed": sim.seed(),
+            }),
+        );
+        record_op_completed(
+            &ctx,
+            "viewer",
+            t0.elapsed().as_millis() as u64,
+            json!({ "mode": "offscreen", "outcome": format!("{outcome:?}") }),
+        );
         println!(
             "Rendered offscreen reference frame ({:?}, layer {}) {}x{} to {}",
             overlay,
@@ -438,10 +538,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_title("Twelve Humans — Deep Simulator Observer"),
         ..Default::default()
     };
-    eframe::run_native(
+    let run_res = eframe::run_native(
         "Twelve Humans",
         options,
-        Box::new(|_cc| Ok(Box::new(ViewerApp::new(sim)))),
-    )?;
-    Ok(())
+        Box::new(move |_cc| Ok(Box::new(ViewerApp::new(sim)))),
+    );
+    match run_res {
+        Ok(()) => {
+            record_op_completed(
+                &ctx,
+                "viewer",
+                t0.elapsed().as_millis() as u64,
+                json!({ "mode": "interactive" }),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            record_op_failed(
+                &ctx,
+                "viewer",
+                t0.elapsed().as_millis() as u64,
+                "eframe",
+                "gui_error",
+                &e.to_string(),
+                json!({ "mode": "interactive" }),
+            );
+            Err(Box::new(e))
+        }
+    }
 }

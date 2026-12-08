@@ -1,8 +1,10 @@
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use th_core::observability::{EventLevel, OpContext, events, record_event, record_state_transition};
 use th_sim::{SaveFile, Simulation};
 
 /// Read-only observer commands sent from the UI thread to the background simulation thread (PRD 8.1 & 8.4).
@@ -37,10 +39,15 @@ pub struct SimController {
     cmd_tx: Sender<ObserverCommand>,
     snap_rx: Receiver<SnapshotFrame>,
     worker: Option<JoinHandle<()>>,
+    session_ctx: OpContext,
 }
 
 impl SimController {
     pub fn spawn(initial_sim: Simulation) -> (Self, SnapshotFrame) {
+        let session_ctx = initial_sim
+            .op_ctx
+            .clone()
+            .unwrap_or_else(|| OpContext::new("th-viewer"));
         let initial_frame = SnapshotFrame {
             sim: Arc::new(initial_sim.clone()),
             paused: true,
@@ -49,8 +56,9 @@ impl SimController {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ObserverCommand>();
         let (snap_tx, snap_rx) = mpsc::channel::<SnapshotFrame>();
 
+        let worker_ctx = session_ctx.for_component("th-viewer.worker");
         let worker = thread::spawn(move || {
-            run_worker(initial_sim, cmd_rx, snap_tx);
+            run_worker(initial_sim, cmd_rx, snap_tx, worker_ctx);
         });
 
         (
@@ -58,13 +66,26 @@ impl SimController {
                 cmd_tx,
                 snap_rx,
                 worker: Some(worker),
+                session_ctx,
             },
             initial_frame,
         )
     }
 
     pub fn send(&self, cmd: ObserverCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        let cmd_name = command_name(&cmd);
+        if let Err(err) = self.cmd_tx.send(cmd) {
+            record_event(
+                &self.session_ctx,
+                events::VIEWER_CHANNEL_ERROR,
+                EventLevel::Error,
+                json!({
+                    "direction": "ui_to_worker",
+                    "command": cmd_name,
+                    "error": err.to_string(),
+                }),
+            );
+        }
     }
 
     /// Non-blocking drain returning the most recent immutable snapshot frame, if any arrived.
@@ -86,11 +107,27 @@ impl Drop for SimController {
     }
 }
 
+fn command_name(cmd: &ObserverCommand) -> &'static str {
+    match cmd {
+        ObserverCommand::SetPaused(_) => "set_paused",
+        ObserverCommand::SetSpeed(_) => "set_speed",
+        ObserverCommand::StepOnce => "step_once",
+        ObserverCommand::RunDays(_) => "run_days",
+        ObserverCommand::Save(_) => "save",
+        ObserverCommand::Load(_) => "load",
+        ObserverCommand::ForkCuriosity(_) => "fork_curiosity",
+        ObserverCommand::SetAutoPause { .. } => "set_auto_pause",
+        ObserverCommand::Shutdown => "shutdown",
+    }
+}
+
 fn run_worker(
     mut sim: Simulation,
     cmd_rx: Receiver<ObserverCommand>,
     snap_tx: Sender<SnapshotFrame>,
+    worker_ctx: OpContext,
 ) {
+    sim.set_op_context(worker_ctx.clone());
     let mut paused = true;
     let mut steps_per_batch: usize = 2;
     let mut auto_pause_firsts = true;
@@ -100,11 +137,22 @@ fn run_worker(
     let mut status_msg = "Observer mode active — zero intervention enforced.".to_string();
 
     let publish = |sim: &Simulation, paused: bool, status_msg: &str| {
-        let _ = snap_tx.send(SnapshotFrame {
+        if let Err(err) = snap_tx.send(SnapshotFrame {
             sim: Arc::new(sim.clone()),
             paused,
             status_msg: status_msg.to_string(),
-        });
+        }) {
+            record_event(
+                &worker_ctx,
+                events::VIEWER_CHANNEL_ERROR,
+                EventLevel::Warn,
+                json!({
+                    "direction": "worker_to_ui",
+                    "tick": sim.time.tick,
+                    "error": err.to_string(),
+                }),
+            );
+        }
     };
 
     loop {
@@ -124,6 +172,16 @@ fn run_worker(
         if let Some(cmd) = cmd_opt {
             match cmd {
                 ObserverCommand::SetPaused(p) => {
+                    if paused != p {
+                        record_state_transition(
+                            &worker_ctx,
+                            "viewer.playback",
+                            if paused { "paused" } else { "running" },
+                            if p { "paused" } else { "running" },
+                            "user_toggle",
+                            json!({ "tick": sim.time.tick }),
+                        );
+                    }
                     paused = p;
                     publish(&sim, paused, &status_msg);
                 }
@@ -150,50 +208,92 @@ fn run_worker(
                         auto_pause_firsts,
                         auto_pause_stall,
                         auto_pause_extinction,
+                        &worker_ctx,
                     );
                     publish(&sim, paused, &status_msg);
                 }
                 ObserverCommand::RunDays(days) => {
+                    let cmd_ctx = worker_ctx.child("th-viewer.run_days");
                     paused = true;
+                    record_event(
+                        &cmd_ctx,
+                        events::VIEWER_COMMAND,
+                        EventLevel::Info,
+                        json!({ "command": "run_days", "days": days, "start_tick": sim.time.tick }),
+                    );
                     let (outcome, viol) = sim.run_for_days(days, false);
                     last_first_count = sim.causal_log.len();
                     if let Some(v) = viol {
                         status_msg = format!("Paused: invariant violation {v}");
+                        record_state_transition(
+                            &cmd_ctx,
+                            "viewer.playback",
+                            "running",
+                            "paused",
+                            "invariant_violation",
+                            json!({ "tick": v.tick, "kind": format!("{:?}", v.kind), "error": v.to_string() }),
+                        );
                     } else {
                         status_msg = format!("Advanced +{days:.0}d ({outcome:?}).");
                     }
                     publish(&sim, paused, &status_msg);
                 }
                 ObserverCommand::Save(path) => {
-                    match SaveFile::from_sim(&sim, None, None).save_to_path(&path) {
+                    let cmd_ctx = worker_ctx.child("th-viewer.save");
+                    match SaveFile::from_sim(&sim, None, None).save_to_path_with_ctx(&path, &cmd_ctx) {
                         Ok(()) => status_msg = format!("Saved snapshot to {}", path.display()),
                         Err(e) => status_msg = format!("Save failed: {e}"),
                     }
                     publish(&sim, paused, &status_msg);
                 }
                 ObserverCommand::Load(path) => {
-                    match SaveFile::load_from_path(&path) {
+                    let cmd_ctx = worker_ctx.child("th-viewer.load");
+                    match SaveFile::load_from_path_with_ctx(&path, &cmd_ctx) {
                         Ok(loaded) => {
+                            let prev_seed = sim.seed();
+                            let prev_tick = sim.time.tick;
                             sim = loaded.sim;
+                            sim.set_op_context(worker_ctx.clone());
                             paused = true;
                             last_first_count = sim.causal_log.len();
                             status_msg = format!("Loaded snapshot from {}", path.display());
+                            record_state_transition(
+                                &cmd_ctx,
+                                "viewer.world",
+                                &format!("seed:{prev_seed}@tick:{prev_tick}"),
+                                &format!("seed:{}@tick:{}", sim.seed(), sim.time.tick),
+                                "user_load",
+                                json!({ "path": path.display().to_string() }),
+                            );
                         }
                         Err(e) => status_msg = format!("Load failed: {e}"),
                     }
                     publish(&sim, paused, &status_msg);
                 }
                 ObserverCommand::ForkCuriosity(scale) => {
+                    let cmd_ctx = worker_ctx.child("th-viewer.fork");
                     let mut c = sim.config.constants;
                     c.curiosity_w_max *= scale;
-                    let forked = SaveFile::from_sim(&sim, None, None)
-                        .fork_with_constants(c, format!("Viewer fork: curiosity x{scale:.2}"));
+                    let forked = SaveFile::from_sim(&sim, None, None).fork_with_constants_with_ctx(
+                        c,
+                        format!("Viewer fork: curiosity x{scale:.2}"),
+                        &cmd_ctx,
+                    );
                     sim = forked.sim;
+                    sim.set_op_context(worker_ctx.clone());
                     last_first_count = sim.causal_log.len();
                     status_msg = format!("Forked run with curiosity x{scale:.2}.");
                     publish(&sim, paused, &status_msg);
                 }
-                ObserverCommand::Shutdown => break,
+                ObserverCommand::Shutdown => {
+                    record_event(
+                        &worker_ctx,
+                        events::VIEWER_COMMAND,
+                        EventLevel::Info,
+                        json!({ "command": "shutdown", "tick": sim.time.tick }),
+                    );
+                    break;
+                }
             }
             continue;
         }
@@ -208,6 +308,7 @@ fn run_worker(
                 auto_pause_firsts,
                 auto_pause_stall,
                 auto_pause_extinction,
+                &worker_ctx,
             );
             publish(&sim, paused, &status_msg);
         }
@@ -224,17 +325,34 @@ fn advance_steps(
     auto_pause_firsts: bool,
     auto_pause_stall: bool,
     auto_pause_extinction: bool,
+    worker_ctx: &OpContext,
 ) {
     for _ in 0..n {
         let res = sim.step();
         if let Some(v) = res.violation {
             *paused = true;
             *status_msg = format!("Paused: invariant violation {v}");
+            record_state_transition(
+                worker_ctx,
+                "viewer.playback",
+                "running",
+                "paused",
+                "invariant_violation",
+                json!({ "tick": v.tick, "kind": format!("{:?}", v.kind), "error": v.to_string() }),
+            );
             break;
         }
         if auto_pause_extinction && sim.living_count() == 0 {
             *paused = true;
             *status_msg = "Auto-paused: last human died (extinction).".into();
+            record_state_transition(
+                worker_ctx,
+                "viewer.playback",
+                "running",
+                "paused",
+                "auto_pause_extinction",
+                json!({ "tick": sim.time.tick }),
+            );
             break;
         }
         if auto_pause_stall && sim.stall_detector.stalled {
@@ -242,6 +360,14 @@ fn advance_steps(
             *status_msg = format!(
                 "Auto-paused: stall detected ({:?}).",
                 sim.stall_detector.diagnosis
+            );
+            record_state_transition(
+                worker_ctx,
+                "viewer.playback",
+                "running",
+                "paused",
+                "auto_pause_stall",
+                json!({ "tick": sim.time.tick, "diagnosis": format!("{:?}", sim.stall_detector.diagnosis) }),
             );
             break;
         }
@@ -251,6 +377,14 @@ fn advance_steps(
             *paused = true;
             if let Some(ev) = sim.causal_log.last() {
                 *status_msg = format!("Auto-paused on event: {}", ev.summary);
+                record_state_transition(
+                    worker_ctx,
+                    "viewer.playback",
+                    "running",
+                    "paused",
+                    "auto_pause_first",
+                    json!({ "tick": ev.tick, "summary": ev.summary }),
+                );
             }
             break;
         }

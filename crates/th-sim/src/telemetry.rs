@@ -8,20 +8,28 @@ pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 pub enum TelemetryError {
     #[error("unsupported telemetry schema version {found} (expected {TELEMETRY_SCHEMA_VERSION})")]
     UnsupportedSchema { found: u32 },
+    #[error("telemetry encoding error: {0}")]
+    Encode(String),
     #[error("telemetry decoding error: {0}")]
     Decode(String),
 }
 
 /// JSONL telemetry: a header line with the schema version, then one sample per line.
 pub fn telemetry_to_jsonl(samples: &[WorldEnvelopeSample]) -> String {
+    try_telemetry_to_jsonl(samples).unwrap_or_else(|_| {
+        format!("{{\"telemetry_schema_version\":{TELEMETRY_SCHEMA_VERSION}}}\n")
+    })
+}
+
+/// Fallible JSONL serializer that surfaces encoding errors instead of silently dropping samples.
+pub fn try_telemetry_to_jsonl(samples: &[WorldEnvelopeSample]) -> Result<String, TelemetryError> {
     let mut out = format!("{{\"telemetry_schema_version\":{TELEMETRY_SCHEMA_VERSION}}}\n");
     for s in samples {
-        if let Ok(line) = serde_json::to_string(s) {
-            out.push_str(&line);
-            out.push('\n');
-        }
+        let line = serde_json::to_string(s).map_err(|e| TelemetryError::Encode(e.to_string()))?;
+        out.push_str(&line);
+        out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// Read JSONL telemetry written by [`telemetry_to_jsonl`].
@@ -40,7 +48,13 @@ pub fn telemetry_from_jsonl(text: &str) -> Result<Vec<WorldEnvelopeSample>, Tele
 
 /// Binary column file: the schema version, then the samples.
 pub fn telemetry_to_bin(samples: &[WorldEnvelopeSample]) -> Vec<u8> {
-    bincode::serialize(&(TELEMETRY_SCHEMA_VERSION, samples)).unwrap_or_default()
+    try_telemetry_to_bin(samples).unwrap_or_default()
+}
+
+/// Fallible binary column serializer that surfaces encoding errors instead of returning empty bytes.
+pub fn try_telemetry_to_bin(samples: &[WorldEnvelopeSample]) -> Result<Vec<u8>, TelemetryError> {
+    bincode::serialize(&(TELEMETRY_SCHEMA_VERSION, samples))
+        .map_err(|e| TelemetryError::Encode(e.to_string()))
 }
 
 /// Read a binary file written by [`telemetry_to_bin`]; the version is checked first.
