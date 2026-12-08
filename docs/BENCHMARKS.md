@@ -1,40 +1,49 @@
-# Benchmark & Verification Report — Twelve Humans
+# Twelve Humans benchmark and verification report
 
-Measured on the reference machine (OQ-03):
-- **Hardware:** Apple M5 Pro, 18 CPU cores, 48 GB RAM (51,539,607,552 bytes), arm64
-- **OS:** macOS 27.0.1 (Build 26A434)
-- **Toolchain:** `rustc 1.99.0`, `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`)
+Reference machine: 18-core Apple M5 Pro, 48 GB RAM, arm64, macOS 27.0.1 (26A434). Release builds use Rust 1.99.0 with thin LTO.
 
-## Milestone 0 Hardware Benchmarks (Section 10 Budgets)
+## Headless throughput
 
-| Grid Size | Patches | Simulated Span | Wall Time | Speed (sim-yr / real-min) | Target | Step Cost | Patch Cost | Save Size | Save / Load |
-| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| 32 × 32 | 1,024 | 365.03 d (8,803 ticks) | 1.766 s | **34.0 sim-yr/min** | ≥ 1.0 | 200.6 µs/step | 0.196 µs/patch | 1,966.8 KB | 3.68 ms / 0.84 ms |
-| 64 × 64 | 4,096 | 365.00 d (18,560 ticks) | 4.087 s | **14.7 sim-yr/min** | ≥ 1.0 | 220.2 µs/step | 0.054 µs/patch | 2,860.3 KB | 6.05 ms / 1.23 ms |
+Run a one-year benchmark with 12 founders and seed 101.
 
-## Verification Gate Results
+```sh
+cargo build --release --workspace
+./target/release/twelve-humans-cli benchmark --days 365 --grid-size 32
+./target/release/twelve-humans-cli benchmark --days 365 --grid-size 64
+```
 
-| Check | Command | Result |
-| :-- | :-- | :-- |
-| Material basis validation (200 rows) | `twelve-humans-cli validate-materials` | **PASS** (200 rows: 58 raw, 142 made, 10 fold-in candidates) |
-| Determinism audit (INV-04) | `twelve-humans-cli determinism-audit --seed 42 --steps 200 --threads 8` | **PASS** (bit-identical BLAKE3 `4c2bf96ebcf2720d` across straight 1T, halfway save/reload, and 8T) |
-| Tool-behavior fuzzer (INV-06) | `twelve-humans-cli fuzz-tools --trials 5000 --seed 2026` | **PASS** (5,000 / 5,000 random pairs satisfy cut force, crush waste, and control cost monotonicity) |
-| Offscreen 2D viewer check | `twelve-humans-viewer --seed 42 --render-offscreen ... --offscreen-days 15` | **PASS** (deterministic 512×512 PNG verified) |
-| Workspace unit tests & Clippy | `cargo test --workspace && cargo clippy --workspace --all-targets` | **PASS** (22/22 unit tests, 0 warnings with `-D warnings` & `-D clippy::all`) |
+These measurements were taken while other verification jobs were active. The intermediate build includes indexed object queries, per-person pacing, corrected combustion, and storage tracking.
 
-## Long-Horizon 30-Seed × 22-Year (8,030-Day) Sweep (Milestones 1–7)
+| Build | Grid | Simulated days | Founders → living | Ticks | Wall time | Simulated years per minute |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Resumed checkpoint | 32 × 32 | 365.01 | 12 → 3 | 47,241 | 211.749 s | 0.28 |
+| Intermediate build | 32 × 32 | 365.01 | 12 → 3 | 25,820 | 170.128 s | 0.35 |
+| Intermediate build | 64 × 64 | 365.03 | 12 → 4 | 38,951 | 263.730 s | 0.23 |
 
-Command: `twelve-humans-cli sweep --seeds 30 --days 8030 --grid-size 32 --with-distant-settlement`  
-Wall time: **80.87 s** across 18 CPU cores (660 total simulated years).
+Each run missed the 1.0 target from OQ-04.
 
-| Metric / Milestone | Result | Exit Criterion |
-| :-- | --: | :-- |
-| Invariant failures (INV-01..07) | **0 / 30** | 0 / 30 |
-| Extinctions | **23 / 30** | Valid mortality (not 0%, not 100%) |
-| **M1 (v1: fire, cutting edge, shelter, winter store, gen-2 adult)** | **3 / 30 (10.0%)** | ≥ 1 in 10 and < 100% |
-| **M2 (farming + taming + fired clay vessels)** | **3 / 30 (10.0%)** | Emergent in sweeps |
-| **M3 (high heat: Cu ≥ 1,358 K / Fe ≥ 1,811 K)** | **25 / 30 Cu, 23 / 30 Fe** | Emergent in sweeps |
-| **M4 (external recorded rules & summarized settlements)** | **30 / 30** | Recorded rules & conserved settlements |
-| **M5 (non-muscle mechanical power + controlled voltage)** | **24 / 30** | Emergent in sweeps |
-| **M6 (voltage-controlled switching > 0 Hz + LUT cache)** | **30 / 30** | Emergent in sweeps |
-| **M7 (long-distance decoded signal channels)** | **30 / 30** | Emergent in sweeps |
+A fixed-seed comparison for the object-query changes used seed 3, a 32 × 32 region, and 120 days. The two executables produced the same final state hash (`f5b5a32d468cb626`) and all 12 people survived. Observed wall time fell from 27.44 to 16.10 seconds. After the combustion fix, the peak temperature in the same scenario fell from 89,583,016 K to 1,150 K. The former figure came from retaining combustion heat as the fuel mass approached zero.
+
+## Verification commands
+
+```sh
+cargo test --release --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+./target/release/twelve-humans-cli validate-materials
+./target/release/twelve-humans-cli determinism-audit --seed 42 --steps 200 --threads 8
+./target/release/twelve-humans-cli fuzz-tools --trials 5000 --seed 2026
+```
+
+The viewer tests compare all nine overlays against tracked offscreen reference frames.
+
+## Long-horizon milestone gates
+
+```sh
+./target/release/twelve-humans-cli sweep --seeds 30 --days 8030 --grid-size 32 --require-v1
+```
+
+The v1 gate uses seeds 1–30 in the mild, bare-hands scenario with all 12 founders in full simulation. It requires zero invariant failures and 3–29 seeds reaching all five v1 milestones. The sweep reports the five individual events to identify which ones a run lacks. Extinction ends a seed early and counts as a completed trial.
+
+A separate sweep with `--with-distant-settlement` exercises the coarse settlement path. The M2–M7 indicators are signals for further verification against the [PRD exit criteria](plan/PRD.md#13-phased-engineering-roadmap--milestone-exit-criteria). For example, seeing a voltage peak and a mechanical power peak does not prove sustained power. Seeing a settlement receive symbols does not prove two-way exchange or growth in range and bitrate.
+
+The earlier M0–M7 counts were measured on a different engine that included scripted milestone paths. The results in this report are limited to the revised engine and the commands above.

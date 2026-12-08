@@ -21,6 +21,7 @@ Canonical vocabulary used across the engine, viewer, CLI, and documentation. Eve
 - **SimController**: The background-thread simulation owner in `th-viewer` that executes `ObserverCommand`s and publishes immutable `Arc<Simulation>` `SnapshotFrame`s.
 - **SocialMemory**: A fixed 64-slot per-person table of remembered individuals tracking `kinship`, `familiarity`, `trust`, `favors_owed`, and `grievance`.
 - **StallDetector**: A log-scale frontier velocity tracker over `WorldEnvelopeSample` history that diagnoses stalled runs into one of 6 named `StallSignature` causes.
-- **SummarizedSettlement**: A coarse conservation-preserving representation of a far-away human settlement tracking population, food, water, metal, rules, and long-distance signal links.
+- **SummarizedSettlement**: A group of people and their goods stepped at a coarse cadence with the same body laws as the full simulation (metabolism, digestion, water, heat exchange). Created by `Simulation::summarize_group` and undone by `expand_settlement`; people, goods, mass, energy and learned rules are conserved across both moves.
+- **ACTION_SLOT_S**: The longest single action (600 s) before a person decides again; stages 3–5 of the tick repeat once per slot.
 - **WorldEnvelopeSample**: A daily telemetry snapshot across all 6 capability axes (People, Survival & Free Time, Heat & Chemistry, Mechanics & Precision, Electricity & Light, Knowledge & Language).
 - **WorldPatch**: One tile of terrain, water, and atmosphere tracking 11 `AirState` variables, 10 `GroundState` variables, sunlight, tide, active fire, forced airflow, and enclosure insulation.

@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn background_controller_publishes_immutable_snapshots_and_handles_fork() {
         let cfg = ScenarioConfig {
-            seed: 9,
+            seed: th_core::SeedSpec::Fixed(9),
             fine_grid_size: 16,
             ..Default::default()
         };

@@ -10,3 +10,4 @@ workspace = true
 serde.workspace = true
 th-core = { path = "../th-core" }
 th-world = { path = "../th-world" }
+th-materials = { path = "../th-materials" }

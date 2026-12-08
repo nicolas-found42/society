@@ -1,5 +1,5 @@
 use crate::language::Lexicon;
-use crate::memory::{ActionOp, OutcomeVec, RuleBank};
+use crate::memory::{ActionOp, Goal, OutcomeVec, RuleBank};
 use crate::senses::{ObsVec, SenseProfile};
 use crate::social::SocialMemory;
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,58 @@ pub struct IntendedAction {
     pub sweep_target_delta: f32,
 }
 
+/// What a person can tell about their situation when they think.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DecisionContext {
+    pub has_nearby_peers: bool,
+    pub has_records_nearby: bool,
+    /// Holding something they have eaten before.
+    pub holding_food: bool,
+    /// Current values of the six control axes [T, P, vent, dT/dt, V_ext, I_uv].
+    pub env_now: [f32; 6],
+    /// How the thing in hand (or the nearest loose thing) looks right now. Only rules about it
+    /// can be re-tested by acting.
+    pub at_hand: ObsVec,
+}
+
+/// Urgency above which survival overrides exploring (mind_spec step 3).
+const URGENCY_THRESHOLD: f32 = 0.5;
+/// Smallest predicted gain that makes a rule worth planning with.
+const MIN_GAIN: f32 = 0.02;
+/// Minimum sweep score worth acting on (mind_spec step 4).
+const MIN_SWEEP_SCORE: f32 = 0.08;
+/// How many different things a new capability is tried on.
+const CROSS_TEST_TRIALS: u8 = 6;
+
+/// Actions a person can try on the things around them. Survival and social actions are excluded:
+/// they are driven by needs and by other people.
+const TRYABLE: [ActionOp; 24] = [
+    ActionOp::Strike,
+    ActionOp::Grind,
+    ActionOp::Bend,
+    ActionOp::Cut,
+    ActionOp::Bind,
+    ActionOp::Spin,
+    ActionOp::Press,
+    ActionOp::Heat,
+    ActionOp::Cool,
+    ActionOp::Insulate,
+    ActionOp::Ventilate,
+    ActionOp::Mix,
+    ActionOp::Dissolve,
+    ActionOp::Ferment,
+    ActionOp::React,
+    ActionOp::Refine,
+    ActionOp::Conduct,
+    ActionOp::Induce,
+    ActionOp::Store,
+    ActionOp::Switch,
+    ActionOp::Radiate,
+    ActionOp::PlantSeed,
+    ActionOp::TendAnimal,
+    ActionOp::MarkRecord,
+];
+
 /// Full numeric cognitive state of one human (PRD 5.4 & mind_spec.md).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentMind {
@@ -61,6 +113,20 @@ pub struct AgentMind {
     pub recently_woken_channel: Option<u8>,
     pub last_strategy: ExperimentStrategy,
     pub last_action: ActionOp,
+    /// Plan being carried out: steps, length, next step, and the goal it serves.
+    #[serde(default)]
+    pub plan: [u8; 4],
+    #[serde(default)]
+    pub plan_len: u8,
+    #[serde(default)]
+    pub plan_pos: u8,
+    #[serde(default)]
+    pub plan_goal: u8,
+    /// A newly gained capability being tried on different things, and how many trials remain.
+    #[serde(default)]
+    pub cross_test_op: Option<ActionOp>,
+    #[serde(default)]
+    pub cross_test_left: u8,
 }
 
 impl Default for AgentMind {
@@ -75,224 +141,260 @@ impl Default for AgentMind {
             recently_woken_channel: None,
             last_strategy: ExperimentStrategy::SurvivalReflex,
             last_action: ActionOp::Forage,
+            plan: [0; 4],
+            plan_len: 0,
+            plan_pos: 0,
+            plan_goal: 0,
+            cross_test_op: None,
+            cross_test_left: 0,
         }
     }
 }
 
 impl AgentMind {
-    /// 5-step thinking loop from mind_spec.md. Writes intentions only (Stage 4 of Master Tick DAG).
+    /// The thinking loop of mind_spec.md. Writes intentions only (Stage 4 of the Master Tick DAG).
+    /// Step 2 (learning from a finished experiment) happens in [`Self::learn_from_outcome`].
     pub fn decide_next_action(
         &mut self,
         drives: &BodyDrives,
         constants: &SimulationConstants,
-        has_nearby_peers: bool,
-        has_records_nearby: bool,
+        ctx: &DecisionContext,
         rng: &mut SplitMix64,
     ) -> IntendedAction {
-        // Step 1: Compute survival-gated curiosity weight W_curiosity = W_max * surplus^2.
+        // Step 1: curiosity weight W = W_max * surplus^2.
         let surplus = drives.survival_surplus.clamp(0.0, 1.0);
         self.curiosity_weight = constants.curiosity_w_max * surplus * surplus;
 
-        // Step 3: If survival urgency exceeds threshold, plan toward top need or use newborn reflex.
-        let urgency = drives.max_survival_urgency();
+        // Step 3: survival first. Fear and exhaustion are felt drives with innate responses.
         if drives.fear > 0.65 {
             return self.commit_intent(ActionOp::Flee, ExperimentStrategy::SurvivalReflex, None, 0.0);
         }
-        if urgency > 0.52 {
-            // Try backward chaining (up to 4 steps) in own causal rules for the top need.
-            if drives.thirst >= urgency - 0.02 {
-                return self.commit_intent(ActionOp::Drink, ExperimentStrategy::BackwardPlan, None, 0.0);
+        let urgency = drives.max_survival_urgency();
+        if urgency > URGENCY_THRESHOLD {
+            let goal = if drives.thirst >= urgency {
+                Goal::Water
+            } else if drives.hunger >= urgency {
+                Goal::Food
+            } else if drives.cold >= urgency {
+                Goal::Heat
+            } else if drives.heat >= urgency {
+                Goal::Shelter
+            } else {
+                // Injury: lie still.
+                return self.commit_intent(ActionOp::Rest, ExperimentStrategy::SurvivalReflex, None, 0.0);
+            };
+            if let Some(op) = self.continue_plan(goal) {
+                return self.commit_intent(op, ExperimentStrategy::BackwardPlan, None, 0.0);
             }
-            if drives.cold >= urgency - 0.02 {
-                if let Some(plan) = self.backward_plan_up_to_4_steps(true) {
-                    self.rule_bank.register_plan_success(&plan);
-                    return self.commit_intent(plan[0], ExperimentStrategy::BackwardPlan, Some(0), 120.0);
-                }
-                let op = if rng.next_f32() < 0.55 {
-                    ActionOp::Heat
-                } else {
-                    ActionOp::Insulate
-                };
-                return self.commit_intent(op, ExperimentStrategy::SurvivalReflex, Some(0), 80.0);
+            if let Some(plan) = self.backward_plan(goal, &ctx.env_now) {
+                return self.start_plan(&plan, goal);
             }
-            if drives.fatigue > 0.85 {
+            self.plan_len = 0;
+            if drives.fatigue > 0.9 {
                 return self.commit_intent(ActionOp::Rest, ExperimentStrategy::SurvivalReflex, None, 0.0);
             }
-            if let Some(plan) = self.backward_plan_up_to_4_steps(false)
-                && rng.next_f32() < 0.30
-            {
-                self.rule_bank.register_plan_success(&plan);
-                return self.commit_intent(plan[0], ExperimentStrategy::BackwardPlan, None, 0.0);
-            }
-            return self.commit_intent(ActionOp::Forage, ExperimentStrategy::SurvivalReflex, None, 0.0);
-        }
-
-        // Step 4: Survival is secure -> score candidate experiments & social transmission!
-        // 4a. Cross-testing when a hidden sense channel just woke.
-        if let Some(ch) = self.recently_woken_channel.take() {
-            let op = match ch {
-                6 => ActionOp::Insulate, // thermal_k
-                7 => ActionOp::Induce,   // magnetic
-                8 => ActionOp::Conduct,  // electrical
-                _ => ActionOp::Switch,   // bandgap
+            // With no learned remedy, respond to the sensation with a basic reflex.
+            let op = match goal {
+                Goal::Water => ActionOp::Drink,
+                Goal::Food => ActionOp::Forage,
+                Goal::Heat | Goal::Shelter => ActionOp::SeekComfort,
+                _ => ActionOp::Rest,
             };
-            return self.commit_intent(op, ExperimentStrategy::CrossTesting, Some(4), 1.5);
+            return self.commit_intent(op, ExperimentStrategy::SurvivalReflex, None, 0.0);
+        }
+        if drives.fatigue > 0.9 {
+            return self.commit_intent(ActionOp::Rest, ExperimentStrategy::SurvivalReflex, None, 0.0);
         }
 
-        // 4b. Social transmission / external record keeping when peers or records are present.
-        if has_records_nearby && rng.next_f32() < 0.14 {
+        // Step 4: survival is secure, score experiments.
+        // Cross-testing: a capability just gained (a sense woke while doing it, or it first gave a
+        // result) is tried on one sample of every kind of thing within reach.
+        if self.recently_woken_channel.take().is_some() {
+            self.cross_test_op = Some(self.last_action);
+            self.cross_test_left = CROSS_TEST_TRIALS;
+        }
+        if let Some(op) = self.cross_test_op
+            && self.cross_test_left > 0
+            && self.curiosity_weight > 0.05
+        {
+            self.cross_test_left -= 1;
+            if self.cross_test_left == 0 {
+                self.cross_test_op = None;
+            }
+            return self.commit_intent(op, ExperimentStrategy::CrossTesting, None, 0.0);
+        }
+
+        // Social drives: reading what others left, teaching, sharing.
+        if ctx.has_records_nearby && rng.next_f32() < 0.14 {
             return self.commit_intent(ActionOp::ReadRecord, ExperimentStrategy::SocialTransmission, None, 0.0);
         }
-        if has_nearby_peers && self.rule_bank.active_count() >= 3 && rng.next_f32() < 0.18 {
-            let op = if rng.next_f32() < 0.45 {
-                ActionOp::TeachNearby
-            } else if rng.next_f32() < 0.65 {
-                ActionOp::MarkRecord
-            } else {
+        if ctx.has_nearby_peers && rng.next_f32() < 0.12 {
+            let marks_last = self
+                .rule_bank
+                .rules
+                .iter()
+                .any(|r| r.occupied && r.action == ActionOp::MarkRecord && r.delta_pred.signal_gain > 0.1 && r.samples >= 2);
+            let op = if ctx.holding_food && drives.hunger < 0.2 && rng.next_f32() < 0.3 {
                 ActionOp::ShareFood
+            } else if marks_last && rng.next_f32() < 0.4 {
+                ActionOp::MarkRecord
+            } else if self.rule_bank.active_count() >= 3 {
+                ActionOp::TeachNearby
+            } else {
+                ActionOp::Forage
             };
-            return self.commit_intent(op, ExperimentStrategy::SocialTransmission, None, 0.0);
+            if op != ActionOp::Forage {
+                return self.commit_intent(op, ExperimentStrategy::SocialTransmission, None, 0.0);
+            }
         }
 
-        // 4c. Score One-Variable Sweeps across existing rules: W_curiosity * (LP + 0.35 * |grad|).
-        let mut best_score = 0.0f32;
-        let mut best_intent: Option<IntendedAction> = None;
-        for r in &self.rule_bank.rules {
-            if !r.occupied {
+        // Sweeps: score = W_curiosity * (LP + 0.35 * |gradient|), discounted by past pain.
+        let mut best: Option<(f32, usize)> = None;
+        for (i, r) in self.rule_bank.rules.iter().enumerate() {
+            // Holding everything else fixed needs the rule's own kind of thing at hand.
+            if !r.occupied || !(0..10).all(|c| self.senses.precision[c] == 0.0 || r.pre_a[c].contains(ctx.at_hand.channels[c].value)) {
                 continue;
             }
             let lp = r.learning_progress(constants.curiosity_beta_novel);
-            let (axis, grad) = r.max_gradient();
-            let score = self.curiosity_weight * (lp + 0.35 * grad);
-            if score > best_score {
-                best_score = score;
-                // Escalate along the physical axis when a rule shows strong gradient!
-                let next_op = self.escalate_op_from_rule(r.action, axis, rng);
-                best_intent = Some(IntendedAction {
-                    op: next_op,
-                    strategy: ExperimentStrategy::OneVariableSweep,
-                    sweep_axis: Some(axis as u8),
-                    sweep_target_delta: if grad >= 0.0 { 1.0 } else { -1.0 },
-                });
+            let (_, grad) = r.max_gradient();
+            let score = self.curiosity_weight * (lp + 0.35 * grad * r.noise_penalty()) * r.risk_discount;
+            if best.is_none_or(|b| score > b.0) {
+                best = Some((score, i));
             }
         }
-
-        if let Some(intent) = best_intent
-            && best_score > 0.08
+        if let Some((score, i)) = best
+            && score > MIN_SWEEP_SCORE
         {
-            return self.commit_intent(intent.op, intent.strategy, intent.sweep_axis, intent.sweep_target_delta);
+            let r = self.rule_bank.rules[i];
+            let (axis, g) = r.max_gradient();
+            if g > 0.05 {
+                // Push the axis past its tested limit, in the direction that helped.
+                let dir = r.grad_hint[axis].signum();
+                let now = ctx.env_now[axis];
+                let beyond = if dir > 0.0 { now > r.env[axis].max } else { now < r.env[axis].min };
+                if !beyond
+                    && dir > 0.0
+                    && let Some(sub) = Goal::for_axis(axis)
+                    && let Some(plan) = self.backward_plan(sub, &ctx.env_now)
+                {
+                    // The workspace is not there yet: reaching it becomes a sub-goal.
+                    let mut out = self.start_plan(&plan, sub);
+                    out.strategy = ExperimentStrategy::OneVariableSweep;
+                    out.sweep_axis = Some(axis as u8);
+                    out.sweep_target_delta = dir;
+                    return out;
+                }
+                return self.commit_intent(r.action, ExperimentStrategy::OneVariableSweep, Some(axis as u8), dir);
+            }
+            // No axis matters yet: repeat the rule to sharpen it.
+            return self.commit_intent(r.action, ExperimentStrategy::OneVariableSweep, None, 0.0);
         }
 
-        // 4d. Trying Things: apply an untried or low-sample operator to nearby matter.
-        let op = self.choose_exploratory_op(rng);
+        // Trying things: the least-tried action on what is at hand.
+        let op = self.least_tried_action(rng);
         self.commit_intent(op, ExperimentStrategy::TryingThings, None, 0.0)
     }
 
-    /// Backward chaining up to 4 steps deep across own causal rules (mind_spec.md).
-    pub fn backward_plan_up_to_4_steps(&self, need_thermal_or_shelter: bool) -> Option<Vec<ActionOp>> {
-        if let Some(skill) = self.rule_bank.skills.iter().find(|s| s.active && s.step_count >= 2) {
-            let mut ops = Vec::with_capacity(skill.step_count as usize);
-            for &raw in &skill.steps[..skill.step_count as usize] {
-                if let Some(op) = ActionOp::from_u8(raw) {
-                    ops.push(op);
-                }
-            }
-            if !ops.is_empty() {
-                return Some(ops);
-            }
+    /// Next step of a plan already under way for `goal`.
+    fn continue_plan(&mut self, goal: Goal) -> Option<ActionOp> {
+        if self.plan_len == 0 || self.plan_goal != goal as u8 || self.plan_pos >= self.plan_len {
+            return None;
         }
-        let mut ranked: Vec<(f32, ActionOp)> = self
+        ActionOp::from_u8(self.plan[self.plan_pos as usize])
+    }
+
+    fn start_plan(&mut self, plan: &[ActionOp], goal: Goal) -> IntendedAction {
+        self.plan = [0; 4];
+        for (i, &op) in plan.iter().take(4).enumerate() {
+            self.plan[i] = op as u8;
+        }
+        self.plan_len = plan.len().min(4) as u8;
+        self.plan_pos = 0;
+        self.plan_goal = goal as u8;
+        self.commit_intent(plan[0], ExperimentStrategy::BackwardPlan, None, 0.0)
+    }
+
+    /// Work backward from `goal` through own rules, at most 4 steps deep (mind_spec.md).
+    ///
+    /// A rule that brings the goal about is usable as is when the current conditions fall inside
+    /// the conditions it was learned under on every axis it is sensitive to. Otherwise the unmet
+    /// axis becomes a sub-goal, planned for in the same way. A bundled skill for the goal stands in
+    /// for its whole plan.
+    pub fn backward_plan(&self, goal: Goal, env_now: &[f32; 6]) -> Option<Vec<ActionOp>> {
+        if self
+            .rule_bank
+            .skills
+            .iter()
+            .any(|s| s.active && s.goal == goal as u8 && s.step_count >= 2)
+        {
+            return Some(vec![ActionOp::BundledSkill]);
+        }
+        let mut plan = Vec::with_capacity(4);
+        self.plan_toward(goal, env_now, 0, &mut plan).then_some(plan)
+    }
+
+    fn plan_toward(&self, goal: Goal, env_now: &[f32; 6], depth: usize, plan: &mut Vec<ActionOp>) -> bool {
+        if depth >= 4 || plan.len() >= 4 {
+            return false;
+        }
+        let mut candidates: Vec<(f32, usize)> = self
             .rule_bank
             .rules
             .iter()
-            .filter(|r| r.occupied)
-            .map(|r| {
-                let score = if need_thermal_or_shelter {
-                    (r.delta_pred.heat_gain_k / 400.0) + r.delta_pred.shelter_gain
-                } else {
-                    r.delta_pred.food_or_water_gain + 0.5 * r.delta_pred.sharpness_gain
-                };
-                (score * r.risk_discount, r.action)
+            .enumerate()
+            .filter(|(_, r)| r.occupied && r.action != ActionOp::BundledSkill)
+            .map(|(i, r)| {
+                let gain = r.delta_pred.component(goal);
+                let confidence = (f32::from(r.samples) / 3.0).min(1.0);
+                let pain = 1.0 - r.delta_pred.pain_incurred.clamp(0.0, 0.9);
+                (gain * confidence * r.risk_discount * pain, i)
             })
-            .filter(|(s, _)| *s > 0.05)
+            .filter(|&(v, _)| v > MIN_GAIN)
             .collect();
-        if ranked.is_empty() {
-            return None;
-        }
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut plan = Vec::with_capacity(4);
-        for (_, op) in ranked {
-            if !plan.contains(&op) {
-                plan.push(op);
-                if plan.len() == 4 {
-                    break;
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_, i) in candidates.iter().take(4) {
+            let r = &self.rule_bank.rules[i];
+            if plan.contains(&r.action) {
+                continue;
+            }
+            // Axes this rule is sensitive to whose current value lies below what it needs.
+            let unmet = (0..6).find(|&ax| r.env[ax].active && r.grad_hint[ax] > 0.1 && env_now[ax] < r.env[ax].min);
+            match unmet {
+                None => {
+                    plan.push(r.action);
+                    return true;
+                }
+                Some(ax) => {
+                    let Some(sub) = Goal::for_axis(ax) else { continue };
+                    if sub == goal {
+                        continue;
+                    }
+                    let mark = plan.len();
+                    if self.plan_toward(sub, env_now, depth + 1, plan) && plan.len() < 4 {
+                        plan.push(r.action);
+                        return true;
+                    }
+                    plan.truncate(mark);
                 }
             }
         }
-        Some(plan)
+        false
     }
 
-    fn escalate_op_from_rule(&self, base: ActionOp, axis: usize, rng: &mut SplitMix64) -> ActionOp {
-        // Purely physical axis-driven escalation (no tech tree):
-        // Pushing temperature -> Ventilate / Insulate / Refine / Cool
-        // Pushing electricity/magnetism -> Induce / Conduct / Store / Switch / Radiate
-        if self.senses.precision[ObsVec::BANDGAP] > 0.0 && rng.next_f32() < 0.35 {
-            return if rng.next_f32() < 0.55 {
-                ActionOp::Switch
-            } else {
-                ActionOp::Radiate
-            };
+    fn least_tried_action(&self, rng: &mut SplitMix64) -> ActionOp {
+        let mut best: Vec<ActionOp> = Vec::new();
+        let mut fewest = u32::MAX;
+        for op in TRYABLE {
+            let n = self.rule_bank.samples_of(op);
+            if n < fewest {
+                fewest = n;
+                best.clear();
+            }
+            if n == fewest {
+                best.push(op);
+            }
         }
-        if self.senses.precision[ObsVec::ELECTRICAL] > 0.0 && rng.next_f32() < 0.35 {
-            return match rng.next_usize(3) {
-                0 => ActionOp::Conduct,
-                1 => ActionOp::Store,
-                _ => ActionOp::Induce,
-            };
-        }
-        match (base, axis) {
-            (ActionOp::Heat, _) => match rng.next_usize(4) {
-                0 => ActionOp::Ventilate,
-                1 => ActionOp::Refine,
-                2 => ActionOp::Cool,
-                _ => ActionOp::Insulate,
-            },
-            (ActionOp::Strike, _) => match rng.next_usize(3) {
-                0 => ActionOp::Grind,
-                1 => ActionOp::Cut,
-                _ => ActionOp::Bind,
-            },
-            (ActionOp::Mix, _) => match rng.next_usize(3) {
-                0 => ActionOp::React,
-                1 => ActionOp::Dissolve,
-                _ => ActionOp::Refine,
-            },
-            _ => base,
-        }
-    }
-
-    fn choose_exploratory_op(&self, rng: &mut SplitMix64) -> ActionOp {
-        // Combine basic physical actions with any newly unlocked sensory domains & ecology actions.
-        let mut pool: Vec<ActionOp> = ActionOp::BASIC_EXPLORE_OPS.to_vec();
-        pool.push(ActionOp::Cut);
-        pool.push(ActionOp::Ventilate);
-        pool.push(ActionOp::Cool);
-        pool.push(ActionOp::PlantSeed);
-        pool.push(ActionOp::TendAnimal);
-        pool.push(ActionOp::Spin);
-        pool.push(ActionOp::Press);
-        pool.push(ActionOp::Refine);
-        pool.push(ActionOp::React);
-        if self.senses.precision[ObsVec::MAGNETIC] > 0.0 || self.senses.precision[ObsVec::ELECTRICAL] > 0.0 {
-            pool.push(ActionOp::Conduct);
-            pool.push(ActionOp::Induce);
-            pool.push(ActionOp::Store);
-        }
-        if self.senses.precision[ObsVec::BANDGAP] > 0.0 {
-            pool.push(ActionOp::Switch);
-            pool.push(ActionOp::Radiate);
-        }
-        pool[rng.next_usize(pool.len())]
+        best[rng.next_usize(best.len())]
     }
 
     fn commit_intent(
@@ -312,16 +414,53 @@ impl AgentMind {
         }
     }
 
+    /// Advance the plan under way after doing `action`; when its last step reaches the goal, the
+    /// plan counts as a success toward bundling.
+    fn advance_plan(&mut self, action: ActionOp, outcome: &OutcomeVec) {
+        if self.plan_len == 0 || self.plan_pos >= self.plan_len {
+            return;
+        }
+        if action == ActionOp::BundledSkill {
+            self.plan_len = 0;
+            return;
+        }
+        if self.plan[self.plan_pos as usize] != action as u8 {
+            self.plan_len = 0;
+            return;
+        }
+        self.plan_pos += 1;
+        if self.plan_pos == self.plan_len {
+            let goal = Goal::from_u8(self.plan_goal).unwrap_or(Goal::Food);
+            if outcome.component(goal) > MIN_GAIN {
+                let steps: Vec<ActionOp> = self.plan[..self.plan_len as usize].iter().filter_map(|&b| ActionOp::from_u8(b)).collect();
+                self.rule_bank.register_plan_success(&steps, goal);
+            }
+            self.plan_len = 0;
+        }
+    }
+
     pub fn learn_from_outcome(
         &mut self,
         action: ActionOp,
         obs_a: &ObsVec,
         env_vals: [f32; 6],
-        outcome: OutcomeVec,
+        mut outcome: OutcomeVec,
         tick: u32,
     ) {
+        if !self.senses.can_observe_axis(4) {
+            outcome.voltage_gain_v = 0.0;
+        }
+        // A first useful result from an action is a new capability worth cross-testing.
+        let first_success = outcome.utility_magnitude() > MIN_GAIN
+            && TRYABLE.contains(&action)
+            && !self.rule_bank.rules.iter().any(|r| r.occupied && r.action == action && r.delta_pred.utility_magnitude() > MIN_GAIN);
+        self.advance_plan(action, &outcome);
         self.rule_bank
             .update_from_experience(action, obs_a, env_vals, outcome, tick, &self.senses);
+        if first_success && self.cross_test_op.is_none() {
+            self.cross_test_op = Some(action);
+            self.cross_test_left = CROSS_TEST_TRIALS;
+        }
     }
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
@@ -334,6 +473,12 @@ impl AgentMind {
         hasher.write_u8(self.recently_woken_channel.unwrap_or(255));
         hasher.write_u8(self.last_strategy as u8);
         hasher.write_u8(self.last_action as u8);
+        hasher.write_bytes(&self.plan);
+        hasher.write_u8(self.plan_len);
+        hasher.write_u8(self.plan_pos);
+        hasher.write_u8(self.plan_goal);
+        hasher.write_u8(self.cross_test_op.map_or(255, |o| o as u8));
+        hasher.write_u8(self.cross_test_left);
     }
 }
 
@@ -352,7 +497,8 @@ mod tests {
             survival_surplus: 0.0,
             ..Default::default()
         };
-        let intent = mind.decide_next_action(&starving, &constants, false, false, &mut rng);
+        let ctx = DecisionContext { env_now: [293.0, 1e5, 0.0, 0.0, 0.0, 0.0], ..Default::default() };
+        let intent = mind.decide_next_action(&starving, &constants, &ctx, &mut rng);
         assert_eq!(mind.curiosity_weight, 0.0);
         assert_eq!(intent.op, ActionOp::Forage);
 
@@ -362,7 +508,7 @@ mod tests {
             survival_surplus: 0.8,
             ..Default::default()
         };
-        let _ = mind.decide_next_action(&secure, &constants, false, false, &mut rng);
+        let _ = mind.decide_next_action(&secure, &constants, &ctx, &mut rng);
         assert!((mind.curiosity_weight - 0.64).abs() < 1e-5);
     }
 
@@ -389,30 +535,107 @@ mod tests {
         assert!(mind.rule_bank.audit_no_leak(&mind.senses));
     }
 
-    #[test]
-    fn backward_planning_up_to_4_steps_and_skill_bundling() {
-        let mut mind = AgentMind::default();
-        let obs = ObsVec::default();
-        let env = [293.0, 1e5, 0.0, 0.0, 0.0, 0.0];
-        mind.learn_from_outcome(
-            ActionOp::Heat,
-            &obs,
-            env,
-            OutcomeVec { heat_gain_k: 450.0, ..Default::default() },
-            1,
-        );
-        mind.learn_from_outcome(
-            ActionOp::Insulate,
-            &obs,
-            env,
-            OutcomeVec { shelter_gain: 0.9, ..Default::default() },
-            2,
-        );
-        let plan = mind.backward_plan_up_to_4_steps(true).expect("2-step plan");
-        assert_eq!(plan.len(), 2);
-        for _ in 0..5 {
-            mind.rule_bank.register_plan_success(&plan);
+    fn learn_n(mind: &mut AgentMind, op: ActionOp, env: [f32; 6], out: OutcomeVec, n: u32) {
+        for t in 0..n {
+            mind.learn_from_outcome(op, &ObsVec::default(), env, out, t);
         }
-        assert!(mind.rule_bank.skills.iter().any(|s| s.active && s.success_count >= 5));
+    }
+
+    #[test]
+    fn hunger_plans_from_learned_rules_and_bundles_after_five_successes() {
+        let mut mind = AgentMind::default();
+        let constants = SimulationConstants::default();
+        let mut rng = SplitMix64::new(1);
+        let env = [293.0, 1e5, 0.0, 0.0, 0.0, 0.0];
+        learn_n(&mut mind, ActionOp::Forage, env, OutcomeVec { food_or_water_gain: 0.8, ..Default::default() }, 3);
+        let hungry = BodyDrives { hunger: 0.8, ..Default::default() };
+        let ctx = DecisionContext { env_now: env, ..Default::default() };
+        let intent = mind.decide_next_action(&hungry, &constants, &ctx, &mut rng);
+        assert_eq!(intent.op, ActionOp::Forage);
+        assert_eq!(intent.strategy, ExperimentStrategy::BackwardPlan);
+        // Drinking does not answer hunger.
+        let mut m2 = AgentMind::default();
+        learn_n(&mut m2, ActionOp::Drink, env, OutcomeVec { water_gain: 1.0, ..Default::default() }, 3);
+        assert!(m2.backward_plan(Goal::Food, &env).is_none());
+        assert_eq!(m2.backward_plan(Goal::Water, &env), Some(vec![ActionOp::Drink]));
+    }
+
+    #[test]
+    fn backward_chaining_reaches_an_unmet_axis_through_a_sub_goal() {
+        let mut mind = AgentMind::default();
+        mind.senses.try_wake_hidden(ObsVec::ELECTRICAL, 1.0, 0.15);
+        let cold_env = [280.0, 1e5, 0.0, 0.0, 0.0, 0.0];
+        // Heating gives heat anywhere.
+        learn_n(&mut mind, ActionOp::Heat, cold_env, OutcomeVec { heat_gain_k: 300.0, ..Default::default() }, 3);
+        // Refining gave voltage only in warm conditions, and warmth mattered.
+        learn_n(&mut mind, ActionOp::Refine, [330.0, 1e5, 0.0, 0.0, 0.0, 0.0], OutcomeVec { voltage_gain_v: 1.0, ..Default::default() }, 3);
+        let r = mind.rule_bank.rules.iter_mut().find(|r| r.occupied && r.action == ActionOp::Refine).unwrap();
+        r.grad_hint[0] = 0.5;
+        let plan = mind.backward_plan(Goal::Voltage, &cold_env).expect("two-step plan");
+        assert_eq!(plan, vec![ActionOp::Heat, ActionOp::Refine]);
+        // Carrying the plan out five times bundles it into one skill.
+        for _ in 0..5 {
+            let mut m = mind.clone();
+            m.start_plan(&plan, Goal::Voltage);
+            m.advance_plan(ActionOp::Heat, &OutcomeVec::default());
+            m.advance_plan(ActionOp::Refine, &OutcomeVec { voltage_gain_v: 1.0, ..Default::default() });
+            mind.rule_bank = m.rule_bank;
+        }
+        assert!(mind.rule_bank.skills.iter().any(|s| s.active && s.success_count >= 5 && s.goal == Goal::Voltage as u8));
+        assert_eq!(mind.backward_plan(Goal::Voltage, &cold_env), Some(vec![ActionOp::BundledSkill]));
+    }
+
+    #[test]
+    fn blind_learners_discard_voltage_conditions_and_predictions() {
+        let environment = [293.0, 1e5, 0.0, 0.0, 1.2, 0.0];
+        let outcome = OutcomeVec { voltage_gain_v: 1.2, ..Default::default() };
+        let mut experienced = AgentMind::default();
+        experienced.senses.try_wake_hidden(ObsVec::ELECTRICAL, 1.0, 0.15);
+        learn_n(&mut experienced, ActionOp::Conduct, environment, outcome, 3);
+        let rule = *experienced.rule_bank.rules.iter().find(|r| r.occupied).unwrap();
+        assert!(rule.env[4].active);
+        assert_eq!(rule.delta_pred.voltage_gain_v, 1.2);
+
+        let mut blind = AgentMind::default();
+        blind.rule_bank.copy_rule_masked(rule, 1, &blind.senses);
+        assert!(blind.rule_bank.audit_no_leak(&blind.senses));
+        let copied = blind.rule_bank.rules.iter().find(|r| r.occupied).unwrap();
+        assert!(!copied.env[4].active);
+        assert_eq!(copied.delta_pred.voltage_gain_v, 0.0);
+
+        let mut new = AgentMind::default();
+        learn_n(&mut new, ActionOp::Conduct, environment, outcome, 3);
+        assert!(new.rule_bank.audit_no_leak(&new.senses));
+        assert!(new.backward_plan(Goal::Voltage, &environment).is_none());
+    }
+
+    #[test]
+    fn thermal_discomfort_without_a_learned_remedy_triggers_basic_comfort_seeking() {
+        let mut mind = AgentMind::default();
+        let drives = BodyDrives { cold: 0.9, ..BodyDrives::default() };
+        let mut rng = SplitMix64::new(11);
+        let intent = mind.decide_next_action(&drives, &SimulationConstants::default(), &DecisionContext::default(), &mut rng);
+        assert_eq!(intent.op, ActionOp::SeekComfort);
+        assert_eq!(intent.strategy, ExperimentStrategy::SurvivalReflex);
+        assert_eq!(mind.rule_bank.active_count(), 0);
+    }
+
+    #[test]
+    fn a_new_capability_is_cross_tested_and_noise_loses_interest() {
+        let mut mind = AgentMind::default();
+        let constants = SimulationConstants::default();
+        let mut rng = SplitMix64::new(5);
+        let env = [293.0, 1e5, 0.0, 0.0, 0.0, 0.0];
+        mind.learn_from_outcome(ActionOp::Strike, &ObsVec::default(), env, OutcomeVec { sharpness_gain: 0.5, ..Default::default() }, 1);
+        assert_eq!(mind.cross_test_op, Some(ActionOp::Strike));
+        let secure = BodyDrives { survival_surplus: 1.0, ..Default::default() };
+        let ctx = DecisionContext { env_now: env, ..Default::default() };
+        let intent = mind.decide_next_action(&secure, &constants, &ctx, &mut rng);
+        assert_eq!((intent.op, intent.strategy), (ActionOp::Strike, ExperimentStrategy::CrossTesting));
+
+        // A rule whose error never falls is penalized after 10 trials.
+        let fresh = crate::memory::CausalRule { occupied: true, samples: 12, mse_prev: 0.5, mse_curr: 0.3, ..Default::default() };
+        let stale = crate::memory::CausalRule { stagnant_trials: 10, ..fresh };
+        assert!(stale.learning_progress(0.2) <= 0.05 * fresh.learning_progress(0.2) + 1e-6);
     }
 }

@@ -35,11 +35,11 @@ cargo build --release --workspace
 
 # Run a scenario or 30-seed long-horizon sweep
 ./target/release/twelve-humans-cli run --scenario scenarios/default_mild_bare_hands.toml --days 365
-./target/release/twelve-humans-cli sweep --seeds 30 --days 8030 --grid-size 32 --with-distant-settlement
+./target/release/twelve-humans-cli sweep --seeds 30 --days 8030 --grid-size 32 --require-v1
 
 # Launch the 2D observer viewer (or render offscreen PNG)
 ./target/release/twelve-humans-viewer --scenario scenarios/default_mild_bare_hands.toml
 ./target/release/twelve-humans-viewer --seed 42 --render-offscreen preview.png --offscreen-days 15
 ```
 
-See [`docs/ADRs.md`](docs/ADRs.md) for resolved design decisions (OQ-01..OQ-19) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for M5 Pro performance and M0–M7 verification results.
+See [`docs/ADRs.md`](docs/ADRs.md) for resolved design decisions (OQ-01..OQ-19) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured M5 Pro performance and milestone verification status.

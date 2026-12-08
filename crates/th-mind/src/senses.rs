@@ -62,6 +62,17 @@ impl Default for SenseProfile {
 }
 
 impl SenseProfile {
+    /// Whether the person has the sense required to observe a control axis.
+    pub fn can_observe_axis(&self, axis: usize) -> bool {
+        let sense = match axis {
+            3 => ObsVec::THERMAL_K,
+            4 => ObsVec::ELECTRICAL,
+            5 => ObsVec::BANDGAP,
+            _ => return true,
+        };
+        self.precision[sense] > 0.0
+    }
+
     /// Wake a hidden channel (6..=9) when a physical event crosses the wake threshold.
     pub fn try_wake_hidden(&mut self, channel: usize, stimulus_strength: f32, threshold: f32) -> bool {
         if !(6..=9).contains(&channel) {

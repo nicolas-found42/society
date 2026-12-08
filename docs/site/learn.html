@@ -75,7 +75,7 @@
           <tr><td>2</td><td>No intervention and no leaked knowledge</td><td>Villagers perceive only noisy <a href="reference.html#ref-obs-vec"><code>ObsVec</code></a> channels; <a href="reference.html#ref-inv-05"><code>INV-05</code></a> audits every mind.</td></tr>
           <tr><td>3</td><td>Conservation and determinism</td><td><a href="reference.html#ref-inv-01"><code>INV-01</code></a>–<a href="reference.html#ref-inv-04"><code>INV-04</code></a> checked automatically; failures dump <code>repro_&lt;seed&gt;_&lt;tick&gt;.bin</code>.</td></tr>
           <tr><td>4</td><td>Legibility for the observer</td><td>Descriptive physical labels, <a href="reference.html#ref-flight-recorder"><code>FlightRecorder</code></a>, and backward causal chains.</td></tr>
-          <tr><td>5</td><td>Long-horizon speed</td><td>Measured 34.0 sim-years/min (32×32) and 14.7 sim-years/min (64×64) on M5 Pro.</td></tr>
+          <tr><td>5</td><td>Long-horizon speed</td><td>The headless target is one simulated year per minute on the M5 Pro reference machine.</td></tr>
         </tbody>
       </table>
       <p>This foundation unlocks the deterministic execution model in <a href="#learn-determinism">Determinism &amp; Cadence</a>.</p>
@@ -184,7 +184,7 @@
           <tr><td>1</td><td>Sky &amp; outside inputs</td><td>Compute sun elevation, irradiance, moon phase, and tides.</td></tr>
           <tr><td>2</td><td>Environment</td><td>Step atmosphere, weather, fires, water flow, and object condition/decay.</td></tr>
           <tr><td>3</td><td>Bodies &amp; senses</td><td>Update human energy, water, thermoregulation, illness/immunity, pregnancy, and drives.</td></tr>
-          <tr><td>4</td><td>Minds (parallel)</td><td>Run event-driven thinking into per-index buffers via Rayon; writes intentions only.</td></tr>
+          <tr><td>4</td><td>Minds (parallel)</td><td>Run event-driven thinking into per-index buffers via Rayon; writes intentions only. Stages 3–5 repeat in action slots of at most 600 s, so a person decides again whenever an action ends and sheds work heat between actions.</td></tr>
           <tr><td>5</td><td>Resolve &amp; act</td><td>Dispatch all 21 physical operators plus survival/social actions in ascending <code>AgentId</code> order across 6 domain modules (<code>mechanical</code>, <code>thermal</code>, <code>chemical</code>, <code>electromagnetic</code>, <code>survival</code>, <code>social</code>).</td></tr>
           <tr><td>6</td><td>Life &amp; structures</td><td>Step macro ecology, <a href="reference.html#ref-summarized-settlement"><code>SummarizedSettlement</code></a>s, births, deaths, enclosure refreshes, and cache invalidation.</td></tr>
           <tr><td>7</td><td>Checks &amp; commit</td><td>Verify <a href="reference.html#ref-inv-01"><code>INV-01</code></a>–<a href="reference.html#ref-inv-05"><code>INV-05</code></a>, record <a href="reference.html#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> telemetry, run <a href="reference.html#ref-stall-detector"><code>StallDetector</code></a>, and hash state.</td></tr>

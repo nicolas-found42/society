@@ -87,7 +87,7 @@
           <h3>twelve-humans-cli run</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
-        <p>Run a single simulation seed headlessly. Writes <code>repro_&lt;seed&gt;_&lt;tick&gt;.bin</code> and exits non-zero on any invariant failure.</p>
+        <p>Run a single simulation seed headlessly. Writes <code>repro_&lt;seed&gt;_&lt;tick&gt;.bin</code> (a loadable <a href="#ref-save-file"><code>SaveFile</code></a> with its flight recorder) the first time a stall is diagnosed and on any invariant failure, and exits non-zero on an invariant failure.</p>
         <table>
           <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
           <tbody>
@@ -96,7 +96,7 @@
             <tr><td><code>--days &lt;F64&gt;</code></td><td>f64</td><td><code>365.0</code></td><td>Simulated duration in days.</td></tr>
             <tr><td><code>--threads &lt;USIZE&gt;</code></td><td>usize</td><td><code>1</code></td><td>Rayon worker threads for Stage 4 mind thinking.</td></tr>
             <tr><td><code>--save-out &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write final binary <a href="#ref-save-file"><code>SaveFile</code></a> checkpoint.</td></tr>
-            <tr><td><code>--telemetry-jsonl &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write daily <a href="#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> JSONL index and companion <code>.cols.bin</code> file.</td></tr>
+            <tr><td><code>--telemetry-jsonl &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write daily <a href="#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> JSONL (versioned header line) and a companion versioned <code>.cols.bin</code> file.</td></tr>
             <tr><td><code>--stop-on-stall</code></td><td>bool</td><td><code>false</code></td><td>Halt early when <a href="#ref-stall-detector"><code>StallDetector</code></a> flags a stall.</td></tr>
           </tbody>
         </table>
@@ -107,7 +107,7 @@
           <h3>twelve-humans-cli sweep</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
-        <p>Execute a parallel multi-seed sweep across CPU cores and report invariant failures, extinctions, and Milestone 1–7 emergence rates.</p>
+        <p>Execute a parallel multi-seed sweep across CPU cores and report invariant failures, extinctions, and observed milestone indicators.</p>
         <table>
           <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
           <tbody>
@@ -116,7 +116,8 @@
             <tr><td><code>--days &lt;F64&gt;</code></td><td>f64</td><td><code>7300.0</code></td><td>Simulated span per seed (days).</td></tr>
             <tr><td><code>--grid-size &lt;U16&gt;</code></td><td>u16</td><td><code>32</code></td><td>Side length of the fine-detail region in patches.</td></tr>
             <tr><td><code>--small-cache</code></td><td>bool</td><td><code>false</code></td><td>Use <code>StartKit::SmallCache</code> instead of bare hands.</td></tr>
-            <tr><td><code>--with-distant-settlement</code></td><td>bool</td><td><code>false</code></td><td>Add a distant <a href="#ref-summarized-settlement"><code>SummarizedSettlement</code></a> at 1,500 m for Milestone 7 signal testing.</td></tr>
+            <tr><td><code>--require-v1</code></td><td>bool</td><td><code>false</code></td><td>Fail the sweep unless it has zero invariant failures and at least 10% but fewer than 100% of seeds reach all five v1 milestones. Requires at least 30 mild, bare-hands starts, 16 simulated years, and all founders in full simulation.</td></tr>
+            <tr><td><code>--with-distant-settlement</code></td><td>bool</td><td><code>false</code></td><td>Summarize the last 4 founders and the goods near them into a <a href="#ref-summarized-settlement"><code>SummarizedSettlement</code></a> (Milestone 4 coarse mode), conserving people, goods and knowledge.</td></tr>
           </tbody>
         </table>
       </article>
@@ -309,7 +310,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
           <h3 id="ref-save-file">Simulation, SaveFile &amp; SummarizedSettlement (th-sim)</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
-        <p id="ref-summarized-settlement"><code>Simulation</code> runs the strict 7-stage Master Tick DAG across 6 domain operator modules. <code>SaveFile</code> serializes versioned binary checkpoints and forks with BLAKE3 hashes. <code>SummarizedSettlement</code> conserves distant population, goods, knowledge, and decoded signal links.</p>
+        <p id="ref-summarized-settlement"><code>Simulation</code> runs the strict 7-stage Master Tick DAG across 6 domain operator modules. <code>SaveFile</code> serializes versioned binary checkpoints (save schema 2) and forks with BLAKE3 hashes; loading a save from another schema version fails with a message naming both versions. <code>Simulation::summarize_group</code> moves people and the goods they hold or that lie within 10 m into a <code>SummarizedSettlement</code>, which steps their bodies with the same metabolism, digestion, water and heat laws as the full simulation at a coarse cadence; <code>expand_settlement</code> puts them back. Mass, energy, people and learned rules are conserved across both moves.</p>
       </article>
 
       <article class="ref-entry" id="ref-sim-controller">

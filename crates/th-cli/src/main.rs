@@ -10,7 +10,7 @@ use th_materials::{MaterialMix, MaterialTable, battery_voltage_v};
 use th_objects::{
     AssemblyInstance, PartGeometry, PhysicalPart, evaluate_cut, evaluate_strike_fracture,
 };
-use th_sim::{RunOutcome, SaveFile, Simulation, SummarizedSettlement};
+use th_sim::{RunOutcome, SaveFile, Simulation};
 
 #[derive(Parser)]
 #[command(name = "twelve-humans-cli", about = "Headless runner, fuzzer, determinism auditor, and benchmark for Twelve Humans")]
@@ -50,8 +50,13 @@ enum Commands {
         grid_size: u16,
         #[arg(long, default_value_t = false)]
         small_cache: bool,
+        /// Run four of the twelve founders, with what they hold and keep, as a summarized
+        /// settlement from the start (PRD 8.4). People, goods and knowledge are conserved.
         #[arg(long, default_value_t = false)]
         with_distant_settlement: bool,
+        /// Require the bare-hands milestone gate in PRD 11.2 and ADR OQ-14.
+        #[arg(long)]
+        require_v1: bool,
     },
     /// Determinism & save/reload & multi-thread audit (test_spec.md mode 2 / INV-04).
     DeterminismAudit {
@@ -99,7 +104,7 @@ fn load_scenario(path: Option<PathBuf>, seed: u64) -> Result<ScenarioConfig, Str
         ScenarioConfig::from_toml(&src).map_err(|e| e.to_string())
     } else {
         Ok(ScenarioConfig {
-            seed,
+            seed: th_core::SeedSpec::Fixed(seed),
             ..Default::default()
         })
     }
@@ -153,7 +158,7 @@ fn main() -> ExitCode {
             };
             sim.set_threads(threads);
             let t0 = Instant::now();
-            let (outcome, violation) = sim.run_for_days(days, stop_on_stall);
+            let (outcome, violation) = sim.run_for_days_with(days, stop_on_stall, write_stall_repro);
             let elapsed = t0.elapsed().as_secs_f64();
 
             if let Some(v) = violation {
@@ -170,23 +175,22 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             if let Some(path) = telemetry_jsonl {
-                let mut lines = String::new();
-                for s in &sim.samples {
-                    if let Ok(line) = serde_json::to_string(s) {
-                        lines.push_str(&line);
-                        lines.push('\n');
-                    }
-                }
-                if let Err(e) = std::fs::write(&path, lines) {
+                if let Err(e) = std::fs::write(&path, th_sim::telemetry::telemetry_to_jsonl(&sim.samples)) {
                     eprintln!("Failed to write telemetry {}: {e}", path.display());
                     return ExitCode::FAILURE;
                 }
-                // PRD 9.1: companion binary column file alongside JSONL index.
+                // PRD 9.1: companion binary column file alongside the JSONL index.
                 let bin_path = path.with_extension("cols.bin");
-                if let Ok(col_bytes) = bincode::serialize(&sim.samples) {
-                    let _ = std::fs::write(&bin_path, col_bytes);
+                if let Err(e) = std::fs::write(&bin_path, th_sim::telemetry::telemetry_to_bin(&sim.samples)) {
+                    eprintln!("Failed to write telemetry {}: {e}", bin_path.display());
+                    return ExitCode::FAILURE;
                 }
             }
+            let mut deaths = std::collections::BTreeMap::<String, u32>::new();
+            for h in sim.humans.iter().filter(|h| !h.alive) {
+                *deaths.entry(format!("{:?}", h.death_cause)).or_default() += 1;
+            }
+            println!("Deaths by cause: {deaths:?}");
             println!(
                 "Run seed={} outcome={:?} days={:.1} living={} births={} v1=[fire={},edge={},shelter={},winter={},gen2={}] maxT={:.0}K minEdge={:.2}um maxV={:.2}V maxFreq={:.0}Hz maxRange={:.0}m hash={} wall={:.2}s",
                 sim.config.seed,
@@ -216,10 +220,25 @@ fn main() -> ExitCode {
             grid_size,
             small_cache,
             with_distant_settlement,
+            require_v1,
         } => {
+            if seeds == 0 || start_seed.checked_add(seeds - 1).is_none() || !days.is_finite() || days <= 0.0 {
+                eprintln!("A sweep needs a nonempty seed range and a positive, finite duration.");
+                return ExitCode::FAILURE;
+            }
+            let base = ScenarioConfig { fine_grid_size: grid_size, ..Default::default() };
+            if let Err(err) = base.validate() {
+                eprintln!("Invalid sweep configuration: {err}");
+                return ExitCode::FAILURE;
+            }
+            if require_v1 && (seeds < 30 || days < 16.0 * 365.0 || small_cache || with_distant_settlement) {
+                eprintln!("The v1 gate requires at least 30 mild, bare-hands seeds, at least 16 simulated years, and all founders in full simulation.");
+                return ExitCode::FAILURE;
+            }
             let t0 = Instant::now();
             let mut inv_failures = 0u64;
             let mut v1_passed = 0u64;
+            let mut v1_events = [0u64; 5];
             let mut m2_farm_tame_clay = 0u64;
             let mut m3_copper = 0u64;
             let mut m3_iron = 0u64;
@@ -234,6 +253,9 @@ fn main() -> ExitCode {
                 outcome: RunOutcome,
                 err: Option<String>,
                 v1: bool,
+                v1_events: [bool; 5],
+                simulated_days: f64,
+                living: u32,
                 m2: bool,
                 m3_cu: bool,
                 m3_fe: bool,
@@ -248,7 +270,7 @@ fn main() -> ExitCode {
                 .map(|i| {
                     let seed = start_seed + i;
                     let cfg = ScenarioConfig {
-                        seed,
+                        seed: th_core::SeedSpec::Fixed(seed),
                         fine_grid_size: grid_size,
                         start_kit: if small_cache {
                             StartKit::SmallCache
@@ -256,26 +278,29 @@ fn main() -> ExitCode {
                             StartKit::Nothing
                         },
                         climate: ClimatePreset::Mild,
-                        ..Default::default()
+                        ..base.clone()
                     };
                     let mut sim = Simulation::new(cfg).expect("valid sweep scenario");
                     if with_distant_settlement {
-                        sim.settlements.push(SummarizedSettlement::new(
-                            SettlementId(1),
-                            WorldPos::new(1500.0, 1500.0, 0),
-                            16,
-                        ));
+                        let group: Vec<th_core::AgentId> = sim.humans.iter().rev().take(4).map(|h| h.id).collect();
+                        sim.summarize_group(SettlementId(1), &group);
                     }
-                    let (outcome, violation) = sim.run_for_days(days, false);
+                    let (outcome, violation) = sim.run_for_days_with(days, false, write_stall_repro);
                     if let Some(v) = violation {
                         let repro = format!("repro_{}_{}.bin", seed, sim.time.tick);
-                        let _ = SaveFile::from_sim(&sim, None, Some(v.to_string()))
-                            .save_to_path(std::path::Path::new(&repro));
+                        if let Err(err) = SaveFile::from_sim(&sim, None, Some(v.to_string()))
+                            .save_to_path(std::path::Path::new(&repro))
+                        {
+                            eprintln!("Seed {seed}: could not write {repro}: {err}");
+                        }
                         return SweepSeedResult {
                             seed,
                             outcome,
                             err: Some(v.to_string()),
                             v1: false,
+                            v1_events: [false; 5],
+                            simulated_days: sim.time.total_days(),
+                            living: sim.living_count(),
                             m2: false,
                             m3_cu: false,
                             m3_fe: false,
@@ -286,21 +311,32 @@ fn main() -> ExitCode {
                         };
                     }
                     let c = &sim.capabilities;
-                    SweepSeedResult {
+                    let result = SweepSeedResult {
                         seed,
                         outcome,
                         err: None,
                         v1: c.v1_all_five_reached(),
+                        v1_events: [
+                            c.first_sustained_fire_day.is_some(),
+                            c.first_cutting_edge_day.is_some(),
+                            c.first_enclosed_shelter_day.is_some(),
+                            c.first_winter_stored_food_day.is_some(),
+                            c.first_second_gen_adult_day.is_some(),
+                        ],
+                        simulated_days: sim.time.total_days(),
+                        living: sim.living_count(),
                         m2: sim.ecology.cultivated_harvests > 0
                             && sim.ecology.tamed_births > 0
                             && c.first_fired_vessel_day.is_some(),
                         m3_cu: c.max_controlled_temp_k >= 1358.0,
                         m3_fe: c.max_controlled_temp_k >= 1811.0,
-                        m4: sim.assemblies.iter().any(|a| !a.marks.is_empty()),
+                        m4: c.first_recorded_rule_outlived_author,
                         m5: c.max_mechanical_power_w > 0.0 && c.max_controlled_voltage_v > 0.0,
                         m6: c.max_switching_freq_hz > 0.0,
-                        m7: c.max_signal_range_m > 0.0 && c.max_channel_bitrate_bps > 0.0,
-                    }
+                        m7: sim.settlements.iter().any(|s| s.symbols_received > 0),
+                    };
+                    println!("Seed {}: {:?} after {:.2} days with {} alive, v1={:?}", result.seed, result.outcome, result.simulated_days, result.living, result.v1_events);
+                    result
                 })
                 .collect();
 
@@ -314,6 +350,9 @@ fn main() -> ExitCode {
                     extinctions += 1;
                 }
                 if r.v1 { v1_passed += 1; }
+                for (count, reached) in v1_events.iter_mut().zip(r.v1_events) {
+                    *count += u64::from(reached);
+                }
                 if r.m2 { m2_farm_tame_clay += 1; }
                 if r.m3_cu { m3_copper += 1; }
                 if r.m3_fe { m3_iron += 1; }
@@ -327,15 +366,32 @@ fn main() -> ExitCode {
             println!("Invariant failures:      {inv_failures}/{seeds}");
             println!("Extinctions:             {extinctions}/{seeds}");
             println!("M1 (v1 all 5 reached):   {v1_passed}/{seeds}");
+            println!("  Sustained fire:        {}/{seeds}", v1_events[0]);
+            println!("  Made cutting edge:     {}/{seeds}", v1_events[1]);
+            println!("  Enclosed shelter:      {}/{seeds}", v1_events[2]);
+            println!("  Lean-season store:     {}/{seeds}", v1_events[3]);
+            println!("  Gen-2 adulthood:       {}/{seeds}", v1_events[4]);
             println!("M2 (farm+tame+clay):     {m2_farm_tame_clay}/{seeds}");
             println!("M3 (Cu >= 1358 K):       {m3_copper}/{seeds}");
             println!("M3 (Fe >= 1811 K):       {m3_iron}/{seeds}");
-            println!("M4 (recorded rules):     {m4_records}/{seeds}");
+            println!("M4 (rule read after author's death): {m4_records}/{seeds}");
             println!("M5 (power + voltage):    {m5_power_elec}/{seeds}");
             println!("M6 (switching > 0 Hz):   {m6_switch}/{seeds}");
-            println!("M7 (signal networks):    {m7_network}/{seeds}");
+            if with_distant_settlement {
+                println!("M7 (settlement received symbols):   {m7_network}/{seeds}");
+            } else {
+                println!("M7 (settlement received symbols):   not measured without --with-distant-settlement");
+            }
 
-            if inv_failures > 0 {
+            let v1_pass = v1_passed >= seeds.div_ceil(10) && v1_passed < seeds;
+            if require_v1 {
+                if v1_pass && inv_failures == 0 {
+                    println!("PASS: v1 long-horizon gate");
+                } else {
+                    eprintln!("FAIL: v1 long-horizon gate (requires zero invariant failures and at least 10%, but fewer than 100%, reaching all five milestones)");
+                }
+            }
+            if inv_failures > 0 || (require_v1 && !v1_pass) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -343,7 +399,7 @@ fn main() -> ExitCode {
         }
         Commands::DeterminismAudit { seed, steps, threads } => {
             let cfg = ScenarioConfig {
-                seed,
+                seed: th_core::SeedSpec::Fixed(seed),
                 fine_grid_size: 32,
                 ..Default::default()
             };
@@ -490,9 +546,6 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut base_sim = loaded.sim.clone();
-            base_sim.run_for_days(days, false);
-
             let mut new_c = loaded.sim.config.constants;
             if let Some(v) = curiosity_w_max {
                 new_c.curiosity_w_max = v;
@@ -504,8 +557,19 @@ fn main() -> ExitCode {
                 new_c.decay_rate_scale = v;
             }
             let forked_save = loaded.fork_with_constants(new_c, "CLI fork-replay".into());
+            if let Err(err) = forked_save.sim.config.validate() {
+                eprintln!("Invalid fork settings: {err}");
+                return ExitCode::FAILURE;
+            }
+            let mut base_sim = loaded.sim;
             let mut fork_sim = forked_save.sim;
-            fork_sim.run_for_days(days, false);
+            for (name, sim) in [("baseline", &mut base_sim), ("fork", &mut fork_sim)] {
+                let (_, violation) = sim.run_for_days_with(days, false, write_stall_repro);
+                if let Some(v) = violation {
+                    eprintln!("{name} failed invariant: {v}");
+                    return ExitCode::FAILURE;
+                }
+            }
 
             println!(
                 "Baseline after +{days:.0}d: living={} maxT={:.0}K rules={} hash={}",
@@ -525,11 +589,12 @@ fn main() -> ExitCode {
         }
         Commands::Benchmark { days, grid_size } => {
             let cfg = ScenarioConfig {
-                seed: 101,
+                seed: th_core::SeedSpec::Fixed(101),
                 fine_grid_size: grid_size,
                 ..Default::default()
             };
             let mut sim = Simulation::new(cfg).unwrap();
+            let initial_people = sim.living_count();
 
             let t0 = Instant::now();
             let (outcome, viol) = sim.run_for_days(days, false);
@@ -555,16 +620,27 @@ fn main() -> ExitCode {
             let patches = (grid_size as usize) * (grid_size as usize);
             let us_per_step = (wall_s * 1e6) / (sim.time.tick.max(1) as f64);
             let us_per_patch = us_per_step / (patches as f64);
-            let us_per_person = us_per_step / (sim.living_count().max(1) as f64);
+            let us_per_founder = us_per_step / f64::from(initial_people.max(1));
 
             println!("=== Milestone 0 Benchmark (grid {grid_size}x{grid_size} = {patches} patches) ===");
             println!("Outcome:          {outcome:?}");
+            println!("Population:       {initial_people} founders, {} alive at end", sim.living_count());
             println!("Simulated span:   {:.2} days ({:.2} years, {} ticks)", sim.time.total_days(), sim_years, sim.time.tick);
             println!("Wall time:        {wall_s:.3} s");
-            println!("Speed:            {years_per_min:.1} sim-years / real-minute (target >= 1.0)");
-            println!("Step cost:        {us_per_step:.1} us/step ({us_per_patch:.3} us/patch, {us_per_person:.2} us/person)");
+            println!("Speed:            {years_per_min:.2} sim-years / real-minute (target >= 1.0)");
+            println!("Step cost:        {us_per_step:.1} us/step ({us_per_patch:.3} us/patch, {us_per_founder:.2} us/founder, normalized)");
             println!("Save size:        {:.1} KB (save {save_ms:.2} ms, load {load_ms:.2} ms)", bytes.len() as f64 / 1024.0);
             ExitCode::SUCCESS
         }
+    }
+}
+
+/// On a stall, write the world with its flight recorder as `repro_<seed>_<tick>.bin`.
+fn write_stall_repro(sim: &Simulation) {
+    let name = format!("repro_{}_{}.bin", sim.config.seed, sim.time.tick);
+    let note = format!("stall: {:?}", sim.stall_detector.diagnosis);
+    match SaveFile::from_sim(sim, None, Some(note)).save_to_path(std::path::Path::new(&name)) {
+        Ok(()) => eprintln!("STALL: wrote {name}"),
+        Err(e) => eprintln!("STALL: could not write {name}: {e}"),
     }
 }

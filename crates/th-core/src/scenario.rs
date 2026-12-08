@@ -1,3 +1,4 @@
+use crate::CanonicalHasher;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,6 +12,92 @@ pub enum ScenarioError {
     InvalidParameter(String),
     #[error("failed to parse scenario TOML: {0}")]
     Parse(#[from] toml::de::Error),
+}
+
+/// Master seed choice. Scenario files write either an integer (`seed = 42`) or `seed = "random"`.
+/// The default is Random (PRD 6.2); a random seed is drawn once at world creation, then stored in
+/// the save so the run stays reproducible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeedSpec {
+    Fixed(u64),
+    #[default]
+    Random,
+}
+
+/// Human-readable formats (TOML, JSON) carry `42` or `"random"`; binary formats (bincode saves)
+/// carry an `Option<u64>`, since they cannot decode untagged values.
+impl Serialize for SeedSpec {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            match self {
+                // TOML integers are signed 64-bit: larger seeds are written as decimal text.
+                Self::Fixed(v) if i64::try_from(*v).is_ok() => s.serialize_u64(*v),
+                Self::Fixed(v) => s.serialize_str(&v.to_string()),
+                Self::Random => s.serialize_str("random"),
+            }
+        } else {
+            self.fixed().serialize(s)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SeedSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Text {
+            Int(u64),
+            Word(String),
+        }
+        if d.is_human_readable() {
+            match Text::deserialize(d)? {
+                Text::Int(v) => Ok(Self::Fixed(v)),
+                Text::Word(w) if w.eq_ignore_ascii_case("random") => Ok(Self::Random),
+                Text::Word(w) if w.parse::<u64>().is_ok() => Ok(Self::Fixed(w.parse().unwrap_or_default())),
+                Text::Word(_) => Err(serde::de::Error::custom("seed must be an integer or \"random\"")),
+            }
+        } else {
+            Ok(Option::<u64>::deserialize(d)?.map_or(Self::Random, Self::Fixed))
+        }
+    }
+}
+
+impl std::fmt::Display for SeedSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed(v) => write!(f, "{v}"),
+            Self::Random => f.write_str("random"),
+        }
+    }
+}
+
+impl SeedSpec {
+    /// Resolve to a concrete master seed. `Random` draws from the OS-seeded hasher keys, which is
+    /// the only non-deterministic input in the program and happens before the world exists.
+    pub fn resolve(self) -> u64 {
+        match self {
+            Self::Fixed(v) => v,
+            Self::Random => {
+                use std::hash::{BuildHasher, Hasher};
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u64(0x5EED);
+                h.finish()
+            }
+        }
+    }
+
+    pub fn fixed(self) -> Option<u64> {
+        match self {
+            Self::Fixed(v) => Some(v),
+            Self::Random => None,
+        }
+    }
+}
+
+impl From<u64> for SeedSpec {
+    fn from(v: u64) -> Self {
+        Self::Fixed(v)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +199,8 @@ impl Default for SimulationConstants {
 #[serde(deny_unknown_fields)]
 pub struct ScenarioConfig {
     pub schema_version: u32,
-    pub seed: u64,
+    #[serde(default)]
+    pub seed: SeedSpec,
     pub climate: ClimatePreset,
     /// Day of year at drop (0..365). Default 110 (late spring).
     pub start_day_of_year: u16,
@@ -133,7 +221,7 @@ impl Default for ScenarioConfig {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_SCENARIO_SCHEMA_VERSION,
-            seed: 1,
+            seed: SeedSpec::Random,
             climate: ClimatePreset::Mild,
             start_day_of_year: 110,
             start_kit: StartKit::Nothing,
@@ -147,10 +235,54 @@ impl Default for ScenarioConfig {
 }
 
 impl ScenarioConfig {
+    pub fn hash_into(&self, hash: &mut CanonicalHasher) {
+        hash.write_u32(self.schema_version);
+        match self.seed {
+            SeedSpec::Fixed(seed) => {
+                hash.write_u8(1);
+                hash.write_u64(seed);
+            }
+            SeedSpec::Random => hash.write_u8(0),
+        }
+        hash.write_u8(self.climate as u8);
+        hash.write_u16(self.start_day_of_year);
+        hash.write_u8(self.start_kit as u8);
+        hash.write_u8(self.starting_females);
+        hash.write_f32(self.harshness.predator_density);
+        hash.write_f32(self.harshness.disease_strength);
+        hash.write_f32(self.harshness.resource_richness);
+        hash.write_u8(u8::from(self.harshness.inbreeding_harm));
+        hash.write_u16(self.fine_grid_size);
+        hash.write_f64(self.patch_size_m);
+        let c = self.constants;
+        hash.write_f32(c.curiosity_w_max);
+        hash.write_f32(c.curiosity_beta_novel);
+        hash.write_f32(c.hidden_sense_wake_threshold);
+        hash.write_f32(c.decay_rate_scale);
+        hash.write_f32(c.foraging_cost_scale);
+        hash.write_f32(c.airflow_heat_boost);
+        hash.write_f32(c.lexicon_coin_rate);
+        hash.write_u32(c.stall_window_days);
+        hash.write_f32(c.stall_velocity_threshold);
+        hash.write_f64(c.energy_tolerance_rel);
+    }
+
     pub fn from_toml(src: &str) -> Result<Self, ScenarioError> {
         let cfg: Self = toml::from_str(src)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Replace a Random seed with a concrete one and return it.
+    pub fn resolve_seed(&mut self) -> u64 {
+        let v = self.seed.resolve();
+        self.seed = SeedSpec::Fixed(v);
+        v
+    }
+
+    /// Concrete seed; panics if the seed was never resolved (Simulation::new always resolves).
+    pub fn seed_value(&self) -> u64 {
+        self.seed.fixed().expect("scenario seed must be resolved before use")
     }
 
     pub fn validate(&self) -> Result<(), ScenarioError> {
@@ -189,6 +321,12 @@ impl ScenarioConfig {
             || self.constants.curiosity_w_max < 0.0
             || !self.constants.decay_rate_scale.is_finite()
             || self.constants.decay_rate_scale <= 0.0
+            || !self.constants.foraging_cost_scale.is_finite()
+            || self.constants.foraging_cost_scale <= 0.0
+            || !self.constants.airflow_heat_boost.is_finite()
+            || self.constants.airflow_heat_boost < 0.0
+            || !self.constants.energy_tolerance_rel.is_finite()
+            || self.constants.energy_tolerance_rel < 0.0
             || self.constants.stall_window_days == 0
         {
             return Err(ScenarioError::InvalidParameter(
@@ -228,6 +366,40 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn seed_defaults_to_random_and_parses_both_forms() {
+        assert_eq!(ScenarioConfig::default().seed, SeedSpec::Random);
+        let base = r#"
+            schema_version = 1
+            climate = "mild"
+            start_day_of_year = 110
+            start_kit = "nothing"
+            starting_females = 6
+            fine_grid_size = 64
+            patch_size_m = 16.0
+            [harshness]
+            predator_density = 1.0
+            disease_strength = 1.0
+            resource_richness = 1.0
+            inbreeding_harm = true
+        "#;
+        let fixed = ScenarioConfig::from_toml(&format!("seed = 42\n{base}")).unwrap();
+        assert_eq!(fixed.seed, SeedSpec::Fixed(42));
+        let random = ScenarioConfig::from_toml(&format!("seed = \"random\"\n{base}")).unwrap();
+        assert_eq!(random.seed, SeedSpec::Random);
+        let omitted = ScenarioConfig::from_toml(base).unwrap();
+        assert_eq!(omitted.seed, SeedSpec::Random);
+        let mut r = omitted;
+        let v = r.resolve_seed();
+        assert_eq!(r.seed_value(), v);
+        let round = toml::to_string(&r).unwrap();
+        assert_eq!(ScenarioConfig::from_toml(&round).unwrap().seed, SeedSpec::Fixed(v));
+        // Seeds past the signed TOML range still round-trip.
+        let big = ScenarioConfig { seed: SeedSpec::Fixed(u64::MAX), ..ScenarioConfig::default() };
+        let text = toml::to_string(&big).unwrap();
+        assert_eq!(ScenarioConfig::from_toml(&text).unwrap().seed, SeedSpec::Fixed(u64::MAX));
     }
 
     #[test]

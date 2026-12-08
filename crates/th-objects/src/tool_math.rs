@@ -140,8 +140,10 @@ pub fn evaluate_strike_fracture(
         // Ductile/malleable material deforms & work-hardens instead of flaking!
         if t_props.brittleness_0_1 < 0.35 && s_props.hardness_mohs >= t_props.hardness_mohs * 0.7 {
             target.work_hardening = (target.work_hardening + 0.12).min(1.0);
-            target.geom.thickness_m = (target.geom.thickness_m * 0.92).max(0.0005);
-            target.geom.length_m *= 1.04;
+            // Hammering thins the piece and spreads it: its volume stays the same.
+            let t0 = target.geom.thickness_m;
+            target.geom.thickness_m = (t0 * 0.92).max(0.0005);
+            target.geom.length_m *= t0 / target.geom.thickness_m;
             target.geom.edge_radius_um = (target.geom.edge_radius_um * 0.78).max(3.0);
         }
         return FractureOutcome {
@@ -150,9 +152,12 @@ pub fn evaluate_strike_fracture(
         };
     }
 
-    // Conserve mass strictly: flake takes 18% of core mass.
+    // Conserve mass strictly: the flake is an exact slice (matter, water, heat) of the core.
     let flake_mass = (target.mass_kg * 0.18).max(0.015).min(target.mass_kg * 0.45);
-    target.mass_kg -= flake_mass;
+    let frac = f64::from(flake_mass) / target.total_kg().max(1e-12);
+    let old_dry = target.dry_kg();
+    let slice = target.take_fraction(frac);
+    target.rescale_geometry_to_mass(old_dry);
 
     // Higher brittleness (e.g., obsidian 0.99, flint 0.94) yields sharper conchoidal edges!
     let sharpness_factor = (1.0 - t_props.brittleness_0_1).max(0.005);
@@ -165,8 +170,13 @@ pub fn evaluate_strike_fracture(
         edge_radius_um,
         0.28,
     );
-    let mut flake = PhysicalPart::new(new_part_id, target.mix, flake_geom, flake_mass, target.temp_k);
-    flake.moisture = target.moisture;
+    let mut comp = [0.0f64; 4];
+    for (i, c) in comp.iter_mut().enumerate() {
+        *c = slice.comp[i].1;
+    }
+    let mut flake = PhysicalPart::from_components(new_part_id, target.mix.mat_ids, comp, slice.water_kg, flake_geom, target.temp_k);
+    flake.heat_j = slice.heat_j;
+    flake.sync();
     flake.crystallinity = target.crystallinity;
 
     FractureOutcome {
@@ -194,6 +204,9 @@ pub fn evaluate_grind(
     true
 }
 
+/// Wall and roof area needed to cover a dome around a sitting adult (m^2).
+pub const MIN_SHELTER_SURFACE_M2: f32 = 4.0;
+
 /// Detect whether an assembly of joined surfaces forms an enclosure (shelter, kiln, storage chamber).
 pub fn evaluate_enclosure(assembly: &AssemblyInstance, ambient_temp_k: f32, ambient_humidity: f32, table: &MaterialTable) -> Option<EnclosureMetrics> {
     // Either a single large hollow vessel/chamber or >= 3 joined structural parts with sufficient surface area.
@@ -203,7 +216,10 @@ pub fn evaluate_enclosure(assembly: &AssemblyInstance, ambient_temp_k: f32, ambi
         .iter()
         .map(|p| p.geom.length_m * p.geom.width_m)
         .sum();
-    let is_structural_enclosure = assembly.parts.len() >= 3 && assembly.joints.len() >= 2 && surface_area_m2 >= 2.0;
+    // Joined surfaces enclose a person only if, all connected, they could cover a dome around
+    // someone sitting (radius 0.8 m, so 2 * pi * 0.8^2 = 4 m^2 of wall and roof).
+    let connected = assembly.joints.len() + 1 >= assembly.parts.len();
+    let is_structural_enclosure = assembly.parts.len() >= 3 && connected && surface_area_m2 >= MIN_SHELTER_SURFACE_M2;
     let is_hollow_chamber = total_hollow >= 0.02;
 
     if !is_structural_enclosure && !is_hollow_chamber {
@@ -227,7 +243,9 @@ pub fn evaluate_enclosure(assembly: &AssemblyInstance, ambient_temp_k: f32, ambi
     let interior_vol_m3 = if is_hollow_chamber {
         total_hollow
     } else {
-        (surface_area_m2 * 0.45).max(0.5)
+        // Volume of the dome the surfaces could cover.
+        let r = (surface_area_m2 / (2.0 * std::f32::consts::PI)).sqrt();
+        2.0 / 3.0 * std::f32::consts::PI * r * r * r
     };
     let airtightness_0_1 = (joint_tightness * 0.85 + 0.15 * (assembly.parts.len() as f32 / 6.0).min(1.0)).clamp(0.1, 0.99);
     let rain_shield_0_1 = (joint_tightness * 0.9 + 0.1).clamp(0.2, 1.0);
