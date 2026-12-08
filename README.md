@@ -2,6 +2,8 @@
 
 > Drop 12 adult humans with zero knowledge into a world as deep as ours, never intervene, and see how far they get on the road from bare hands to the internet.
 
+**Documentation:** https://nicolas-found42.github.io/society/
+
 Built in Rust for Apple silicon following the specifications in [`docs/plan/`](docs/plan/PRD.md).
 
 ## Core Architecture
