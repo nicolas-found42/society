@@ -76,7 +76,13 @@ pub fn step_volcanic_lava_and_floods(
                     && patches[idx].ground.total_water_kg() < 10.0
                 {
                     let erupt_kg = 3000.0 + 5000.0 * f64::from(rng.next_f32());
+                    let previous = patches[idx].ground.lava_kg;
                     geothermal_j += trigger_volcanic_eruption(patches, idx, erupt_kg);
+                    let erupted = patches[idx].ground.lava_kg - previous;
+                    if erupted > 0.0 {
+                        let ash = (erupted / 8000.0).min(1.0) as f32;
+                        lay_toxic_fallout(patches, size, idx % size, idx / size, 1.0 + 2.0 * ash, ash);
+                    }
                     break;
                 }
             }
@@ -365,6 +371,10 @@ pub fn step_land_memory(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
     let base_regrow = (1.0 - (-dt_days / 65.0).exp()).clamp(0.0, 0.5);
 
     for p in patches.iter_mut().take(total) {
+        if p.ground.crop_blight > 0.0 {
+            p.ground.crop_blight *= 1.0 - base_fallow;
+            if p.ground.crop_blight < 1e-4 { p.ground.crop_blight = 0.0; }
+        }
         if p.ground.path_wear > 0.0 {
             p.ground.path_wear *= 1.0 - base_regrow;
             if p.ground.path_wear < 1e-5 { p.ground.path_wear = 0.0; }
@@ -401,6 +411,21 @@ mod tests {
     use crate::region::FineRegion;
     use soc_core::ClimatePreset;
     use soc_matter::MaterialTable;
+
+    #[test]
+    fn a_spontaneous_eruption_deposits_ash_beyond_the_vent() {
+        let mut rng = SplitMix64::new(17);
+        let mut r = FineRegion::generate(8, 10.0, ClimatePreset::CoolTemperate, 1.0, &mut rng);
+        for p in &mut r.patches {
+            p.ground.bedrock_mat_id = LAVA_MAT_ID;
+            p.ground.elevation_m = 30.0;
+        }
+        // Pick a weather draw within the event band so this runs the normal trigger deterministically.
+        let mut event_rng = (1..10000).map(SplitMix64::new).find(|r| { let mut probe = *r; probe.next_f32() < 0.015 }).unwrap();
+        let heat = step_volcanic_lava_and_floods(&mut r.patches, 8, 1.0, 720.0 * 86400.0, &mut event_rng);
+        assert!(heat > 0.0);
+        assert!(r.patches.iter().filter(|p| p.ground.toxic_fallout_0_1 > 0.0).count() >= 3);
+    }
 
     #[test]
     fn volcanic_lava_flows_downhill_cools_to_basalt_and_conserves_mass_and_energy() {

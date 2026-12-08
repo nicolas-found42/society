@@ -1488,11 +1488,13 @@ mod tests {
         crop.generation = 1;
         crop.harvest_kg = 2.0;
         let table = MaterialTable::builtin().unwrap();
-        let simulate = |moisture: f32, humidity: f32| {
+        let simulate = |moisture: f32, humidity: f32, neighboring_blight: f32| {
             let mut region = region.clone();
             let mut plant = crop.clone();
             region.synoptic.anomalies.drought_intensity_0_1 = 1.0;
             let pi = region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
+            let neighbor = if pi.is_multiple_of(usize::from(region.size)) { pi + 1 } else { pi - 1 };
+            region.patches[neighbor].ground.crop_blight = neighboring_blight;
             let patch = &mut region.patches[pi];
             patch.ground.soil_moisture_0_1 = moisture;
             patch.ground.flood_depth_m = 0.0;
@@ -1505,8 +1507,9 @@ mod tests {
             assert!((end - energy).abs() < 1.0);
             (plant.harvest_kg, region.patches[pi].ground.soil_organic_kg - soil)
         };
-        assert_eq!(simulate(0.6, 0.5), (2.0, 0.0));
-        for (remaining, humus) in [simulate(0.0, 0.5), simulate(0.95, 0.95)] {
+        assert_eq!(simulate(0.6, 0.5, 0.0), (2.0, 0.0));
+        assert!(simulate(0.6, 0.85, 0.7).0 < simulate(0.6, 0.85, 0.0).0);
+        for (remaining, humus) in [simulate(0.0, 0.5, 0.0), simulate(0.95, 0.95, 0.0)] {
             assert!(remaining < 1.9 && humus > 0.0);
         }
     }

@@ -202,6 +202,9 @@ pub struct GroundState {
     /// Soil exhaustion `[0..1]` from repeated harvesting/tillage (recovers smoothly when left fallow).
     #[serde(default)]
     pub soil_exhaustion_0_1: f32,
+    /// Fractional crop blight pressure remaining on this ground.
+    #[serde(default)]
+    pub crop_blight: f32,
     /// Cleared woodland canopy memory `[0..1]` (recovers via pioneer forest regrowth from adjacent woods).
     #[serde(default)]
     pub deforestation_0_1: f32,
@@ -272,6 +275,7 @@ impl GroundState {
             && (0.0..=1.0).contains(&self.soil_acidity_0_1)
             && self.toxic_fallout_0_1.is_finite()
             && (0.0..=1.0).contains(&self.toxic_fallout_0_1)
+            && (0.0..=1.0).contains(&self.crop_blight)
             && self.soil_exhaustion_0_1.is_finite()
             && (0.0..=1.0).contains(&self.soil_exhaustion_0_1)
             && self.deforestation_0_1.is_finite()
@@ -450,6 +454,7 @@ impl GroundState {
         hasher.write_f32(self.soil_acidity_0_1);
         hasher.write_f32(self.toxic_fallout_0_1);
         hasher.write_f32(self.soil_exhaustion_0_1);
+        hasher.write_f32(self.crop_blight);
         hasher.write_f32(self.deforestation_0_1);
         hasher.write_f64(self.aquifer_water_kg);
         hasher.write_f64(self.soil_water_kg);

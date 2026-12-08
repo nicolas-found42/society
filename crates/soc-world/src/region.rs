@@ -391,6 +391,7 @@ impl FineRegion {
                         soil_acidity_0_1: 0.0,
                         toxic_fallout_0_1: 0.0,
                         soil_exhaustion_0_1: 0.0,
+                        crop_blight: 0.0,
                         deforestation_0_1: 0.0,
                         water_vel_x_m_s: 0.0,
                         water_vel_y_m_s: init_vy,

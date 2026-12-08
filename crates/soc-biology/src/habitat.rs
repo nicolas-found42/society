@@ -36,13 +36,36 @@ pub(crate) fn crop_losses(
     flux: &mut EcoFlux,
 ) {
     let drought = region.synoptic.anomalies.drought_intensity_0_1;
+    let mut affected = std::collections::BTreeMap::<usize, f32>::new();
+    let side = usize::from(region.size);
     for plant in plants {
         if plant.generation == 0 || plant.harvest_kg <= 0.001 || !plant.genome.harvest_is_edible() {
             continue;
         }
         let pi = region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
+        // Read last step's field before applying any new damage. Plant iteration order cannot spread blight farther.
+        let field = affected.entry(pi).or_insert_with(|| {
+            let p = &region.patches[pi];
+            let damp = (p.air.humidity_0_1 - 0.65).max(0.0);
+            if damp == 0.0 {
+                return p.ground.crop_blight;
+            }
+            let x = pi % side;
+            let y = pi / side;
+            let adjacent = [
+                (x.saturating_sub(1), y),
+                ((x + 1).min(side - 1), y),
+                (x, y.saturating_sub(1)),
+                (x, (y + 1).min(side - 1)),
+            ]
+            .into_iter()
+            .map(|(x, y)| region.patches[y * side + x].ground.crop_blight)
+            .fold(0.0, f32::max);
+            let exposure = damp * ((p.ground.soil_moisture_0_1 - 0.7).max(0.0) + adjacent);
+            1.0 - (1.0 - p.ground.crop_blight) * (-exposure * days as f32).exp()
+        });
         let patch = &mut region.patches[pi];
-        let rate = loss_rate(plant, patch, drought);
+        let rate = loss_rate(plant, patch, drought) + 0.1 * f64::from(*field);
         if rate <= 0.0 {
             continue;
         }
@@ -56,6 +79,9 @@ pub(crate) fn crop_losses(
             (chem::pool::CARBON_DIOXIDE, d.co2_kg),
             (chem::pool::WATER, d.h2o_kg),
         ]);
+    }
+    for (pi, blight) in affected {
+        region.patches[pi].ground.crop_blight = blight;
     }
 }
 
