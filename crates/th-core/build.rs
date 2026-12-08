@@ -1,8 +1,18 @@
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=TH_GIT_COMMIT");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
+    if let Ok(head) = fs::read_to_string("../../.git/HEAD")
+        && let Some(ref_path) = head.trim().strip_prefix("ref: ")
+    {
+        let full_ref = format!("../../.git/{ref_path}");
+        if Path::new(&full_ref).exists() {
+            println!("cargo:rerun-if-changed={full_ref}");
+        }
+    }
 
     let commit = std::env::var("TH_GIT_COMMIT")
         .ok()
