@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title7 desc7">
+  <title id="title7">Observing and replaying a run</title>
+  <desc id="desc7">The viewer sends observer commands to its background worker and receives cloned simulation snapshots. Daily samples, the ring recorder and the parent-linked causal log serve different readers. SaveFile v2 validates the schema, hash, tick and seed on load. Forks record parent lineage. A CLI audit compares straight, reloaded and parallel executions.</desc>
+  <defs>
+    <marker id="p7-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p7-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p7-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p7-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p7-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">07 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Observing and replaying a run</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">The observer reads immutable snapshots. The engine also exposes three different records of what happened in simulated time.</text>
+  <text x="50" y="194" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">WORKER BOUNDARY   /   DESKTOP</text>
+  <g>
+    <rect x="50" y="211" width="361" height="95" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="67" y="241" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">egui observer</text>
+    <text x="67" y="267" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Sends pause, step, run, save, load or fork.</text>
+    <text x="67" y="289" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Polls and keeps the latest available frame.</text>
+  </g>
+  <g>
+    <rect x="837" y="211" width="393" height="95" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="854" y="241" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">SimController worker</text>
+    <text x="854" y="267" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Owns and advances Simulation. Publishes</text>
+    <text x="854" y="289" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">a cloned world, pause flag and status.</text>
+  </g>
+  <path d="M411 243 H833" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p7-315c87)" />
+  <path d="M837 279 H415" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p7-315c87)" />
+  <text x="623" y="234" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="15" fill="#315c87" font-weight="550" text-anchor="middle" letter-spacing="0">ObserverCommand</text>
+  <text x="623" y="300" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="15" fill="#315c87" font-weight="550" text-anchor="middle" letter-spacing="0">SnapshotFrame · Arc&lt;Simulation&gt;</text>
+  <text x="50" y="359" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">RUN EVIDENCE   /   TH-SIM</text>
+  <g>
+    <rect x="50" y="377" width="367" height="119" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="407" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">WorldEnvelopeSample</text>
+    <text x="67" y="433" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Six groups of measures and a state hash.</text>
+    <text x="67" y="455" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Daily samples feed a stall detector and</text>
+    <text x="67" y="477" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">the CLI’s JSONL and binary exports.</text>
+  </g>
+  <g>
+    <rect x="455" y="377" width="369" height="119" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="472" y="407" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">FlightRecorder</text>
+    <text x="472" y="433" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">A 4,096-event ring of recent events,</text>
+    <text x="472" y="455" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">including births, deaths, physical firsts</text>
+    <text x="472" y="477" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">and diagnosed stalls.</text>
+  </g>
+  <g>
+    <rect x="861" y="377" width="369" height="119" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="878" y="407" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Causal log</text>
+    <text x="878" y="433" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Up to 4,096 events with optional parent</text>
+    <text x="878" y="455" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">IDs and subjects. The viewer follows</text>
+    <text x="878" y="477" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">these links in the Cause Tracer.</text>
+  </g>
+  <text x="50" y="547" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">REPLAY BOUNDARY   /   SCHEMA V2</text>
+  <g>
+    <rect x="50" y="565" width="352" height="112" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="67" y="595" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">Write a save</text>
+    <text x="67" y="621" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">bincode encodes a header and a clone</text>
+    <text x="67" y="643" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">of Simulation. The header records the</text>
+    <text x="67" y="665" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">canonical BLAKE3 hash, tick and seed.</text>
+  </g>
+  <g>
+    <rect x="458" y="565" width="345" height="112" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="475" y="595" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">Load and verify</text>
+    <text x="475" y="621" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Check schema first, then hash, tick</text>
+    <text x="475" y="643" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">and seed. Rebuild the ecology index</text>
+    <text x="475" y="665" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">before continuing the run.</text>
+  </g>
+  <g>
+    <rect x="858" y="565" width="372" height="112" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="875" y="595" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">Continue or fork</text>
+    <text x="875" y="621" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Resume the loaded world. A what-if fork</text>
+    <text x="875" y="643" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">changes simulation constants and sets</text>
+    <text x="875" y="665" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">a parent hash and note in its SaveHeader.</text>
+  </g>
+  <path d="M402 621 H454" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p7-14665c)" />
+  <path d="M803 621 H854" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p7-14665c)" />
+  <path d="M50 712 L1230 712" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="736" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">DETERMINISM AUDIT</text>
+  <text x="50" y="764" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">From one seed, compare the final state hash for a straight single-thread run, a save/reload continuation and a multithread run.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-viewer/src/controller.rs#L90">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">viewer worker</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/telemetry.rs#L58">
+    <text x="285.8" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">telemetry</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/save.rs#L42">
+    <text x="395.2" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">SaveFile</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-cli/src/main.rs#L406">
+    <text x="496.0" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">determinism audit</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>

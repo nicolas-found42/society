@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title4 desc4">
+  <title id="title4">How experience becomes a rule</title>
+  <desc id="desc4">A sensory profile masks an object into a ten-channel observation. The mind uses drives, context, learned rules and an agent RNG to produce an intention. Serial operator execution yields an outcome. Learning revises a rule bank that feeds the next decision and can spread by observation, speech or an incised record.</desc>
+  <defs>
+    <marker id="p4-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p4-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p4-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p4-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p4-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">04 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">How experience becomes a rule</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">The simulation resolves physical effects. A person learns from the part they could perceive and the outcome they experienced.</text>
+  <text x="50" y="197" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">FROM PHYSICAL STATE TO AN INTENTION</text>
+  <g>
+    <rect x="50" y="215" width="312" height="105" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="245" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">What is at hand</text>
+    <text x="67" y="271" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">A held part or a nearby loose part</text>
+    <text x="67" y="293" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">supplies effective properties and heat.</text>
+  </g>
+  <g>
+    <rect x="427" y="215" width="328" height="105" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="444" y="245" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">SenseProfile → ObsVec</text>
+    <text x="444" y="271" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Six bare channels. Thermal conductivity,</text>
+    <text x="444" y="293" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">magnetism, conductivity and bandgap</text>
+    <text x="444" y="315" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">start hidden at zero precision.</text>
+  </g>
+  <g>
+    <rect x="822" y="215" width="408" height="105" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="839" y="245" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">AgentMind</text>
+    <text x="839" y="271" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Drives, nearby peers, records and perceived</text>
+    <text x="839" y="293" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">control axes enter with the masked observation.</text>
+  </g>
+  <path d="M362 267 H423" fill="none" stroke="#894f28" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p4-894f28)" />
+  <path d="M755 267 H818" fill="none" stroke="#894f28" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p4-894f28)" />
+  <path d="M1034 320 V375" fill="none" stroke="#894f28" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p4-894f28)" />
+  <g>
+    <rect x="822" y="379" width="408" height="114" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="839" y="409" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">IntendedAction</text>
+    <text x="839" y="435" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Urgent needs use a learned plan or reflex.</text>
+    <text x="839" y="457" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Surplus raises curiosity quadratically, enabling</text>
+    <text x="839" y="479" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">experiments, social learning and cross-tests.</text>
+  </g>
+  <g>
+    <rect x="427" y="379" width="328" height="114" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="444" y="409" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">Execute operator</text>
+    <text x="444" y="435" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Resolve the action against the current</text>
+    <text x="444" y="457" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">world. OutcomeVec carries changes</text>
+    <text x="444" y="479" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">such as water gained or pain incurred.</text>
+  </g>
+  <g>
+    <rect x="50" y="379" width="312" height="114" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="67" y="409" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">Learn from outcome</text>
+    <text x="67" y="435" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Update matching rules or split a</text>
+    <text x="67" y="457" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">surprising case. A useful plan can</text>
+    <text x="67" y="479" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">become a bundled skill.</text>
+  </g>
+  <path d="M822 437 H759" fill="none" stroke="#894f28" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p4-894f28)" />
+  <path d="M427 437 H366" fill="none" stroke="#894f28" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p4-894f28)" />
+  <path d="M190 493 V542 H1244 V265 H1234" fill="none" stroke="#894f28" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p4-894f28)" stroke-dasharray="6 5" />
+  <rect x="350" y="527" width="557" height="29" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <text x="628" y="547" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#894f28" font-weight="550" text-anchor="middle" letter-spacing="0">256 rule slots and 64 recent trials inform later decisions</text>
+  <text x="50" y="608" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">THREE ROUTES TO ANOTHER PERSON’S RULE BANK</text>
+  <path d="M50 626 L400 626" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="650" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">WATCH</text>
+  <text x="50" y="678" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Within 8 m, a witness can copy a useful,</text>
+  <text x="50" y="702" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">low-pain result at reduced confidence.</text>
+  <path d="M457 626 L801 626" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="457" y="650" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">TEACHNEARBY</text>
+  <text x="457" y="678" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">A speaker can share a rule and a coined</text>
+  <text x="457" y="702" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">word with people in voice range.</text>
+  <path d="M861 626 L1230 626" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="861" y="650" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">MARKRECORD → READRECORD</text>
+  <text x="861" y="678" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">A rule can be incised into an assembly.</text>
+  <text x="861" y="702" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">A later reader can recover its payload.</text>
+  <text x="50" y="762" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Copied rules are filtered through the recipient’s senses. The periodic knowledge audit checks for references to hidden channels.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-mind/src/senses.rs#L93">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">senses</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-mind/src/mind.rs#L158">
+    <text x="225.6" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">decision policy</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L1395">
+    <text x="386.6" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">resolve &amp; learn</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/operators/social.rs#L15">
+    <text x="547.6" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">social operators</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>

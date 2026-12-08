@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title5 desc5">
+  <title id="title5">How an assembly becomes a signal link</title>
+  <desc id="desc5">Mechanical, thermal, chemical and electromagnetic operators change parts and patches. A modeled cell and joined semiconductor can produce a switch. Stable transitions activate a lookup cache. A lexicon token, a powered sender and a suitably equipped distant settlement are required to record a decoded signal. This diagram follows the implemented prerequisites.</desc>
+  <defs>
+    <marker id="p5-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p5-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p5-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p5-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p5-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">05 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">How an assembly becomes a signal link</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">A stage-5 operator acts on the assemblies a person can reach. Capability records describe what the physical model produced.</text>
+  <text x="50" y="198" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">OPERATOR DISPATCH   /   21 PHYSICAL ACTIONS, PLUS SURVIVAL, SOCIAL AND BUNDLED ACTIONS</text>
+  <g>
+    <rect x="50" y="214" width="279" height="76" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="244" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Mechanical</text>
+    <text x="67" y="270" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Strike, grind, bend, cut, spin…</text>
+  </g>
+  <g>
+    <rect x="350" y="214" width="279" height="76" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="367" y="244" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Thermal &amp; binding</text>
+    <text x="367" y="270" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Heat, cool, insulate, bind…</text>
+  </g>
+  <g>
+    <rect x="650" y="214" width="280" height="76" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="667" y="244" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Chemical</text>
+    <text x="667" y="270" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Mix, dissolve, ferment, refine…</text>
+  </g>
+  <g>
+    <rect x="951" y="214" width="279" height="76" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="968" y="244" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Electromagnetic</text>
+    <text x="968" y="270" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Induce, switch, radiate…</text>
+  </g>
+  <text x="50" y="343" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">A MODELED SIGNAL PATH   /   SWITCH → RADIATE</text>
+  <g>
+    <rect x="50" y="361" width="338" height="117" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="67" y="391" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">Power and junction</text>
+    <text x="67" y="417" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Two dissimilar metals and electrolyte</text>
+    <text x="67" y="439" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">form a cell. A joined semiconductor</text>
+    <text x="67" y="461" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">pair supplies the switching junction.</text>
+  </g>
+  <g>
+    <rect x="472" y="361" width="337" height="117" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="489" y="391" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">Switch</text>
+    <text x="489" y="417" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">A powered transition produces a</text>
+    <text x="489" y="439" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">16-entry lookup table. Ten stable</text>
+    <text x="489" y="461" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">observations activate the cache.</text>
+  </g>
+  <g>
+    <rect x="892" y="361" width="338" height="117" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="909" y="391" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">Radiate</text>
+    <text x="909" y="417" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Uses a coined word, a cell, a held</text>
+    <text x="909" y="439" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">antenna and an active switch clock.</text>
+    <text x="909" y="461" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Actual cell work powers the channel.</text>
+  </g>
+  <path d="M388 420 H468" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p5-14665c)" />
+  <path d="M809 420 H888" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p5-14665c)" />
+  <path d="M1070 478 V514 H1059 V549" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p5-14665c)" />
+  <g>
+    <rect x="892" y="553" width="338" height="112" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="909" y="583" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">Receiver settlement</text>
+    <text x="909" y="609" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Living people at least 64 m away,</text>
+    <text x="909" y="631" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">an antenna and an active clock. The</text>
+    <text x="909" y="653" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">signal must be strong and long enough.</text>
+  </g>
+  <g>
+    <rect x="472" y="553" width="337" height="112" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="489" y="583" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">Decoded token</text>
+    <text x="489" y="609" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Increment symbols_received, update</text>
+    <text x="489" y="631" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">range and bitrate, then append a</text>
+    <text x="489" y="653" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">causal event naming the token.</text>
+  </g>
+  <g>
+    <rect x="50" y="553" width="338" height="112" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="583" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Measured capability</text>
+    <text x="67" y="609" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Update world records. The first decoded</text>
+    <text x="67" y="631" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">link also creates a physical-first event.</text>
+    <text x="67" y="653" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">The antenna retains a channel model.</text>
+  </g>
+  <path d="M892 608 H813" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p5-315c87)" />
+  <path d="M472 608 H392" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p5-315c87)" />
+  <path d="M50 709 L1230 709" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="733" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">CACHE INVALIDATION</text>
+  <text x="50" y="761" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Stage 6 checks first-part temperature, fatigue and part count. A disturbance invalidates the assembly’s cached behavior and records the failure.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/operators/mod.rs#L68">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">operator dispatch</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/operators/electromagnetic.rs#L259">
+    <text x="320.2" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">junction</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/operators/electromagnetic.rs#L363">
+    <text x="421.0" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">radio link</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-objects/src/cache.rs#L80">
+    <text x="539.0" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">cache validity</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>

@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title2 desc2">
+  <title id="title2">Inside one master tick</title>
+  <desc id="desc2">Stages 1 and 2 update the sky and environment. Stages 3, 4 and 5 repeat in action slots of at most 600 seconds. Stage 6 advances life and structures. Stage 7 checks numeric validity, conservation and knowledge, and periodically samples the world.</desc>
+  <defs>
+    <marker id="p2-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p2-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p2-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p2-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p2-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">02 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Inside one master tick</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Simulation::step selects a world interval. The engine advances its clock, then executes seven ordered stages.</text>
+  <text x="50" y="197" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">CHOOSE THE WORLD INTERVAL</text>
+  <g>
+    <rect x="50" y="212" width="347" height="98" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="67" y="242" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">State-driven cadence</text>
+    <text x="67" y="268" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Fear above 0.85 or a person near hot</text>
+    <text x="67" y="290" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">or burning matter selects 60 s. Else 1 h.</text>
+  </g>
+  <g>
+    <rect x="453" y="212" width="348" height="98" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="470" y="242" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">1   Sky &amp; outside inputs</text>
+    <text x="470" y="268" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Advance SimTime. Recompute sunlight,</text>
+    <text x="470" y="290" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">season and tides at the region latitude.</text>
+  </g>
+  <g>
+    <rect x="856" y="212" width="374" height="98" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="873" y="242" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">2   Environment</text>
+    <text x="873" y="268" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Update weather after ≥600 s. Step</text>
+    <text x="873" y="290" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">enclosures, part condition, heat and fire.</text>
+  </g>
+  <path d="M397 261 H449" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-486069)" />
+  <path d="M801 261 H852" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-486069)" />
+  <rect x="50" y="360" width="1180" height="199" rx="10" fill="#eef5ee" stroke="#abc5b6" stroke-width="1.25" />
+  <text x="70" y="386" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">ACTION SLOTS   /   STAGES 3 → 4 → 5 REPEAT WITHIN THE SAME WORLD STEP</text>
+  <path d="M1090 310 V340 H63 V460 H71" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-14665c)" />
+  <g>
+    <rect x="75" y="410" width="310" height="100" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="92" y="440" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">3   Bodies &amp; senses</text>
+    <text x="92" y="466" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Due people exchange heat, digest</text>
+    <text x="92" y="488" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">and update drives and distress.</text>
+  </g>
+  <g>
+    <rect x="465" y="410" width="346" height="100" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="482" y="440" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">4   Minds</text>
+    <text x="482" y="466" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Build per-person contexts. Decide using</text>
+    <text x="482" y="488" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">private mind state and per-agent RNG.</text>
+  </g>
+  <g>
+    <rect x="885" y="410" width="320" height="100" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="902" y="440" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">5   Resolve &amp; act</text>
+    <text x="902" y="466" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Apply intents in agent-ID order.</text>
+    <text x="902" y="488" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Update stores and learn outcomes.</text>
+  </g>
+  <path d="M385 460 H461" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-14665c)" />
+  <path d="M811 460 H881" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-14665c)" />
+  <path d="M1045 510 V538 H230 V514" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-14665c)" stroke-dasharray="6 5" />
+  <rect x="453" y="525" width="375" height="23" rx="0" fill="#eef5ee" stroke="none" stroke-width="1.25" />
+  <text x="640" y="543" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#14665c" font-weight="500" text-anchor="middle" letter-spacing="0">next slot if time remains   ·   ≤600 s per slot</text>
+  <path d="M1100 559 V575 H350 V589" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-14665c)" />
+  <g>
+    <rect x="50" y="593" width="545" height="99" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="623" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">6   Life &amp; structures</text>
+    <text x="67" y="649" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Hourly ecology and summarized bodies. Check reproduction,</text>
+    <text x="67" y="671" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">deaths, assembly cache validity and physical milestones.</text>
+  </g>
+  <g>
+    <rect x="688" y="593" width="542" height="99" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="705" y="623" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">7   Checks &amp; telemetry</text>
+    <text x="705" y="649" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Validate each tick. Check conservation after ≥60 s, hidden</text>
+    <text x="705" y="671" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">senses after ≥240 s, and take a sample at daily intervals.</text>
+  </g>
+  <path d="M595 641 H684" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p2-486069)" />
+  <path d="M50 719 L1230 719" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="743" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">ONE HOUR IN A QUIET WORLD</text>
+  <text x="50" y="771" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Six 600 s slots fit in a macro tick. A person acts when a full slot is owed or a fast local situation calls for a response.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L589">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">choose_cadence</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L624">
+    <text x="294.4" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">step_with_dt</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L1319">
+    <text x="429.59999999999997" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">stage 4</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L1901">
+    <text x="521.8" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">stage 7</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>

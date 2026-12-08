@@ -8,6 +8,8 @@ Built in Rust for Apple silicon following the specifications in [`docs/plan/`](d
 
 ## Core Architecture
 
+[Explore the eight system architecture diagrams](docs/architecture/README.md) for the master tick, physical stores, agent learning, settlements, replay and crate dependencies.
+
 Strict Model-View separation across 9 workspace crates:
 
 - `th-core` — Isolated SplitMix64 PRNG streams, strict IEEE-754 `f64`/`f32` total ordering, canonical BLAKE3 state hashing, versioned TOML scenario schema (`deny_unknown_fields`), variable time-stepping tiers.
