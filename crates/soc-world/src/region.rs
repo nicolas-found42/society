@@ -1,4 +1,5 @@
 use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
+use crate::hazards::step_volcanic_lava_and_floods;
 use crate::hydrology::{HydrologyScratch, step_mace_hydrology, step_surface_ice};
 use crate::patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
@@ -371,6 +372,9 @@ impl FineRegion {
                         flowing_water_kg,
                         surface_ice_kg: 0.0,
                         snowpack_kg: 0.0,
+                        lava_kg: 0.0,
+                        flood_depth_m: 0.0,
+                        flood_silt_bonus_0_1: 0.0,
                         water_vel_x_m_s: 0.0,
                         water_vel_y_m_s: init_vy,
                         discharge_m3_s: init_q,
@@ -759,6 +763,16 @@ impl FineRegion {
 
         // 4b. Surface water freeze/thaw with hysteresis (shallow/shore water freezes below -3 °C, thaws above +0.5 °C).
         step_surface_ice(&mut self.patches, n, dt_s);
+
+        // 4c. Volcanic lava eruptions/flow/cooling and floodplain drainage/alluvial silt fertility.
+        let geo_j = step_volcanic_lava_and_floods(
+            &mut self.patches,
+            n,
+            self.planet.tectonic_activity,
+            dt_s,
+            weather_rng,
+        );
+        flux.boundary_energy_j += geo_j;
 
         // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);

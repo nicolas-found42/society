@@ -1366,7 +1366,10 @@ impl Simulation {
             return;
         }
         for p in &mut self.region.patches {
-            if p.active_fire_temp_k > 0.0 || p.active_fire_fuel_kg > 0.0 {
+            if p.ground.lava_kg > 10.0 {
+                p.active_fire_temp_k = 1250.0;
+                p.active_fire_fuel_kg = 0.0;
+            } else if p.active_fire_temp_k > 0.0 || p.active_fire_fuel_kg > 0.0 {
                 p.active_fire_temp_k = 0.0;
                 p.active_fire_fuel_kg = 0.0;
             }
@@ -1852,8 +1855,12 @@ impl Simulation {
                 }
             }
 
-            // Radiant warmth of nearby fires and hot objects; held objects by contact.
-            let mut burn_pain = 0.0f32;
+            // Radiant warmth of nearby fires and hot objects; held objects by contact; molten lava hazards.
+            let mut burn_pain = if self.region.patches[pi].ground.lava_kg > 10.0 {
+                1.0f32
+            } else {
+                0.0f32
+            };
             let held_after = self.held_indices(id);
             let h_temp = self.humans[idx].body_temp_k;
             nearby_warm.clear();

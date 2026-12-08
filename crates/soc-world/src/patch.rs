@@ -178,6 +178,15 @@ pub struct GroundState {
     pub surface_ice_kg: f64,
     #[serde(default)]
     pub snowpack_kg: f64,
+    /// Molten basalt lava mass (kg, archetype ID `3`), flowing downhill and cooling to rock.
+    #[serde(default)]
+    pub lava_kg: f64,
+    /// Floodplain inundation depth tracker (m) for drainage & post-flood alluvial silt deposition.
+    #[serde(default)]
+    pub flood_depth_m: f32,
+    /// Mineral alluvial silt bioavailability bonus `[0..1]` deposited by receding floodwaters.
+    #[serde(default)]
+    pub flood_silt_bonus_0_1: f32,
     #[serde(default)]
     pub water_vel_x_m_s: f32,
     #[serde(default)]
@@ -213,6 +222,7 @@ impl GroundState {
                 self.flowing_water_kg,
                 self.surface_ice_kg,
                 self.snowpack_kg,
+                self.lava_kg,
                 self.aquifer_water_kg,
                 self.soil_water_kg,
                 self.soil_organic_kg,
@@ -233,6 +243,10 @@ impl GroundState {
             && self.obstruction_m >= 0.0
             && self.permeability_m_s.is_finite()
             && self.permeability_m_s >= 0.0
+            && self.flood_depth_m.is_finite()
+            && self.flood_depth_m >= 0.0
+            && self.flood_silt_bonus_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.flood_silt_bonus_0_1)
             && self.water_microbes.is_valid()
             && (1..=200).contains(&self.bedrock_mat_id)
             && (1..=200).contains(&self.surface_mat_id)
@@ -370,6 +384,7 @@ impl GroundState {
         add_sparse(self.surface_mat_id, self.surface_kg + self.sediment_kg);
         add_sparse(self.subsoil_mat_id, self.subsoil_kg);
         add_sparse(self.deep_ore_mat_id, self.deep_ore_mass_kg);
+        add_sparse(crate::hazards::LAVA_MAT_ID, self.lava_kg);
         for &(id, kg) in &self.deposits {
             add_sparse(id, kg);
         }
@@ -385,6 +400,7 @@ impl GroundState {
             + e(self.surface_mat_id, self.surface_kg + self.sediment_kg)
             + e(self.subsoil_mat_id, self.subsoil_kg)
             + e(self.deep_ore_mat_id, self.deep_ore_mass_kg)
+            + e(crate::hazards::LAVA_MAT_ID, self.lava_kg)
             + self.loose_matter.as_ref().map_or(0.0, |m| m.chemical_energy_j())
             + self.deposits.iter().map(|&(id, kg)| e(id, kg)).sum::<f64>()
     }
@@ -399,6 +415,9 @@ impl GroundState {
         hasher.write_f64(self.flowing_water_kg);
         hasher.write_f64(self.surface_ice_kg);
         hasher.write_f64(self.snowpack_kg);
+        hasher.write_f64(self.lava_kg);
+        hasher.write_f32(self.flood_depth_m);
+        hasher.write_f32(self.flood_silt_bonus_0_1);
         hasher.write_f64(self.aquifer_water_kg);
         hasher.write_f64(self.soil_water_kg);
         hasher.write_f64(self.soil_organic_kg);
@@ -493,7 +512,9 @@ impl WorldPatch {
         self.ground.soil_moisture_0_1 =
             (self.ground.soil_water_kg / (self.area_m2 * SOIL_WATER_CAPACITY_KG_M2)).clamp(0.0, 1.0) as f32;
         self.ground.soil_fertility_0_1 =
-            (self.ground.soil_organic_kg / (self.area_m2 * FERTILE_ORGANIC_KG_M2)).clamp(0.0, 1.0) as f32;
+            (self.ground.soil_organic_kg / (self.area_m2 * FERTILE_ORGANIC_KG_M2)
+                + 0.25 * f64::from(self.ground.flood_silt_bonus_0_1))
+                .clamp(0.0, 1.0) as f32;
     }
 
     pub fn add_heat(&mut self, q_j: f64) {
