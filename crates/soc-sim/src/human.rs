@@ -194,6 +194,8 @@ pub struct HumanAgent {
     /// Days pregnant (real 270-day gestation).
     pub pregnant_days: Option<f32>,
     pub partner_id: Option<AgentId>,
+    pub guardian: Option<AgentId>,
+    pub bond: Option<AgentId>,
     /// Muscle work done in the last action (J), for fatigue.
     pub last_work_j: f32,
     /// Seconds since the last meal reached the gut (for diagnostics only).
@@ -241,6 +243,8 @@ impl HumanAgent {
             anatomy: HumanAnatomy::new(0.0),
             pregnant_days: None,
             partner_id: None,
+            guardian: None,
+            bond: None,
             last_work_j: 0.0,
             since_meal_s: 0.0,
             paced_to_s: 0.0,
@@ -496,6 +500,8 @@ impl HumanAgent {
         self.anatomy.hash_into(hasher);
         hasher.write_f32(self.pregnant_days.unwrap_or(-1.0));
         hasher.write_u64(self.partner_id.map_or(0, AgentId::raw));
+        hasher.write_u64(self.guardian.map_or(0, AgentId::raw));
+        hasher.write_u64(self.bond.map_or(0, AgentId::raw));
         self.intero.hash_into(hasher);
         self.mind.hash_into(hasher);
         hasher.write_u64(self.rng.state());

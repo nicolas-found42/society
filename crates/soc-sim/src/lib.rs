@@ -1,5 +1,6 @@
 pub mod body;
 pub mod engine;
+mod households;
 pub mod human;
 pub mod invariants;
 mod navigation;

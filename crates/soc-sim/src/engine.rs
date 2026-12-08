@@ -1716,10 +1716,10 @@ impl Simulation {
         };
 
         // Infants ride with their living mother using O(1) ID-hint lookup (zero O(N^2) scan).
-        if self.births_cum > 0 {
+        if self.births_cum > 0 || self.humans.iter().any(|h| h.guardian.is_some()) {
             for (idx, &dt_i) in dts.iter().enumerate() {
                 if dt_i > 0.0 && self.humans[idx].alive && self.humans[idx].is_infant()
-                    && let Some(mom_id) = self.humans[idx].parent_a
+                    && let Some(mom_id) = self.humans[idx].guardian.or(self.humans[idx].parent_a)
                 {
                     let fast = mom_id.raw().saturating_sub(1) as usize;
                     let mpos = if self.humans.get(fast).is_some_and(|m| m.alive && m.id == mom_id) {
@@ -2472,7 +2472,7 @@ impl Simulation {
         if !self.humans[idx].is_infant() {
             return;
         }
-        let Some(mom_id) = self.humans[idx].parent_a else {
+        let Some(mom_id) = self.humans[idx].guardian.or(self.humans[idx].parent_a) else {
             return;
         };
         let my_pos = self.humans[idx].pos;
@@ -2485,7 +2485,15 @@ impl Simulation {
             };
             pos_i
         };
-        if self.humans[mi].pos.distance_2d_m(my_pos) > REACH_M || self.humans[mi].sex != HumanSex::Female {
+        if self.humans[mi].pos.distance_2d_m(my_pos) > REACH_M {
+            return;
+        }
+        if self.humans[idx].guardian.is_some() {
+            let food = self.held_indices(mom_id);
+            self.reflex_mouthing(idx, &food, dt_s, table);
+            return;
+        }
+        if self.humans[mi].sex != HumanSex::Female {
             return;
         }
         let (nt, _) = self.humans[idx].nominal_kg();
@@ -2771,8 +2779,9 @@ impl Simulation {
                         if dist < 8.0 {
                             local_distress = local_distress.max(distress * (1.0 - dist as f32 / 8.0));
                         }
-                        if best_peer.is_none_or(|(bd, _)| dist < bd) {
-                            best_peer = Some((dist, opos));
+                        let priority = if crate::households::preferred_peer(h, oid) { dist * 0.4 } else { dist };
+                        if dist <= sight_r && best_peer.is_none_or(|(bd, _)| priority < bd) {
+                            best_peer = Some((priority, opos));
                         }
                     }
                 }
@@ -2783,8 +2792,9 @@ impl Simulation {
                         if dist < 8.0 {
                             local_distress = local_distress.max(distress * (1.0 - dist as f32 / 8.0));
                         }
-                        if best_peer.is_none_or(|(bd, _)| dist < bd) {
-                            best_peer = Some((dist, opos));
+                        let priority = if crate::households::preferred_peer(h, oid) { dist * 0.4 } else { dist };
+                        if dist <= sight_r && best_peer.is_none_or(|(bd, _)| priority < bd) {
+                            best_peer = Some((priority, opos));
                         }
                     }
                 }
@@ -3073,6 +3083,15 @@ impl Simulation {
                             }
                         }
                     }
+                }
+            }
+            crate::households::update(self);
+            if self.sky.season_factor < -0.5 && (self.time.total_days().floor() as u64).is_multiple_of(7) {
+                let exposed = self.humans.iter().filter(|h| h.alive && h.intero.thermal_cold_error > 0.4
+                    && h.intero.energy_deficit > 0.3).count();
+                if exposed > 0 {
+                    self.push_causal_event(None, None, None,
+                        format!("Hard winter: {exposed} people experienced cold and hunger together"));
                 }
             }
             let separated = crate::navigation::separate(self);
@@ -3410,7 +3429,9 @@ impl Simulation {
                 }
             }
             let age = self.humans[idx].age_days / 365.0;
-            self.push_causal_event(None, Some(aid), None, format!("Agent {} died of {c:?} at age {age:.1} yr", aid.raw()));
+            self.push_causal_event(None, Some(aid), Some(AssemblyId(self.next_assembly_id - 1)),
+                format!("Agent {} died of {c:?} at age {age:.1} yr", aid.raw()));
+            crate::households::mark_resting_place(self, aid, pos, table);
         }
     }
 
