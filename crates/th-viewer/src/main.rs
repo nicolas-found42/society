@@ -1,9 +1,12 @@
+mod controller;
 mod render;
 
 use clap::Parser;
+use controller::{ObserverCommand, SimController};
 use eframe::egui;
 use render::{OverlayMode, patch_rgb, render_offscreen_png};
 use std::path::PathBuf;
+use std::sync::Arc;
 use th_core::{AgentId, AssemblyId, ScenarioConfig};
 use th_materials::MaterialTable;
 use th_objects::describe_assembly;
@@ -34,8 +37,10 @@ enum InspectorTab {
     HowFarReport,
 }
 
+/// Strictly decoupled UI state: reads immutable `Arc<Simulation>` snapshots only (PRD 8.1).
 struct ViewerApp {
-    sim: Simulation,
+    controller: SimController,
+    sim: Arc<Simulation>,
     paused: bool,
     steps_per_frame: usize,
     overlay: OverlayMode,
@@ -44,7 +49,6 @@ struct ViewerApp {
     auto_pause_firsts: bool,
     auto_pause_stall: bool,
     auto_pause_extinction: bool,
-    last_first_count: usize,
     selected_agent: Option<AgentId>,
     selected_assembly: Option<AssemblyId>,
     selected_patch: (u16, u16),
@@ -57,13 +61,15 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
-    fn new(sim: Simulation) -> Self {
-        let first_agent = sim.humans.first().map(|h| h.id);
-        let first_asm = sim.assemblies.first().map(|a| a.instance_id);
-        let center = sim.region.size / 2;
+    fn new(initial_sim: Simulation) -> Self {
+        let (controller, initial_frame) = SimController::spawn(initial_sim);
+        let first_agent = initial_frame.sim.humans.first().map(|h| h.id);
+        let first_asm = initial_frame.sim.assemblies.first().map(|a| a.instance_id);
+        let center = initial_frame.sim.region.size / 2;
         Self {
-            sim,
-            paused: true,
+            controller,
+            sim: initial_frame.sim,
+            paused: initial_frame.paused,
             steps_per_frame: 2,
             overlay: OverlayMode::Terrain,
             layer: 0,
@@ -71,7 +77,6 @@ impl ViewerApp {
             auto_pause_firsts: true,
             auto_pause_stall: true,
             auto_pause_extinction: true,
-            last_first_count: 0,
             selected_agent: first_agent,
             selected_assembly: first_asm,
             selected_patch: (center, center),
@@ -80,45 +85,27 @@ impl ViewerApp {
             pan: egui::Vec2::ZERO,
             save_path_input: "save_checkpoint.bin".into(),
             fork_curiosity_scale: 1.25,
-            status_msg: "Observer mode active — zero intervention enforced.".into(),
+            status_msg: initial_frame.status_msg,
         }
     }
 
-    fn advance_steps(&mut self, n: usize) {
-        for _ in 0..n {
-            let res = self.sim.step();
-            if let Some(v) = res.violation {
-                self.paused = true;
-                self.status_msg = format!("Paused: invariant violation {v}");
-                break;
-            }
-            if self.auto_pause_extinction && self.sim.living_count() == 0 {
-                self.paused = true;
-                self.status_msg = "Auto-paused: last human died (extinction).".into();
-                break;
-            }
-            if self.auto_pause_stall && self.sim.stall_detector.stalled {
-                self.paused = true;
-                self.status_msg = format!("Auto-paused: stall detected ({:?}).", self.sim.stall_detector.diagnosis);
-                break;
-            }
-            let firsts = self.sim.causal_log.len();
-            if self.auto_pause_firsts && firsts > self.last_first_count {
-                self.last_first_count = firsts;
-                self.paused = true;
-                if let Some(ev) = self.sim.causal_log.last() {
-                    self.status_msg = format!("Auto-paused on event: {}", ev.summary);
-                }
-                break;
-            }
-        }
+    fn sync_auto_pause(&self) {
+        self.controller.send(ObserverCommand::SetAutoPause {
+            firsts: self.auto_pause_firsts,
+            stall: self.auto_pause_stall,
+            extinction: self.auto_pause_extinction,
+        });
     }
 }
 
 impl eframe::App for ViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(frame) = self.controller.poll_latest() {
+            self.sim = frame.sim;
+            self.paused = frame.paused;
+            self.status_msg = frame.status_msg;
+        }
         if !self.paused {
-            self.advance_steps(self.steps_per_frame);
             ctx.request_repaint();
         }
 
@@ -129,53 +116,50 @@ impl eframe::App for ViewerApp {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(if self.paused { "▶ Play" } else { "⏸ Pause" }).clicked() {
                     self.paused = !self.paused;
+                    self.controller.send(ObserverCommand::SetPaused(self.paused));
                 }
                 if ui.button("Step").clicked() {
                     self.paused = true;
-                    self.advance_steps(1);
+                    self.controller.send(ObserverCommand::StepOnce);
                 }
                 if ui.button("+30d").clicked() {
                     self.paused = true;
-                    let _ = self.sim.run_for_days(30.0, false);
+                    self.controller.send(ObserverCommand::RunDays(30.0));
                 }
                 if ui.button("+1yr").clicked() {
                     self.paused = true;
-                    let _ = self.sim.run_for_days(365.0, false);
+                    self.controller.send(ObserverCommand::RunDays(365.0));
                 }
-                ui.add(egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed"));
+                if ui.add(egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed")).changed() {
+                    self.controller.send(ObserverCommand::SetSpeed(self.steps_per_frame));
+                }
                 ui.separator();
                 if ui.button("Save").clicked() {
-                    let path = format!("save_seed_{}_tick_{}.bin", self.sim.config.seed, self.sim.time.tick);
-                    match SaveFile::from_sim(&self.sim, None, None).save_to_path(std::path::Path::new(&path)) {
-                        Ok(()) => self.status_msg = format!("Saved snapshot to {path}"),
-                        Err(e) => self.status_msg = format!("Save failed: {e}"),
-                    }
+                    let path = PathBuf::from(format!(
+                        "save_seed_{}_tick_{}.bin",
+                        self.sim.config.seed, self.sim.time.tick
+                    ));
+                    self.controller.send(ObserverCommand::Save(path));
                 }
                 if ui.button("Load").clicked() {
-                    match SaveFile::load_from_path(std::path::Path::new(&self.save_path_input)) {
-                        Ok(loaded) => {
-                            self.sim = loaded.sim;
-                            self.paused = true;
-                            self.status_msg = format!("Loaded snapshot from {}", self.save_path_input);
-                        }
-                        Err(e) => self.status_msg = format!("Load failed: {e}"),
-                    }
+                    self.controller
+                        .send(ObserverCommand::Load(PathBuf::from(&self.save_path_input)));
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.save_path_input).desired_width(130.0));
                 ui.add(egui::Slider::new(&mut self.fork_curiosity_scale, 0.5..=2.5).text("Fork W"));
                 if ui.button("Fork").clicked() {
-                    let mut c = self.sim.config.constants;
-                    c.curiosity_w_max *= self.fork_curiosity_scale;
-                    let save = SaveFile::from_sim(&self.sim, None, None)
-                        .fork_with_constants(c, format!("Viewer fork: curiosity x{:.2}", self.fork_curiosity_scale));
-                    self.sim = save.sim;
-                    self.status_msg = format!("Forked run with curiosity x{:.2}.", self.fork_curiosity_scale);
+                    self.controller
+                        .send(ObserverCommand::ForkCuriosity(self.fork_curiosity_scale));
                 }
                 ui.separator();
                 ui.checkbox(&mut self.show_dev_names, "Dev names");
-                ui.checkbox(&mut self.auto_pause_firsts, "Auto-pause firsts");
-                ui.checkbox(&mut self.auto_pause_stall, "Stall");
-                ui.checkbox(&mut self.auto_pause_extinction, "Extinction");
+                let mut ap_changed = false;
+                ap_changed |= ui.checkbox(&mut self.auto_pause_firsts, "Auto-pause firsts").changed();
+                ap_changed |= ui.checkbox(&mut self.auto_pause_stall, "Stall").changed();
+                ap_changed |= ui.checkbox(&mut self.auto_pause_extinction, "Extinction").changed();
+                if ap_changed {
+                    self.sync_auto_pause();
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(format!(
