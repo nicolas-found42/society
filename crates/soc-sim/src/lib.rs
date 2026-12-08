@@ -2,6 +2,7 @@ pub mod body;
 pub mod engine;
 pub mod human;
 pub mod invariants;
+mod navigation;
 pub mod operators;
 pub mod physics_lab;
 pub mod save;

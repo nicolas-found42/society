@@ -3066,9 +3066,13 @@ impl Simulation {
                     }
                 }
             }
+            let separated = crate::navigation::separate(self);
+            if separated {
+                self.dirty_hasher.mark_dirty(18);
+            }
             let births_before = self.births_cum;
             self.reproduction((macro_dt / 86_400.0) as f32, table);
-            if self.births_cum != births_before
+            if (separated || self.births_cum != births_before)
                 && let Some(objects) = &mut self.action_objects
             {
                 objects.rebuild_human_grid(&self.region, &self.humans);

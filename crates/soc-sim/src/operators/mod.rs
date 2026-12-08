@@ -184,15 +184,20 @@ pub(crate) fn walk_heading(
     if want < 1e-3 {
         return 0.0;
     }
+    let to = WorldPos::new(
+        (pos.x_m + f64::from(dir_rad.cos()) * want).clamp(1.0, world_span - 1.0),
+        (pos.y_m + f64::from(dir_rad.sin()) * want).clamp(1.0, world_span - 1.0),
+        pos.layer,
+    );
+    let route = crate::navigation::route(&sim.region, pos, to);
+    let (_, distance) = crate::navigation::advance(pos, &route, want);
+    if distance < 1e-3 { return 0.0; }
     let load = sim.humans[idx].total_kg() + carried_kg(sim, sim.humans[idx].id);
-    let need = WALK_J_PER_KG_M * terrain_energy_mult * load * want;
-    let got = exert_into_patch(sim, idx, need, table);
-    let step = if need > 0.0 { want * (got / need).clamp(0.0, 1.0) } else { 0.0 };
-    let dx = f64::from(dir_rad.cos()) * step;
-    let dy = f64::from(dir_rad.sin()) * step;
+    let cost = WALK_J_PER_KG_M * terrain_energy_mult * load;
+    let got = exert_into_patch(sim, idx, cost * distance, table);
+    let (end, step) = crate::navigation::advance(pos, &route, (got / cost).min(distance));
     let h = &mut sim.humans[idx];
-    h.pos.x_m = (pos.x_m + dx).clamp(1.0, world_span - 1.0);
-    h.pos.y_m = (pos.y_m + dy).clamp(1.0, world_span - 1.0);
+    h.pos = end;
     let aid = h.id;
     sim.sync_held_positions(aid);
     step
