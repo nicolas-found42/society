@@ -12,7 +12,8 @@ pub use marks::{MARK_GRID_DIM, MARK_GRID_LEN, StrokeOutcome, SurfaceMarkGrid};
 pub use mna::{EmEmission, MnaSolveReport, evaluate_dipole_reception, has_electrical_activity, solve_mna_island};
 pub use part::{
     AssemblyInstance, JointDof, PartGeometry, PartSlice, PhysicalJoint, PhysicalPart,
-    ShapePrimitive, SurfacePort, describe_assembly,
+    ShapePrimitive, SurfacePort, describe_assembly, repair_assembly_with_part,
+    step_structural_weathering,
 };
 pub use port_hamiltonian::{
     PortHamiltonianReport, apply_friction_contact, apply_thermal_quench, step_assembly_ports,

@@ -1396,8 +1396,12 @@ impl Simulation {
         nearby.sort_unstable();
         let enclosures = nearby.into_iter().filter_map(|i| {
             let a = &self.assemblies[i];
+            if a.is_ruined() {
+                return None;
+            }
             let c = a.cavity.filter(|c| a.holder.is_none() && c.can_shelter_person())?;
-            Some((a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1)))
+            let cond = a.structural_condition_0_1;
+            Some((a.pos, (c.insulation_r * cond, c.overhead_cover_0_1 * cond, c.lateral_enclosure_0_1 * cond)))
         });
         best_enclosure_near(enclosures, pos)
     }
@@ -1406,8 +1410,13 @@ impl Simulation {
     fn enclosures(&self) -> Vec<(WorldPos, (f32, f32, f32))> {
         self.assemblies
             .iter()
-            .filter(|a| a.holder.is_none())
-            .filter_map(|a| a.cavity.map(|c| (a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1))))
+            .filter(|a| a.holder.is_none() && !a.is_ruined())
+            .filter_map(|a| {
+                a.cavity.map(|c| {
+                    let cond = a.structural_condition_0_1;
+                    (a.pos, (c.insulation_r * cond, c.overhead_cover_0_1 * cond, c.lateral_enclosure_0_1 * cond))
+                })
+            })
             .collect()
     }
 
@@ -2966,6 +2975,75 @@ impl Simulation {
                 }
             }
             self.energy_ledger.add_boundary_j(boundary_energy_j);
+            // Structural weathering of grounded built assemblies & emergent band maintenance repairs.
+            let mut any_asm_changed = false;
+            let mut damaged_ids: Vec<usize> = Vec::new();
+            for (ai, a) in self.assemblies.iter_mut().enumerate() {
+                if a.is_carried_or_worn()
+                    || (a.parts.len() < 2 && !a.cavity.as_ref().is_some_and(|c| c.can_shelter_person()))
+                {
+                    continue;
+                }
+                let pi = self.region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
+                let p = &self.region.patches[pi];
+                let wear = soc_objects::step_structural_weathering(
+                    a,
+                    p.air.wind_speed_m_s(),
+                    p.ground.flood_depth_m,
+                    p.ground.lava_kg,
+                    p.ground.snowpack_kg,
+                    p.active_fire_temp_k,
+                    p.area_m2,
+                    macro_dt,
+                );
+                if wear > 0.0 {
+                    any_asm_changed = true;
+                }
+                if a.structural_condition_0_1 < 0.85 {
+                    damaged_ids.push(ai);
+                }
+            }
+            // O(A + D*H) repair matching: pre-index held solid repair materials once only when damaged structures exist.
+            if !damaged_ids.is_empty() {
+                let held_repair_mats: Vec<(AgentId, usize)> = self
+                    .assemblies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(hi, held)| {
+                        let owner = held.holder?;
+                        let p0 = held.parts.first()?;
+                        if p0.cached_dry_kg() > 0.25 {
+                            let pr = p0.base_props();
+                            if pr.hardness_mohs >= 1.0 && pr.bio_utility <= 0.1 {
+                                return Some((owner, hi));
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                if !held_repair_mats.is_empty() {
+                    for ai in damaged_ids {
+                        let apos = self.assemblies[ai].pos;
+                        let worker_held = held_repair_mats.iter().find_map(|&(owner, hi)| {
+                            let h = self.humans.iter().find(|h| h.id == owner)?;
+                            (h.alive && h.is_adult() && h.pos.distance_2d_m(apos) <= 8.0 && hi != ai).then_some(hi)
+                        });
+                        if let Some(hi) = worker_held {
+                            let next_pid = self.next_part();
+                            let (lo, hi_idx) = if ai < hi { (ai, hi) } else { (hi, ai) };
+                            let (left, right) = self.assemblies.split_at_mut(hi_idx);
+                            let (target, src) = if ai < hi {
+                                (&mut left[lo], &mut right[0])
+                            } else {
+                                (&mut right[0], &mut left[lo])
+                            };
+                            if soc_objects::repair_assembly_with_part(target, &mut src.parts[0], 0.35, next_pid) > 0.0 {
+                                any_asm_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
             let births_before = self.births_cum;
             self.reproduction((macro_dt / 86_400.0) as f32, table);
             if self.births_cum != births_before
@@ -2974,6 +3052,9 @@ impl Simulation {
                 objects.rebuild_human_grid(&self.region, &self.humans);
             }
             self.dirty_hasher.mark_dirty(17);
+            if any_asm_changed {
+                self.dirty_hasher.mark_dirty(18);
+            }
             self.dirty_hasher.mark_dirty(19);
             for ci in 1..=HASH_PATCH_CHUNKS {
                 self.dirty_hasher.mark_dirty(ci);

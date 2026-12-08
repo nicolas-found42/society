@@ -951,9 +951,16 @@ pub struct AssemblyInstance {
     /// Simulated time (s) up to which weathering/condition change has been applied.
     #[serde(default)]
     pub weathered_s: f64,
+    /// Structural integrity `[0..1]` (`1.0` = sound, `<= 0.15` = ruined/collapsed shelter).
+    #[serde(default = "default_one_f32")]
+    pub structural_condition_0_1: f32,
     /// Non-serialized geometric fingerprint for `cavity` memoization (invalidated automatically on any part/joint change).
     #[serde(skip)]
     pub cavity_sig: CavitySig,
+}
+
+const fn default_one_f32() -> f32 {
+    1.0
 }
 
 impl AssemblyInstance {
@@ -981,6 +988,7 @@ impl AssemblyInstance {
             worn_by: None,
             created_s: 0.0,
             weathered_s: 0.0,
+            structural_condition_0_1: 1.0,
             cavity_sig: CavitySig(0),
         }
     }
@@ -1092,12 +1100,20 @@ impl AssemblyInstance {
         self.parts.first()
     }
 
+    /// True when structural degradation has collapsed this built assembly into a non-operational ruin.
+    #[inline]
+    pub fn is_ruined(&self) -> bool {
+        self.structural_condition_0_1 <= 0.15
+    }
+
     pub fn is_valid(&self) -> bool {
         self.pos.is_valid()
             && !self.parts.is_empty()
             && self.parts.iter().all(PhysicalPart::is_valid)
             && self.joints.iter().all(|j| j.is_valid(self.parts.len()))
             && self.grip_point_m.iter().all(|v| v.is_finite())
+            && self.structural_condition_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.structural_condition_0_1)
     }
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
@@ -1147,6 +1163,7 @@ impl AssemblyInstance {
         }
         hasher.write_f64(self.created_s);
         hasher.write_f64(self.weathered_s);
+        hasher.write_f32(self.structural_condition_0_1);
     }
 }
 
@@ -1194,5 +1211,192 @@ pub fn describe_assembly(assembly: &AssemblyInstance, _table: &MaterialTable) ->
         mat_desc
     } else {
         format!("{} {}", shape_desc.join(" "), mat_desc)
+    }
+}
+
+/// Weather grounded built structures against storm winds, flooding, heavy snow load, fire/lava,
+/// and slow age/neglect. Durability scales physically with part hardness, tensile strength, and
+/// low porosity (stone/brick/metal outlasts thatch/untreated wood by ~5×).
+/// Returns the structural damage delta applied (`>= 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_structural_weathering(
+    asm: &mut AssemblyInstance,
+    wind_m_s: f32,
+    flood_depth_m: f32,
+    lava_kg: f64,
+    snowpack_kg: f64,
+    fire_temp_k: f32,
+    patch_area_m2: f64,
+    dt_s: f64,
+) -> f32 {
+    if dt_s <= 0.0 || asm.is_carried_or_worn() || asm.structural_condition_0_1 <= 0.0 {
+        return 0.0;
+    }
+    let is_built_structure = asm.parts.len() >= 2
+        || asm.cavity.as_ref().is_some_and(CavityState::can_shelter_person);
+    if !is_built_structure {
+        return 0.0;
+    }
+
+    // Physical material durability derived directly from parts' cached Mohs hardness, tensile strength & porosity.
+    let mut dur_sum = 0.0f32;
+    let mut mass_sum = 0.0f32;
+    for p in &asm.parts {
+        let props = p.base_props();
+        let m = p.mass_kg.max(0.05);
+        let d = (0.4 + 0.55 * props.hardness_mohs + 0.02 * props.tensile_mpa.min(120.0))
+            * (1.0 - 0.5 * p.geom.porosity_0_1).clamp(0.4, 1.0);
+        dur_sum += d * m;
+        mass_sum += m;
+    }
+    let durability = (dur_sum / mass_sum.max(0.05)).clamp(0.5, 6.0);
+    let dt_days = (dt_s / 86_400.0) as f32;
+
+    let storm_wear = ((wind_m_s - 9.0).max(0.0) * 0.014) * dt_days / durability;
+    let flood_wear = ((flood_depth_m - 0.18).max(0.0) * 0.12) * dt_days / durability;
+    let snow_load_kg_m2 = (snowpack_kg / patch_area_m2.max(1.0)) as f32;
+    let frost_wear = ((snow_load_kg_m2 - 80.0).max(0.0) * 0.0005) * dt_days / durability;
+    let fire_wear = if fire_temp_k > 600.0 {
+        ((fire_temp_k - 600.0) / 500.0).min(2.0) * 0.30 * dt_days / durability.min(3.5)
+    } else {
+        0.0
+    };
+    let lava_wear = if lava_kg > 10.0 {
+        0.85 * dt_days
+    } else {
+        0.0
+    };
+    let age_wear = 0.0012 * dt_days / durability;
+
+    let total_wear = (storm_wear + flood_wear + frost_wear + fire_wear + lava_wear + age_wear)
+        .clamp(0.0, asm.structural_condition_0_1);
+    if total_wear > 0.0 {
+        asm.structural_condition_0_1 = (asm.structural_condition_0_1 - total_wear).max(0.0);
+        for j in &mut asm.joints {
+            j.tightness_0_1 = (j.tightness_0_1 - total_wear * 0.35).clamp(0.05, 1.0);
+        }
+    }
+    total_wear
+}
+
+/// Physically repair a weathered or ruined `AssemblyInstance` by transferring a conserved fraction
+/// of a solid `repair_part` onto the structure (exact 24-element & thermal conservation, `0 µg / 0 µJ`).
+/// Returns the restored `structural_condition_0_1` gain.
+pub fn repair_assembly_with_part(
+    asm: &mut AssemblyInstance,
+    repair_part: &mut PhysicalPart,
+    fraction: f64,
+    next_part_id: PartId,
+) -> f32 {
+    let frac = fraction.clamp(0.0, 0.95);
+    if frac <= 1e-4 || repair_part.dry_kg() <= 1e-4 || asm.structural_condition_0_1 >= 1.0 {
+        return 0.0;
+    }
+    let old_dry = repair_part.dry_kg();
+    let slice = repair_part.take_fraction(frac);
+    let slice_kg = slice.matter.total_kg() + slice.water_kg;
+    if slice_kg <= 1e-6 {
+        return 0.0;
+    }
+    if asm.parts.len() < 16 {
+        let mut patch_part = PhysicalPart::from_matter(
+            next_part_id,
+            slice.matter,
+            slice.water_kg,
+            repair_part.geom.clone(),
+        );
+        patch_part.heat_j = slice.heat_j;
+        patch_part.sync();
+        patch_part.rescale_geometry_to_mass(old_dry);
+        asm.parts.push(patch_part);
+    } else {
+        // Fallback when part cap reached: merge into an existing part with matching redox sign,
+        // or return to first part if single-material.
+        let slice_chem = slice.matter.chemical_energy_j();
+        let target_idx = asm
+            .parts
+            .iter()
+            .position(|p| (p.matter.chemical_energy_j() > 1.0) == (slice_chem > 1.0))
+            .unwrap_or(0);
+        asm.parts[target_idx].matter.merge_from(&slice.matter);
+        asm.parts[target_idx].water_kg += slice.water_kg;
+        asm.parts[target_idx].heat_j += slice.heat_j;
+        asm.parts[target_idx].sync();
+    }
+    let before = asm.structural_condition_0_1;
+    let gain = (0.20 + 0.45 * (slice_kg / 2.0).min(1.0) as f32).min(1.0 - before);
+    asm.structural_condition_0_1 = (before + gain).clamp(0.0, 1.0);
+    for j in &mut asm.joints {
+        j.tightness_0_1 = (j.tightness_0_1 + gain * 0.5).clamp(0.05, 1.0);
+    }
+    gain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soc_core::{Inventory, PartId};
+
+    fn make_structure(mat_id: u16) -> AssemblyInstance {
+        let s1 = archetype_sample(mat_id, 25.0, 290.0);
+        let s2 = archetype_sample(mat_id, 25.0, 290.0);
+        let g = PartGeometry::from_box_and_edge(2.2, 0.3, 2.0, 25.0, 1000.0, 1.4);
+        let p1 = PhysicalPart::from_matter(PartId(1), s1, 0.0, g.clone());
+        let p2 = PhysicalPart::from_matter(PartId(2), s2, 0.0, g);
+        let mut asm = AssemblyInstance::single_part(AssemblyId::new(1), WorldPos::new(10.0, 10.0, 0), p1, None, 0);
+        asm.parts.push(p2);
+        let bind = archetype_sample(mat_id, 0.5, 290.0);
+        asm.joints.push(PhysicalJoint::rigid(0, 1, bind, 0.9));
+        asm
+    }
+
+    #[test]
+    fn stone_outlasts_wood_in_hazards_and_physical_repair_conserves_matter_and_energy() {
+        let table = MaterialTable::builtin().expect("table");
+        // 4 = Granite stone, 21 = Softwood/wood
+        let mut stone = make_structure(4);
+        let mut wood = make_structure(21);
+        for _ in 0..10 {
+            step_structural_weathering(&mut stone, 13.0, 0.45, 0.0, 120.0, 0.0, 100.0, 86_400.0);
+            step_structural_weathering(&mut wood, 13.0, 0.45, 0.0, 120.0, 0.0, 100.0, 86_400.0);
+        }
+        assert!(wood.structural_condition_0_1 < 0.75, "wood structure weathers under storm/flood");
+        assert!(
+            stone.structural_condition_0_1 > wood.structural_condition_0_1,
+            "harder stone outlasts wood ({:.3} > {:.3})",
+            stone.structural_condition_0_1,
+            wood.structural_condition_0_1
+        );
+
+        // Conserved physical repair restores wood condition with 0 µg / 0 µJ drift!
+        let rep_sample = archetype_sample(21, 5.0, 290.0);
+        let mut repair_timber = PhysicalPart::from_matter(
+            PartId(99),
+            rep_sample,
+            0.0,
+            PartGeometry::from_box_and_edge(1.5, 0.2, 0.2, 5.0, 800.0, 1.4),
+        );
+        let mut inv_before = Inventory::new();
+        wood.add_to_inventory(&mut inv_before);
+        repair_timber.add_to_inventory(&mut inv_before);
+        let e_before = wood.total_thermal_energy_j(table)
+            + wood.total_chemical_energy_j(table)
+            + repair_timber.thermal_energy_j(table)
+            + repair_timber.chemical_energy_j(table);
+
+        let before_cond = wood.structural_condition_0_1;
+        let gain = repair_assembly_with_part(&mut wood, &mut repair_timber, 0.5, PartId(100));
+        assert!(gain > 0.2 && wood.structural_condition_0_1 > before_cond);
+
+        let mut inv_after = Inventory::new();
+        wood.add_to_inventory(&mut inv_after);
+        repair_timber.add_to_inventory(&mut inv_after);
+        let e_after = wood.total_thermal_energy_j(table)
+            + wood.total_chemical_energy_j(table)
+            + repair_timber.thermal_energy_j(table)
+            + repair_timber.chemical_energy_j(table);
+
+        assert!((inv_after.total_kg() - inv_before.total_kg()).abs() < 1e-9, "exact mass conservation on repair");
+        assert!((e_after - e_before).abs() < 1e-6, "exact energy conservation on repair");
     }
 }

@@ -356,15 +356,20 @@ pub fn step_surface_ice(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
     };
 
     for i in 0..total {
-        let c = patches[i].heat_capacity_j_k();
-        let t = patches[i].heat_j / c;
+        let p = &patches[i];
+        let avail_liquid = p.ground.standing_water_kg + p.ground.flowing_water_kg;
+        let cur_ice = p.ground.surface_ice_kg;
+        if avail_liquid <= 1.0 && cur_ice <= 0.0 {
+            continue;
+        }
+        let c = p.heat_capacity_j_k();
+        let t = p.heat_j / c;
         if t < SURFACE_ICE_FREEZE_K {
-            let avail_liquid = patches[i].ground.total_water_kg();
-            if avail_liquid <= 1.0 || patches[i].ground.water_speed_m_s() > 1.2 {
+            if avail_liquid <= 1.0 || p.ground.water_speed_m_s() > 1.2 {
                 continue;
             }
-            let area = patches[i].area_m2;
-            let depth_m = patches[i].ground.water_depth_m(area);
+            let area = p.area_m2;
+            let depth_m = p.ground.water_depth_m(area);
             let gx = i % size;
             let gy = i / size;
             let near_shore = (gx > 0 && is_dry_land(&patches[i - 1]))
@@ -385,9 +390,9 @@ pub fn step_surface_ice(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
                 patches[i].ground.surface_ice_kg += frozen;
                 patches[i].heat_j += frozen * lf;
             }
-        } else if t > SURFACE_ICE_THAW_K && patches[i].ground.surface_ice_kg > 0.0 {
+        } else if t > SURFACE_ICE_THAW_K && cur_ice > 0.0 {
             let q_surplus = (t - SURFACE_ICE_THAW_K) * c;
-            let dm = (patches[i].ground.surface_ice_kg * rate)
+            let dm = (cur_ice * rate)
                 .min(q_surplus / lf)
                 .min(patches[i].heat_j / lf)
                 .max(0.0);

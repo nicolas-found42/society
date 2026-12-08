@@ -164,6 +164,12 @@ pub fn step_volcanic_lava_and_floods(
     let silt_decay = (1.0 - (-dt_s / (120.0 * 86_400.0)).exp()) as f32;
     let drain_blend = (1.0 - (-dt_s / (18.0 * 3600.0)).exp()) as f32;
     for p in patches.iter_mut().take(total) {
+        if p.ground.flood_depth_m == 0.0
+            && p.ground.flood_silt_bonus_0_1 == 0.0
+            && p.ground.standing_water_kg + p.ground.flowing_water_kg <= p.area_m2 * 200.0
+        {
+            continue;
+        }
         let depth_m = p.ground.water_depth_m(p.area_m2) as f32;
         let is_permanent_channel = p.ground.flowing_water_kg > p.area_m2 * 180.0;
         if !is_permanent_channel && depth_m > 0.20 {
@@ -255,6 +261,14 @@ pub fn step_smog_and_fallout(patches: &mut [WorldPatch], size: usize, dt_s: f64)
     let fallout_decay_base = (1.0 - (-dt_days / 110.0).exp()).clamp(0.0, 0.5);
 
     for p in patches.iter_mut().take(total) {
+        if p.air.smoke_kg <= 1e-6
+            && p.ground.lava_kg <= 10.0
+            && p.air.smog_ppm == 0.0
+            && p.ground.soil_acidity_0_1 == 0.0
+            && p.ground.toxic_fallout_0_1 == 0.0
+        {
+            continue;
+        }
         // 1. Smog accumulation from dense combustion smoke (`smoke_kg`) and active volcanic lava degassing.
         let air_kg = p.air.gas_kg().max(1.0);
         let smoke_ppm_source = ((p.air.smoke_kg / air_kg) * 1.0e6) as f32;
@@ -319,7 +333,13 @@ pub fn record_harvest_exhaustion(patch: &mut WorldPatch, harvested_kg: f64) {
     }
     let delta = ((harvested_kg / (patch.area_m2 * 0.45).max(5.0)) as f32).clamp(0.0, 0.25);
     patch.ground.soil_exhaustion_0_1 = (patch.ground.soil_exhaustion_0_1 + delta).clamp(0.0, 1.0);
-    patch.sync();
+    let raw_fert = (patch.ground.soil_organic_kg / (patch.area_m2 * crate::patch::FERTILE_ORGANIC_KG_M2)
+        + 0.25 * f64::from(patch.ground.flood_silt_bonus_0_1))
+    .clamp(0.0, 1.0);
+    let env_penalty = (1.0 - 0.50 * f64::from(patch.ground.soil_acidity_0_1))
+        * (1.0 - 0.85 * f64::from(patch.ground.toxic_fallout_0_1))
+        * (1.0 - 0.55 * f64::from(patch.ground.soil_exhaustion_0_1));
+    patch.ground.soil_fertility_0_1 = (raw_fert * env_penalty).clamp(0.0, 1.0) as f32;
 }
 
 /// Record woodland canopy clearing scar when trees/woody biomass are felled or burned on a patch.
@@ -345,6 +365,9 @@ pub fn step_land_memory(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
     let base_regrow = (1.0 - (-dt_days / 65.0).exp()).clamp(0.0, 0.5);
 
     for p in patches.iter_mut().take(total) {
+        if p.ground.soil_exhaustion_0_1 == 0.0 && p.ground.deforestation_0_1 == 0.0 {
+            continue;
+        }
         if p.ground.soil_exhaustion_0_1 > 0.0 {
             let moist_factor = (0.25 + 1.25 * p.ground.soil_moisture_0_1).clamp(0.15, 1.5);
             let organic_factor = ((p.ground.soil_organic_kg / (p.area_m2 * 2.5).max(1.0)) as f32).clamp(0.3, 1.4);
