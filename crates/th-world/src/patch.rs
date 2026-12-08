@@ -383,6 +383,10 @@ impl WorldPatch {
         self.air.water_vapor_kg * chem::WATER_LATENT_J_PER_KG
     }
 
+    pub fn stored_energy_j(&self, table: &MaterialTable) -> f64 {
+        self.heat_j + self.latent_energy_j() + self.chemical_energy_j(table)
+    }
+
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
         inv.add(chem::pool::OXYGEN, self.air.o2_kg);
         inv.add(chem::pool::CARBON_DIOXIDE, self.air.co2_kg);

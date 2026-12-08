@@ -360,6 +360,17 @@ impl FineRegion {
         &mut self.patches[idx]
     }
 
+    /// Kinetic power crossing the portion of a river reach intercepted by a surface.
+    pub fn river_power_w(&self, patch: usize, intercepted_area_m2: f64) -> f64 {
+        if self.river_next[patch] == -2 || intercepted_area_m2 <= 0.0 {
+            return 0.0;
+        }
+        let mass_per_m = self.patches[patch].ground.flowing_water_kg / self.patch_size_m;
+        let cross_section_m2 = mass_per_m / 1_000.0;
+        let captured_flow_kg_s = cross_section_m2.min(intercepted_area_m2) * 1_000.0 * RIVER_SPEED_M_S;
+        0.5 * captured_flow_kg_s * RIVER_SPEED_M_S.powi(2)
+    }
+
     /// Move `kg` of liquid water (with its heat) from patch `i` standing water to patch `j`.
     fn move_standing_water(&mut self, i: usize, j: usize, kg: f64) {
         let kg = kg.min(self.patches[i].ground.standing_water_kg);
@@ -608,7 +619,7 @@ impl FineRegion {
     pub fn stored_energy_j(&self, table: &MaterialTable) -> f64 {
         self.patches
             .iter()
-            .map(|p| p.heat_j + p.latent_energy_j() + p.chemical_energy_j(table))
+            .map(|p| p.stored_energy_j(table))
             .sum()
     }
 
@@ -644,6 +655,19 @@ mod tests {
     use super::*;
     use crate::sky::compute_sky;
     use th_core::{MassLedger, SimTime};
+
+    #[test]
+    fn river_power_is_limited_by_the_intercepted_flow() {
+        let mut rng = SplitMix64::new(12345);
+        let region = FineRegion::generate(16, 16.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let channel = region.river_next.iter().position(|&next| next >= 0).unwrap();
+        let land = region.river_next.iter().position(|&next| next == -2).unwrap();
+        let small = region.river_power_w(channel, 0.01);
+        let full = region.river_power_w(channel, f64::MAX);
+        assert!(small > 0.0 && small < full);
+        assert_eq!(region.river_power_w(channel, 0.0), 0.0);
+        assert_eq!(region.river_power_w(land, 1.0), 0.0);
+    }
 
     #[test]
     fn environment_step_conserves_mass_and_energy_and_stays_valid() {

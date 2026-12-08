@@ -21,8 +21,10 @@ These measurements were taken while other verification jobs were active. The int
 | Intermediate build | 64 × 64 | 365.03 | 12 → 4 | 38,951 | 263.730 s | 0.23 |
 | Draft revision `b7d3577` | 32 × 32 | 365.04 | 12 → 5 | 14,770 | 73.394 s | 0.82 |
 | Draft revision `b7d3577` | 64 × 64 | 365.03 | 12 → 3 | 49,628 | 167.463 s | 0.36 |
+| Draft revision `26db736` | 32 × 32 | 365.03 | 12 → 4 | 15,292 | 40.812 s | 1.47 |
+| Draft revision `26db736` | 64 × 64 | 365.00 | 12 → 10 | 17,022 | 62.829 s | 0.95 |
 
-Each run missed the 1.0 target from OQ-04.
+Revision `26db736` met the 1.0 target from OQ-04 at 32 × 32. Its 64 × 64 run was 2.8 seconds over the one-minute budget.
 
 A fixed-seed comparison for the object-query changes used seed 3, a 32 × 32 region, and 120 days. The two executables produced the same final state hash (`f5b5a32d468cb626`) and all 12 people survived. Observed wall time fell from 27.44 to 16.10 seconds. After the combustion fix, the peak temperature in the same scenario fell from 89,583,016 K to 1,150 K. The former figure came from retaining combustion heat as the fuel mass approached zero.
 
@@ -46,7 +48,7 @@ The release suite passed 59 tests, including all nine tracked offscreen referenc
 
 The v1 gate uses seeds 1–30 in the mild, bare-hands scenario with all 12 founders in full simulation. It requires zero invariant failures and 3–29 seeds reaching all five v1 milestones. The sweep reports the five individual events to identify which ones a run lacks. Extinction ends a seed early and counts as a completed trial.
 
-A separate sweep with `--with-distant-settlement` exercises the coarse settlement path. The M2–M7 indicators are signals for further verification against the [PRD exit criteria](plan/PRD.md#13-phased-engineering-roadmap--milestone-exit-criteria). For example, seeing a voltage peak and a mechanical power peak does not prove sustained power. Seeing a settlement receive symbols does not prove two-way exchange or growth in range and bitrate.
+A separate 200-day sweep of four seeds with `--with-distant-settlement` completed with zero invariant failures. The M2–M7 indicators are signals for further verification against the [PRD exit criteria](plan/PRD.md#13-phased-engineering-roadmap--milestone-exit-criteria). For example, seeing a voltage peak and a mechanical power peak does not prove sustained power. Seeing a settlement receive symbols does not prove two-way exchange or growth in range and bitrate.
 
 The first-winter probe used six mild, bare-hands seeds over 430 days each. Four seeds produced seven births in total. All six reached the end with no invariant failures or extinctions. Five reached sustained fire and all six made a cutting edge and an enclosed shelter. None kept edible food through the lean season. This probe could not test adulthood for children born during the run.
 

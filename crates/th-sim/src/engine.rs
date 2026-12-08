@@ -1848,14 +1848,15 @@ impl Simulation {
 
     /// INV-01 and INV-02 against a fresh inventory and energy count.
     pub fn check_conservation(&self, table: &MaterialTable) -> Option<InvariantViolation> {
-        if let Some(d) = self.mass_ledger.check(&self.inventory(), MASS_TOLERANCE_KG) {
+        let (inventory, energy) = self.conserved_stores(table);
+        if let Some(d) = self.mass_ledger.check(&inventory, MASS_TOLERANCE_KG) {
             return Some(InvariantViolation {
                 kind: InvariantKind::Inv01MassConservation,
                 tick: self.time.tick,
                 message: format!("Material {} drifted {:.6} kg (tolerance {MASS_TOLERANCE_KG} kg)", d.mat_id, d.drift_kg),
             });
         }
-        let e_err = self.energy_ledger.drift_j(self.stored_energy_j(table));
+        let e_err = self.energy_ledger.drift_j(energy);
         let e_tol = self.energy_tolerance_j();
         if !e_err.is_finite() || e_err.abs() > e_tol {
             return Some(InvariantViolation {
@@ -1865,6 +1866,30 @@ impl Simulation {
             });
         }
         None
+    }
+
+    /// Visit each store for mass and energy together while preserving their summation order.
+    fn conserved_stores(&self, table: &MaterialTable) -> (Inventory, f64) {
+        let mut inventory = Inventory::new();
+        let region_energy: f64 = self.region.patches.iter().map(|p| {
+            p.add_to_inventory(&mut inventory);
+            p.stored_energy_j(table)
+        }).sum();
+        self.ecology.add_to_inventory(&mut inventory);
+        let mut energy = region_energy + self.ecology.chemical_energy_j(table);
+        for a in &self.assemblies {
+            a.add_to_inventory(&mut inventory);
+            energy += a.total_thermal_energy_j(table) + a.total_chemical_energy_j(table);
+        }
+        for h in &self.humans {
+            h.add_to_inventory(&mut inventory);
+            energy += h.stored_energy_j(table);
+        }
+        for s in &self.settlements {
+            s.add_to_inventory(&mut inventory);
+            energy += s.stored_energy_j(table);
+        }
+        (inventory, energy)
     }
 
     /// INV-02 tolerance: a relative share of the starting stored energy (ADR OQ-12).
@@ -2466,6 +2491,17 @@ mod tests {
             assert!(r.violation.is_none(), "violation: {:?}", r.violation);
         }
         assert!(sim.check_conservation(table).is_none());
+    }
+
+    #[test]
+    fn combined_conservation_pass_agrees_with_the_independent_totals() {
+        let table = MaterialTable::builtin().unwrap();
+        let mut sim = Simulation::new(cfg(42)).unwrap();
+        let group: Vec<_> = sim.humans.iter().rev().take(4).map(|h| h.id).collect();
+        sim.summarize_group(SettlementId(1), &group);
+        let (_, violation) = sim.run_for_days(3.0, false);
+        assert!(violation.is_none());
+        assert_eq!(sim.conserved_stores(table), (sim.inventory(), sim.stored_energy_j(table)));
     }
 
     #[test]

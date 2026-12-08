@@ -350,26 +350,33 @@ fn spin(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outco
     let agent = sim.humans[idx].id;
     let pi = patch_index(sim, pos);
     let held = held_by_mass(sim, idx);
-    let flow = sim.region.patches[pi].ground.flowing_water_kg;
-    // A blade or wheel dipped into a current is turned by the water, not the arm.
-    let paddle = held
-        .iter()
-        .copied()
-        .find(|&a| sim.assemblies[a].parts.len() >= 2 || sim.assemblies[a].parts[0].geom.length_m >= 0.4);
-    if flow > 10.0
-        && let Some(p) = paddle
-    {
-        let area: f64 = sim.assemblies[p].parts.iter().map(|q| f64::from(q.geom.length_m * q.geom.width_m)).sum::<f64>().min(1.0);
-        let power_w = (0.002 * flow * area / 0.25).clamp(0.0, 5000.0);
+    // Joined surfaces can intercept a current. A single loose shard does not act as a rotor.
+    let area = held.iter().copied().find_map(|i| {
+        let a = &sim.assemblies[i];
+        if a.parts.len() < 2 || a.joints.len() + 1 < a.parts.len() {
+            return None;
+        }
+        Some(a.parts.iter().map(|p| f64::from(p.geom.length_m * p.geom.width_m)).sum::<f64>())
+    });
+    if let Some(area) = area {
+        let water_w = sim.region.river_power_w(pi, area);
+        let wind = f64::from(sim.region.patches[pi].air.wind_speed_m_s());
+        let air_w = 0.5 * 1.2 * area * wind.powi(3);
+        // A crude rotor extracts only a fraction of the kinetic energy crossing its blades.
+        let power_w = 0.30 * water_w.max(air_w);
+        if power_w <= 0.0 {
+            return;
+        }
         let e = power_w * ctx.busy_s();
-        // The current's energy enters from outside the modeled stores and ends as friction heat.
+        // The region accounts for heat and matter but not flow kinetic energy. Work extracted
+        // from the imposed current enters that ledger and thermalizes in the rotor's load.
         sim.energy_ledger.boundary_j += e;
         sim.region.patches[pi].add_heat(e);
         if power_w as f32 > sim.capabilities.max_mechanical_power_w {
             sim.capabilities.max_mechanical_power_w = power_w as f32;
         }
-        if power_w >= 20.0 && sim.capabilities.first_non_muscle_power_day.is_none() {
-            sim.record_physical_first("First sustained non-muscle mechanical power (water current)", Some(agent), |c, d| {
+        if ctx.busy_s() >= 60.0 && e >= 1.0 && sim.capabilities.first_non_muscle_power_day.is_none() {
+            sim.record_physical_first("First sustained mechanical power from wind or water", Some(agent), |c, d| {
                 c.first_non_muscle_power_day = Some(d);
             });
         }

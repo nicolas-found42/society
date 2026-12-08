@@ -334,7 +334,7 @@ fn main() -> ExitCode {
                         m3_cu: c.max_controlled_temp_k >= 1358.0,
                         m3_fe: c.max_controlled_temp_k >= 1811.0,
                         m4: c.first_recorded_rule_outlived_author,
-                        m5: c.max_mechanical_power_w > 0.0 && c.max_controlled_voltage_v > 0.0,
+                        m5: c.first_non_muscle_power_day.is_some() && c.first_voltage_day.is_some(),
                         m6: c.max_switching_freq_hz > 0.0,
                         m7: sim.settlements.iter().any(|s| s.symbols_received > 0),
                     };
