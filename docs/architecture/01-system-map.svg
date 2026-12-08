@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title1 desc1">
+  <title id="title1">One world, two ways to run it</title>
+  <desc id="desc1">A scenario or save supplies a run. The CLI drives the engine in process. The desktop UI exchanges observer commands and immutable snapshots with its worker. The engine coordinates six libraries and produces measurements and saves.</desc>
+  <defs>
+    <marker id="p1-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p1-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p1-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p1-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p1-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">01 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">One world, two ways to run it</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">The CLI and the desktop observer each own a local Simulation. Every world mutation passes through th-sim.</text>
+  <text x="50" y="200" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">RUN CONFIGURATION</text>
+  <text x="440" y="200" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">RUNTIME OWNERSHIP</text>
+  <text x="930" y="200" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">WHAT LEAVES A RUN</text>
+  <g>
+    <rect x="50" y="220" width="290" height="98" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="250" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">ScenarioConfig</text>
+    <text x="67" y="276" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">TOML or defaults, climate,</text>
+    <text x="67" y="298" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">seed, grid, start kit.</text>
+  </g>
+  <g>
+    <rect x="50" y="355" width="290" height="98" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="385" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">SaveFile</text>
+    <text x="67" y="411" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Versioned binary world</text>
+    <text x="67" y="433" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">for load or fork-replay.</text>
+  </g>
+  <g>
+    <rect x="440" y="220" width="390" height="98" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="457" y="250" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">th-cli</text>
+    <text x="457" y="276" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Runs, seed sweeps, replay, benchmarks</text>
+    <text x="457" y="298" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">and audits from the command line.</text>
+  </g>
+  <g>
+    <rect x="440" y="355" width="390" height="98" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="457" y="385" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">th-viewer</text>
+    <text x="457" y="411" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">The desktop worker owns the world.</text>
+    <text x="457" y="433" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">The UI reads an Arc&lt;Simulation&gt; copy.</text>
+  </g>
+  <g>
+    <rect x="930" y="220" width="300" height="98" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="947" y="250" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Headless results</text>
+    <text x="947" y="276" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Run summary, state hash,</text>
+    <text x="947" y="298" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">telemetry files and saves.</text>
+  </g>
+  <g>
+    <rect x="930" y="355" width="300" height="98" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="947" y="385" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Observer output</text>
+    <text x="947" y="411" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Map overlays, inspectors,</text>
+    <text x="947" y="433" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">cause tracer and offscreen PNG.</text>
+  </g>
+  <path d="M340 268 H388" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M340 404 H388" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M388 268 V404" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M388 268 H436" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-486069)" />
+  <path d="M388 404 H436" fill="none" stroke="#486069" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-486069)" />
+  <path d="M830 268 H926" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-315c87)" />
+  <path d="M830 404 H926" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-315c87)" />
+  <path d="M478 318 V332 H415 V396 Q403 404 415 412 V500 H512 V517" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <path d="M733 453 V517" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <text x="432" y="488" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15" fill="#14665c" font-weight="400" text-anchor="start" letter-spacing="0">drives engine</text>
+  <text x="745" y="487" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15" fill="#14665c" font-weight="400" text-anchor="start" letter-spacing="0">drives engine</text>
+  <g>
+    <rect x="50" y="521" width="1180" height="92" rx="8" fill="#163f40" stroke="#163f40" stroke-width="1.25" />
+    <text x="67" y="551" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="25" fill="#ffffff" font-weight="650" text-anchor="start" letter-spacing="0">th-sim   /   Simulation</text>
+    <text x="67" y="577" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#ecf5ef" font-weight="400" text-anchor="start" letter-spacing="0">Owns the clock, spatial world, people, assemblies, settlements, RNG streams, conservation ledgers and run history.</text>
+  </g>
+  <path d="M142 613 V647" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <path d="M340 613 V647" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <path d="M538 613 V647" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <path d="M736 613 V647" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <path d="M934 613 V647" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <path d="M1132 613 V647" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p1-14665c)" />
+  <g>
+    <rect x="50" y="651" width="188" height="78" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="67" y="681" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">th-core</text>
+    <text x="67" y="707" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Time, IDs, RNG</text>
+  </g>
+  <g>
+    <rect x="248" y="651" width="188" height="78" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="265" y="681" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">th-materials</text>
+    <text x="265" y="707" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Properties, mixes</text>
+  </g>
+  <g>
+    <rect x="446" y="651" width="188" height="78" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="463" y="681" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">th-objects</text>
+    <text x="463" y="707" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Parts, joints, marks</text>
+  </g>
+  <g>
+    <rect x="644" y="651" width="188" height="78" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="661" y="681" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">th-world</text>
+    <text x="661" y="707" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Patches, fire, sky</text>
+  </g>
+  <g>
+    <rect x="842" y="651" width="188" height="78" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="859" y="681" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">th-ecology</text>
+    <text x="859" y="707" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Plants and animals</text>
+  </g>
+  <g>
+    <rect x="1040" y="651" width="188" height="78" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="1057" y="681" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">th-mind</text>
+    <text x="1057" y="707" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Senses and rules</text>
+  </g>
+  <text x="50" y="765" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Startup resolves the seed, derives world and per-person RNG streams, creates 12 founders, and inventories starting mass and energy.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L271">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">Simulation::new</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-cli/src/main.rs#L117">
+    <text x="303.0" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">CLI entry</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-viewer/src/main.rs#L393">
+    <text x="412.4" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">viewer entry</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-viewer/src/controller.rs#L36">
+    <text x="547.5999999999999" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">controller</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>

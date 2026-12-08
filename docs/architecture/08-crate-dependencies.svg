@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title8 desc8">
+  <title id="title8">The workspace dependency graph</title>
+  <desc id="desc8">The direct dependency matrix includes all nine workspace crates and their package dependencies. Both binaries depend on core, materials, objects and sim. Sim depends on all six domain libraries. There are no cycles among the workspace crates.</desc>
+  <defs>
+    <marker id="p8-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p8-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p8-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p8-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p8-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">08 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">The workspace dependency graph</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Read across a row to find the local libraries that crate imports directly. Each filled cell is one declared Cargo dependency.</text>
+  <text x="50" y="205" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">CONSUMER</text>
+  <text x="331" y="205" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">DIRECT LOCAL DEPENDENCIES</text>
+  <text x="822" y="205" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">RESPONSIBILITY</text>
+  <text x="340" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">core</text>
+  <text x="394" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">mat.</text>
+  <text x="448" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">obj.</text>
+  <text x="502" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">world</text>
+  <text x="556" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">eco.</text>
+  <text x="610" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">mind</text>
+  <text x="664" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">sim</text>
+  <text x="718" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">cli</text>
+  <text x="772" y="251" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="600" text-anchor="middle" letter-spacing="0">view</text>
+  <rect x="50" y="265" width="1180" height="47" rx="0" fill="#eef3f0" stroke="none" stroke-width="1.25" />
+  <text x="63" y="295" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-core</text>
+  <circle cx="340" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="394" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="448" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="502" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="664" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="288" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="288" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="294" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">IDs, time, seeded RNG, ledgers, hashing, scenario schema</text>
+  <text x="63" y="342" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-materials</text>
+  <rect x="333" y="328" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="394" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="448" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="502" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="664" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="335" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="335" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="341" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">200-material table, mixtures, reaction rules, condition rates</text>
+  <rect x="50" y="359" width="1180" height="47" rx="0" fill="#eef3f0" stroke="none" stroke-width="1.25" />
+  <text x="63" y="389" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-objects</text>
+  <rect x="333" y="375" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="375" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="448" cy="382" r="1.6" fill="#a9b9b5" />
+  <circle cx="502" cy="382" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="382" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="382" r="1.6" fill="#a9b9b5" />
+  <circle cx="664" cy="382" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="382" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="382" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="388" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Part geometry, assemblies, caches and marks</text>
+  <text x="63" y="436" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-world</text>
+  <rect x="333" y="422" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="422" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="441" y="422" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="502" cy="429" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="429" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="429" r="1.6" fill="#a9b9b5" />
+  <circle cx="664" cy="429" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="429" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="429" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="435" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Sky, planet and local patches, heat, weather, water and fire</text>
+  <rect x="50" y="453" width="1180" height="47" rx="0" fill="#eef3f0" stroke="none" stroke-width="1.25" />
+  <text x="63" y="483" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-ecology</text>
+  <rect x="333" y="469" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="469" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="448" cy="476" r="1.6" fill="#a9b9b5" />
+  <rect x="495" y="469" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="556" cy="476" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="476" r="1.6" fill="#a9b9b5" />
+  <circle cx="664" cy="476" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="476" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="476" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="482" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Species, populations, growth, foraging and reproduction</text>
+  <text x="63" y="530" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-mind</text>
+  <rect x="333" y="516" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="516" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="448" cy="523" r="1.6" fill="#a9b9b5" />
+  <circle cx="502" cy="523" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="523" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="523" r="1.6" fill="#a9b9b5" />
+  <circle cx="664" cy="523" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="523" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="523" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="529" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Perception, decisions, rules, language and trust</text>
+  <rect x="50" y="547" width="1180" height="47" rx="0" fill="#eef3f0" stroke="none" stroke-width="1.25" />
+  <text x="63" y="577" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-sim</text>
+  <rect x="333" y="563" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="563" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="441" y="563" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="495" y="563" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="549" y="563" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="603" y="563" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="664" cy="570" r="1.6" fill="#a9b9b5" />
+  <circle cx="718" cy="570" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="570" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="576" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Tick scheduling, bodies, action dispatch, checks and saves</text>
+  <text x="63" y="624" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-cli</text>
+  <rect x="333" y="610" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="610" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="441" y="610" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="502" cy="617" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="617" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="617" r="1.6" fill="#a9b9b5" />
+  <rect x="657" y="610" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="718" cy="617" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="617" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="623" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Runs, sweeps, audits, fuzzing, forks and benchmarks</text>
+  <rect x="50" y="641" width="1180" height="47" rx="0" fill="#eef3f0" stroke="none" stroke-width="1.25" />
+  <text x="63" y="671" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="20" fill="#142c35" font-weight="600" text-anchor="start" letter-spacing="0">th-viewer</text>
+  <rect x="333" y="657" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="387" y="657" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <rect x="441" y="657" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="502" cy="664" r="1.6" fill="#a9b9b5" />
+  <circle cx="556" cy="664" r="1.6" fill="#a9b9b5" />
+  <circle cx="610" cy="664" r="1.6" fill="#a9b9b5" />
+  <rect x="657" y="657" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <circle cx="718" cy="664" r="1.6" fill="#a9b9b5" />
+  <circle cx="772" cy="664" r="1.6" fill="#a9b9b5" />
+  <text x="822" y="670" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15.8" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Desktop controls, snapshots, inspectors and PNG export</text>
+  <path d="M218 229 L218 687" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M796 229 L796 687" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M50 688 L1230 688" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="50" y="715" width="14" height="14" rx="3" fill="#14665c" stroke="none" stroke-width="1.25" />
+  <text x="77" y="728" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Declared dependency</text>
+  <text x="285" y="728" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Columns follow the same order as rows. External packages are omitted.</text>
+  <text x="50" y="763" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">The model libraries compile independently of either executable. Rendering and command-line parsing stay at the edges of the workspace.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/Cargo.toml#L1">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">workspace manifest</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/Cargo.toml">
+    <text x="328.79999999999995" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">th-sim manifest</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-cli/Cargo.toml">
+    <text x="489.79999999999995" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">th-cli manifest</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-viewer/Cargo.toml">
+    <text x="650.8" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">th-viewer manifest</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>

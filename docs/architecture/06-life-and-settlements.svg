@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 850" width="1280" height="850" role="img" aria-labelledby="title6 desc6">
+  <title id="title6">Life at two resolutions</title>
+  <desc id="desc6">The world pairs a 64 × 32 CoarsePlanet with an N × N FineRegion. The full model couples local patches, individual plants and animals, and human bodies. An explicit summarize_group call transfers selected people, carried goods and nearby loose objects into a settlement. It steps bodies and consumes supplies on the macro clock. Expansion returns those same people and goods to full simulation.</desc>
+  <defs>
+    <marker id="p6-486069" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#486069" />
+    </marker>
+    <marker id="p6-14665c" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#14665c" />
+    </marker>
+    <marker id="p6-315c87" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#315c87" />
+    </marker>
+    <marker id="p6-894f28" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#894f28" />
+    </marker>
+    <marker id="p6-142c35" viewBox="0 0 10 10" markerWidth="6.5" markerHeight="6.5" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 Z" fill="#142c35" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="850" rx="0" fill="#fbfcf8" stroke="none" stroke-width="1.25" />
+  <path d="M50 51 L1230 51" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0.9">TWELVE HUMANS   /   SYSTEM ARCHITECTURE</text>
+  <text x="1230" y="36" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="550" text-anchor="end" letter-spacing="0">06 / 08</text>
+  <text x="48" y="112" font-family="Georgia, 'Times New Roman', serif" font-size="49" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Life at two resolutions</text>
+  <text x="50" y="149" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Ecology runs against the fine region. A group can move into a summarized settlement while retaining its people, goods and rules.</text>
+  <text x="50" y="199" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">FULL SIMULATION</text>
+  <g>
+    <rect x="50" y="216" width="330" height="119" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="67" y="246" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">FineRegion</text>
+    <text x="67" y="272" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">An N × N grid of WorldPatch values.</text>
+    <text x="67" y="294" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Air, water, soil and ore form the local</text>
+    <text x="67" y="316" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">world alongside a 64 × 32 CoarsePlanet.</text>
+  </g>
+  <g>
+    <rect x="477" y="216" width="326" height="119" rx="8" fill="#e1f0e9" stroke="#8ab8a8" stroke-width="1.25" />
+    <text x="494" y="246" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#14665c" font-weight="650" text-anchor="start" letter-spacing="0">EcologyState</text>
+    <text x="494" y="272" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Plants grow, frost kills biomass,</text>
+    <text x="494" y="294" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">animals feed and breed. Growth and</text>
+    <text x="494" y="316" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">decay exchange matter with patches.</text>
+  </g>
+  <g>
+    <rect x="900" y="216" width="330" height="119" rx="8" fill="#faf0e2" stroke="#cfb590" stroke-width="1.25" />
+    <text x="917" y="246" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#894f28" font-weight="650" text-anchor="start" letter-spacing="0">Active humans</text>
+    <text x="917" y="272" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Bodies eat, digest and regulate heat.</text>
+    <text x="917" y="294" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Forage, PlantSeed and TendAnimal</text>
+    <text x="917" y="316" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">act on local organisms.</text>
+  </g>
+  <path d="M380 263 H473" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p6-14665c)" />
+  <path d="M477 290 H384" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p6-14665c)" />
+  <path d="M803 263 H896" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p6-14665c)" />
+  <path d="M900 290 H807" fill="none" stroke="#14665c" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p6-14665c)" />
+  <path d="M50 365 L604 365" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="389" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">HUMAN LIFE CYCLE</text>
+  <text x="50" y="417" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Gestation shifts tissue, water and heat into a newborn. A death</text>
+  <text x="50" y="441" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">creates a corpse assembly and returns gut contents to the ground.</text>
+  <path d="M671 365 L1230 365" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="671" y="389" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">ENVIRONMENTAL FEEDBACK</text>
+  <text x="671" y="417" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Fire and built enclosures change heat exposure. Illness, food,</text>
+  <text x="671" y="441" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">water and temperature affect the drives the mind receives.</text>
+  <text x="50" y="497" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">MOVE A GROUP BETWEEN SIMULATION MODES</text>
+  <g>
+    <rect x="50" y="518" width="355" height="131" rx="8" fill="#ffffff" stroke="#aababa" stroke-width="1.25" />
+    <text x="67" y="548" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="22" fill="#142c35" font-weight="650" text-anchor="start" letter-spacing="0">Active vectors</text>
+    <text x="67" y="574" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Simulation.humans</text>
+    <text x="67" y="596" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Simulation.assemblies</text>
+    <text x="67" y="618" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">People plan and act in slots.</text>
+  </g>
+  <g>
+    <rect x="849" y="518" width="381" height="131" rx="8" fill="#e8f0f6" stroke="#9db6c9" stroke-width="1.25" />
+    <text x="866" y="548" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="21" fill="#315c87" font-weight="650" text-anchor="start" letter-spacing="0">SummarizedSettlement</text>
+    <text x="866" y="574" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">Owns Vec&lt;HumanAgent&gt; and goods.</text>
+    <text x="866" y="596" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">The hourly macro pass steps bodies in</text>
+    <text x="866" y="618" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16.5" fill="#142c35" font-weight="400" text-anchor="start" letter-spacing="0">≤600 s increments using stored supplies.</text>
+  </g>
+  <path d="M405 557 H845" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p6-315c87)" />
+  <text x="626" y="544" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="16" fill="#315c87" font-weight="550" text-anchor="middle" letter-spacing="0">summarize_group(members)</text>
+  <path d="M849 609 H409" fill="none" stroke="#315c87" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#p6-315c87)" />
+  <text x="626" y="637" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="16" fill="#315c87" font-weight="550" text-anchor="middle" letter-spacing="0">expand_settlement(index)</text>
+  <path d="M50 685 L1230 685" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="709" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">TRANSFER BOUNDARY</text>
+  <text x="50" y="737" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">Summarization moves held goods and loose objects within 10 m of a member. Expansion restores ID order and resets each person’s pacing time.</text>
+  <text x="50" y="761" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#486069" font-weight="400" text-anchor="start" letter-spacing="0">The optional distant-settlement sweep exercises this path. Both representations contribute to population, mass and energy totals.</text>
+  <path d="M50 793 L1230 793" fill="none" stroke="#c0cdca" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="50" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="13.5" fill="#486069" font-weight="650" text-anchor="start" letter-spacing="0.9">SOURCE</text>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-ecology/src/ecology.rs#L426">
+    <text x="142" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">ecology</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L929">
+    <text x="234.2" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">body stage</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/engine.rs#L410">
+    <text x="352.2" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">summarize / expand</text>
+  </a>
+  <a href="https://github.com/nicolas-found42/society/blob/23a9cedc5755967e34102bf3a7dd8b04dcb74a45/crates/th-sim/src/settlement.rs#L80">
+    <text x="539.0" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#315c87" font-weight="550" text-anchor="start" letter-spacing="0">settlement step</text>
+  </a>
+  <text x="1230" y="822" font-family="'SFMono-Regular', Menlo, Consolas, monospace" font-size="14" fill="#486069" font-weight="500" text-anchor="end" letter-spacing="0">main @ 23a9ced</text>
+</svg>
