@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod human;
 pub mod invariants;
+pub mod operators;
 pub mod save;
 pub mod settlement;
 pub mod telemetry;
