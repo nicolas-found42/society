@@ -1019,6 +1019,7 @@ impl EcologyState {
         table: &MaterialTable,
         flux: &mut EcoFlux,
     ) {
+        let neighbors = crate::collective::Neighbors::observe(&self.animals, region);
         let n_animals = self.animals.len();
         let mut births = Vec::new();
         for ai in 0..n_animals {
@@ -1080,6 +1081,22 @@ impl EcologyState {
                     let move_m = (step_m * 1.15).min(dist - 2.0).max(0.0);
                     a.pos.x_m = (a.pos.x_m + dir.cos() * move_m).clamp(4.0, world_span - 4.0);
                     a.pos.y_m = (a.pos.y_m + dir.sin() * move_m).clamp(4.0, world_span - 4.0);
+                } else if let Some((dx, dy)) = neighbors.steer(a) {
+                    let distance = dx.hypot(dy);
+                    if distance > 0.01 {
+                        let fraction = (step_m * roam_scale / distance).min(0.8);
+                        let x = (a.pos.x_m + dx * fraction).clamp(4.0, world_span - 4.0);
+                        let y = (a.pos.y_m + dy * fraction).clamp(4.0, world_span - 4.0);
+                        let dest = &region.patches[region.patch_index_at_pos(x, y)];
+                        let origin = &region.patches[pi];
+                        let schooling = a.genome.aquatic_tolerance_0_1() > 0.65
+                            && origin.ground.water_depth_m(origin.area_m2) > 0.25;
+                        if !schooling || dest.ground.water_depth_m(dest.area_m2) > 0.25 {
+                            a.heading_rad = dy.atan2(dx) as f32;
+                            a.pos.x_m = x;
+                            a.pos.y_m = y;
+                        }
+                    }
                 } else {
                     let dx = animal_rng.range_f64(-step_m, step_m) * roam_scale;
                     let dy = animal_rng.range_f64(-step_m, step_m) * roam_scale;
@@ -1395,6 +1412,41 @@ mod tests {
         assert!((e1 - (e0 + ext)).abs() < 1e-9 * e0, "energy drift {}", e1 - (e0 + ext));
         assert!(eco.animals.iter().any(|a| !a.dead));
         assert!(eco.plants.iter().map(PlantIndividual::biomass_kg).sum::<f64>() > 0.0);
+    }
+
+    #[test]
+    fn collective_motion_uses_living_neighbors_and_local_habitat() {
+        let mut rng = SplitMix64::new(41);
+        let mut region = FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        for patch in &mut region.patches {
+            patch.ground.standing_water_kg = 0.0;
+            patch.ground.flowing_water_kg = 0.0;
+        }
+        let animal = |id, x, mass, trophic| {
+            let mut genome = FaunaGenome::default();
+            genome.genes[0] = mass;
+            genome.genes[2] = trophic;
+            genome.genes[18] = 1.0;
+            genome.genes[27] = 0.8;
+            new_animal(id, WorldPos::new(x, 40.0, 0), genome,
+                FaunaNeuralReflex::from_genome(&genome), 1.0, 30.0, 0)
+        };
+        let mut herd = vec![animal(8, 30.0, 0.65, 0.1), animal(2, 45.0, 0.65, 0.1)];
+        let steer = |a: &[AnimalIndividual], r: &FineRegion| {
+            crate::collective::Neighbors::observe(a, r).steer(&a[0])
+        };
+        assert!(steer(&herd, &region).unwrap().0 > 15.0);
+        herd[1].dead = true;
+        assert_eq!(steer(&herd, &region), None);
+        let mut flock = vec![animal(1, 30.0, 0.1, 0.2), animal(2, 35.0, 0.1, 0.2)];
+        flock[1].heading_rad = std::f32::consts::FRAC_PI_2;
+        assert!(steer(&flock, &region).unwrap().1 > 7.0);
+        for p in &mut region.patches { p.ground.standing_water_kg = p.area_m2 * 1000.0; }
+        assert_eq!(steer(&flock, &region), Some((5.0, 0.0)));
+        let pack = vec![animal(1, 30.0, 0.5, 0.8), animal(2, 35.0, 0.5, 0.8), animal(3, 67.0, 0.5, 0.1)];
+        let snapshot = crate::collective::Neighbors::observe(&pack, &region);
+        assert_eq!(snapshot.steer(&pack[0]), Some((37.0, 0.0)));
+        assert_eq!(snapshot.steer(&pack[1]), Some((32.0, 0.0)));
     }
 
     #[test]
