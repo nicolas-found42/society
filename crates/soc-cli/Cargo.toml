@@ -1,0 +1,21 @@
+[package]
+name = "soc-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "society-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bincode.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+soc-core = { path = "../soc-core" }
+soc-matter = { path = "../soc-matter" }
+soc-objects = { path = "../soc-objects" }
+soc-sim = { path = "../soc-sim" }

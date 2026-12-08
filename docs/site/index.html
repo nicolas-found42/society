@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Quick Starts — Twelve Humans Documentation</title>
+  <title>Quick Starts — Society Documentation</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="topbar-inner">
       <a class="brand" href="index.html">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span>Twelve Humans</span>
+        <span>Society</span>
         <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
       </a>
       <nav class="top-nav" aria-label="Primary">
@@ -41,7 +41,7 @@
       </ul>
       <h4>Next Steps</h4>
       <ul>
-        <li><a href="learn.html#learn-why">Learn: Why Twelve Humans</a></li>
+        <li><a href="learn.html#learn-why">Learn: Why Society</a></li>
         <li><a href="guides.html#guide-sweeps">Guide: Sweeps &amp; Fork-Replay</a></li>
         <li><a href="reference.html#ref-cli">Reference: CLI Commands</a></li>
         <li><a href="materials.html#mat-explorer">200-Material Basis Explorer</a></li>
@@ -61,42 +61,42 @@
               data-src="assets/terrain_surface.png"
               data-title="Base Terrain (Layer 0 — Surface)"
               data-desc="Seed 42 after 45 simulated days. Meandering river channel, fertile river valley banks, scattered raw mineral assemblies, joined sandstone enclosures, and living humans."
-              data-cmd="./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay terrain --layer 0 --render-offscreen terrain.png">
+              data-cmd="./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay terrain --layer 0 --render-offscreen terrain.png">
               0 · Terrain
             </button>
             <button type="button" class="viewer-tab" data-overlay-tab
               data-src="assets/deep_ore_layer.png"
               data-title="Deep Ore Seams (Layer -2 — Subsurface)"
               data-desc="Fixed mineral deposits generated strictly from raw ores: malachite (copper ore), hematite/magnetite (iron/lodestone), coal seams, and halite salt deposits."
-              data-cmd="./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay terrain --layer -2 --render-offscreen deep_ore.png">
+              data-cmd="./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay terrain --layer -2 --render-offscreen deep_ore.png">
               -2 · Deep Ore
             </button>
             <button type="button" class="viewer-tab" data-overlay-tab
               data-src="assets/moisture_overlay.png"
               data-title="Moisture &amp; Water Overlay"
               data-desc="Standing and flowing river water paired with per-patch soil moisture. Water runs downhill, soaks into soil, evaporates, and condenses as rain or snow."
-              data-cmd="./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay moisture --layer 0 --render-offscreen moisture.png">
+              data-cmd="./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay moisture --layer 0 --render-offscreen moisture.png">
               Moisture
             </button>
             <button type="button" class="viewer-tab" data-overlay-tab
               data-src="assets/soil_fertility_overlay.png"
               data-title="Soil Fertility Overlay"
               data-desc="River floodplain fertility driving wild plant growth and cultivated crop yields. Harvest depletes soil fertility while organic decay restores it."
-              data-cmd="./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay fertility --layer 0 --render-offscreen fertility.png">
+              data-cmd="./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay fertility --layer 0 --render-offscreen fertility.png">
               Fertility
             </button>
             <button type="button" class="viewer-tab" data-overlay-tab
               data-src="assets/temperature_overlay.png"
               data-title="Temperature Overlay"
               data-desc="Per-patch air and active hearth temperatures scaled from 260 K to 330 K+. Enclosures and active hearths stand out at the settlement core."
-              data-cmd="./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay temperature --layer 0 --render-offscreen temp.png">
+              data-cmd="./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay temperature --layer 0 --render-offscreen temp.png">
               Temperature
             </button>
             <button type="button" class="viewer-tab" data-overlay-tab
               data-src="assets/knowledge_overlay.png"
-              data-title="Kinship &amp; Who Knows What Overlay"
-              data-desc="Living humans colored by active rule count in their 256-slot CausalRule bank, rendered over muted terrain so cultural clusters remain legible."
-              data-cmd="./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay knowledge --layer 0 --render-offscreen knowledge.png">
+              data-title="Kinship &amp; CPC Language Overlay"
+              data-desc="Living humans colored by active LatentWorldModel causal links and emergent Decentralized CPC phonetic clusters, rendered over muted terrain so cultural clusters remain legible."
+              data-cmd="./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay knowledge --layer 0 --render-offscreen knowledge.png">
               Knowledge
             </button>
           </div>
@@ -107,7 +107,7 @@
           <div class="viewer-caption">
             <h4 data-viewer-title>Base Terrain (Layer 0 — Surface)</h4>
             <p data-viewer-desc>Seed 42 after 45 simulated days. Meandering river channel, fertile river valley banks, scattered raw mineral assemblies, joined sandstone enclosures, and living humans.</p>
-            <pre><code data-viewer-cmd>./target/release/twelve-humans-viewer --seed 42 --offscreen-days 45 --overlay terrain --layer 0 --render-offscreen terrain.png</code></pre>
+            <pre><code data-viewer-cmd>./target/release/society-viewer --seed 42 --offscreen-days 45 --overlay terrain --layer 0 --render-offscreen terrain.png</code></pre>
             <div class="legend-list">
               <span class="swatch"><i style="background:#fff25f"></i>Living Human</span>
               <span class="swatch"><i style="background:#ebc36e"></i>Enclosure</span>
@@ -121,32 +121,32 @@
 
       <h2 id="qs-cli">Quick Start: Headless CLI Mode</h2>
       <p>
-        Build the release binaries, validate the <a href="learn.html#learn-materials">200-material basis</a>, verify <a href="reference.html#ref-inv-04"><code>INV-04</code></a> determinism, and run a 1-year simulation using <a href="reference.html#ref-cli-run"><code>twelve-humans-cli run</code></a>.
+        Build the release binaries, validate the <a href="learn.html#learn-materials">200-material basis</a>, verify <a href="reference.html#ref-inv-04"><code>INV-04</code></a> determinism, and run a 1-year simulation using <a href="reference.html#ref-cli-run"><code>society-cli run</code></a>.
       </p>
       <pre><code>git clone https://github.com/nicolas-found42/society.git
 cd society
 cargo build --release --workspace
 
 # Validate all 200 material rows and run core verification gates
-./target/release/twelve-humans-cli validate-materials
-./target/release/twelve-humans-cli determinism-audit --seed 42 --steps 200 --threads 8
-./target/release/twelve-humans-cli fuzz-tools --trials 5000 --seed 2026
+./target/release/society-cli validate-materials
+./target/release/society-cli determinism-audit --seed 42 --steps 200 --threads 8
+./target/release/society-cli fuzz-tools --trials 5000 --seed 2026
 
 # Run a 365-day simulation from a TOML scenario and write telemetry
-./target/release/twelve-humans-cli run \
+./target/release/society-cli run \
   --scenario scenarios/default_mild_bare_hands.toml \
   --days 365 \
   --telemetry-jsonl run_seed1.jsonl</code></pre>
 
       <h2 id="qs-viewer">Quick Start: 2D Observer Viewer Mode</h2>
       <p>
-        Launch the zero-intervention desktop observer (<a href="reference.html#ref-viewer-cli"><code>twelve-humans-viewer</code></a>), which runs the simulation on a dedicated background thread via <a href="reference.html#ref-sim-controller"><code>SimController</code></a> and displays read-only <a href="learn.html#learn-observer">overlays and inspectors</a>.
+        Launch the zero-intervention desktop observer (<a href="reference.html#ref-viewer-cli"><code>society-viewer</code></a>), which runs the simulation on a dedicated background thread via <a href="reference.html#ref-sim-controller"><code>SimController</code></a> and displays read-only <a href="learn.html#learn-observer">overlays and inspectors</a>.
       </p>
       <pre><code># Launch the interactive 2D viewer on macOS
-./target/release/twelve-humans-viewer --scenario scenarios/default_mild_bare_hands.toml
+./target/release/society-viewer --scenario scenarios/default_mild_bare_hands.toml
 
 # Or render a deterministic offscreen PNG frame headlessly
-./target/release/twelve-humans-viewer \
+./target/release/society-viewer \
   --seed 42 \
   --offscreen-days 45 \
   --overlay terrain \
@@ -155,10 +155,10 @@ cargo build --release --workspace
 
       <h2 id="qs-library">Quick Start: Rust Engine Library Mode</h2>
       <p>
-        Embed <a href="reference.html#ref-simulation"><code>Simulation</code></a> directly from <code>th-sim</code> with zero renderer or UI dependencies. Configure a run with <a href="reference.html#ref-scenario-config"><code>ScenarioConfig</code></a> and checkpoint state with <a href="reference.html#ref-save-file"><code>SaveFile</code></a>.
+        Embed <a href="reference.html#ref-simulation"><code>Simulation</code></a> directly from <code>soc-sim</code> with zero renderer or UI dependencies. Configure a run with <a href="reference.html#ref-scenario-config"><code>ScenarioConfig</code></a> and checkpoint state with <a href="reference.html#ref-save-file"><code>SaveFile</code></a>.
       </p>
-      <pre><code>use th_core::ScenarioConfig;
-use th_sim::{SaveFile, Simulation};
+      <pre><code>use soc_core::ScenarioConfig;
+use soc_sim::{SaveFile, Simulation};
 
 let cfg = ScenarioConfig {
     seed: 42,
@@ -194,7 +194,7 @@ println!("Outcome: {outcome:?}, hash: {:02x?}, save: {} bytes", &amp;sim.state_h
   </div>
 
   <footer>
-    Twelve Humans Documentation · Built with Rust 2024 on Apple Silicon · Auto-deployed to GitHub Pages on every commit to <code>main</code>.
+    Society Documentation · Built with Rust 2024 on Apple Silicon · Auto-deployed to GitHub Pages on every commit to <code>main</code>.
   </footer>
   <script src="assets/app.js"></script>
 </body>

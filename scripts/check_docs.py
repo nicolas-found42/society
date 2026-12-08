@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Automated perfect-docs checker for Twelve Humans.
+"""Automated perfect-docs checker for Society.
 
 Verifies:
 1. Every internal link and #anchor across docs/site/*.html resolves.
 2. Every <img src=...> asset exists on disk.
 3. Every Reference entry (<article class="ref-entry">) links to Learn (learn.html#...).
-4. Every CLI subcommand in crates/th-cli/src/main.rs has a matching Reference entry.
+4. Every CLI subcommand in crates/soc-cli/src/main.rs has a matching Reference entry.
 5. Regenerates/checks docs/urls.txt and fails if any previously published URL disappeared without a redirect.
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SITE_DIR = ROOT / "docs" / "site"
 URLS_PATH = ROOT / "docs" / "urls.txt"
-CLI_MAIN = ROOT / "crates" / "th-cli" / "src" / "main.rs"
+CLI_MAIN = ROOT / "crates" / "soc-cli" / "src" / "main.rs"
 
 
 class PageParser(HTMLParser):
