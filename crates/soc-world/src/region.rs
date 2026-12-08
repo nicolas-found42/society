@@ -1,5 +1,5 @@
 use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
-use crate::hazards::step_volcanic_lava_and_floods;
+use crate::hazards::{step_smog_and_fallout, step_volcanic_lava_and_floods};
 use crate::hydrology::{HydrologyScratch, step_mace_hydrology, step_surface_ice};
 use crate::patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
@@ -348,6 +348,7 @@ impl FineRegion {
                         rain_mm_hr: 0.0,
                         snow_mm_hr: 0.0,
                         draft_m_s: 0.0,
+                        smog_ppm: 0.0,
                     },
                     ground: GroundState {
                         elevation_m,
@@ -375,6 +376,8 @@ impl FineRegion {
                         lava_kg: 0.0,
                         flood_depth_m: 0.0,
                         flood_silt_bonus_0_1: 0.0,
+                        soil_acidity_0_1: 0.0,
+                        toxic_fallout_0_1: 0.0,
                         water_vel_x_m_s: 0.0,
                         water_vel_y_m_s: init_vy,
                         discharge_m3_s: init_q,
@@ -773,6 +776,9 @@ impl FineRegion {
             weather_rng,
         );
         flux.boundary_energy_j += geo_j;
+
+        // 4d. Atmospheric smog buildup/washout, soil acidification, and toxic fallout decay.
+        step_smog_and_fallout(&mut self.patches, n, dt_s);
 
         // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);

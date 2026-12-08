@@ -11,7 +11,10 @@ pub mod waves;
 pub use atmosphere::{AtmosphereScratch, ClimateAnomalyState, SynopticAtmosphere, step_atmosphere_dynamics};
 pub use condition::{ConditionOutcome, ReactionTerms, pair_exchange_j, surface_conductance_w_k, update_part_condition};
 pub use fire::{FireOutcome, ignition_temp_k, step_part_fire, step_reduction};
-pub use hazards::{LAVA_MAT_ID, step_volcanic_lava_and_floods, trigger_volcanic_eruption};
+pub use hazards::{
+    LAVA_MAT_ID, apply_canopy_smog_scrub, lay_toxic_fallout, step_smog_and_fallout,
+    step_volcanic_lava_and_floods, trigger_volcanic_eruption,
+};
 pub use hydrology::{
     HydrologyBoundaryFlux, HydrologyScratch, SURFACE_ICE_FREEZE_K, SURFACE_ICE_THAW_K,
     step_mace_hydrology, step_surface_ice,

@@ -190,6 +190,127 @@ pub fn step_volcanic_lava_and_floods(
     geothermal_j
 }
 
+/// Deposit a radial disc of lingering toxic fallout/ash contamination over patches around `(cx, cy)`.
+pub fn lay_toxic_fallout(
+    patches: &mut [WorldPatch],
+    size: usize,
+    cx: usize,
+    cy: usize,
+    radius_cells: f32,
+    strength_0_1: f32,
+) {
+    let total = size * size;
+    if patches.len() != total || radius_cells <= 0.0 || strength_0_1 <= 0.0 {
+        return;
+    }
+    let s = strength_0_1.clamp(0.0, 1.0);
+    let r = radius_cells.ceil() as isize;
+    let r2 = radius_cells * radius_cells;
+    for dy in -r..=r {
+        let ny = cy as isize + dy;
+        if ny < 0 || ny >= size as isize {
+            continue;
+        }
+        for dx in -r..=r {
+            let nx = cx as isize + dx;
+            if nx < 0 || nx >= size as isize {
+                continue;
+            }
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 > r2 {
+                continue;
+            }
+            let falloff = 1.0 - 0.65 * (d2.sqrt() / radius_cells.max(1e-3));
+            let idx = (ny as usize) * size + (nx as usize);
+            patches[idx].ground.toxic_fallout_0_1 =
+                (patches[idx].ground.toxic_fallout_0_1 + s * falloff).clamp(0.0, 1.0);
+            patches[idx].sync();
+        }
+    }
+}
+
+/// Woodland canopy absorption: dense woody flora biomass actively scrubs airborne smog particulates
+/// (adapted physically from `thehumanbox/civ/land/smog.rs`).
+#[inline]
+pub fn apply_canopy_smog_scrub(patch: &mut WorldPatch, woody_biomass_kg: f64, dt_s: f64) {
+    if patch.air.smog_ppm <= 1e-3 || woody_biomass_kg <= 10.0 || dt_s <= 0.0 {
+        return;
+    }
+    // Up to 70% scrubbing efficiency per 6h in dense mature forest (~1200 kg woody biomass/patch).
+    let canopy_cov = (woody_biomass_kg / (patch.area_m2 * 12.0).max(100.0)).clamp(0.0, 1.0) as f32;
+    let scrub = (0.70 * canopy_cov * (1.0 - (-dt_s / (6.0 * 3600.0)).exp()) as f32).clamp(0.0, 0.75);
+    patch.air.smog_ppm = (patch.air.smog_ppm * (1.0 - scrub)).max(0.0);
+}
+
+/// Evolve atmospheric smog, acid-rain/smog soil acidification, and toxic fallout settling over `dt_s`.
+/// Purely modifies trace pollutant/pH indices without creating or destroying conserved bulk mass.
+pub fn step_smog_and_fallout(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
+    let total = size * size;
+    if dt_s <= 0.0 || patches.len() != total || size == 0 {
+        return;
+    }
+    let dt_hours = (dt_s / 3600.0) as f32;
+    let dt_days = (dt_s / 86_400.0) as f32;
+    let acid_recover = (1.0 - (-dt_days / 90.0).exp()).clamp(0.0, 0.5);
+    let fallout_decay_base = (1.0 - (-dt_days / 110.0).exp()).clamp(0.0, 0.5);
+
+    for p in patches.iter_mut().take(total) {
+        // 1. Smog accumulation from dense combustion smoke (`smoke_kg`) and active volcanic lava degassing.
+        let air_kg = p.air.gas_kg().max(1.0);
+        let smoke_ppm_source = ((p.air.smoke_kg / air_kg) * 1.0e6) as f32;
+        let lava_ppm_source = if p.ground.lava_kg > 10.0 {
+            ((p.ground.lava_kg / 500.0).min(1.0) as f32) * 320.0
+        } else {
+            0.0
+        };
+        let target_source = smoke_ppm_source * 0.8 + lava_ppm_source;
+        if target_source > 1.0 {
+            let build = (1.0 - (-dt_hours / 3.0).exp()).clamp(0.0, 0.8);
+            p.air.smog_ppm = (p.air.smog_ppm + target_source * build).min(2000.0);
+        }
+
+        // 2. Wind dispersion and wet precipitation washout (acid rain transfers smog acidity to topsoil!).
+        if p.air.smog_ppm > 1e-4 {
+            let wind = p.air.wind_speed_m_s();
+            let precip = p.air.rain_mm_hr + p.air.snow_mm_hr;
+            let disp_rate = (0.04 + 0.06 * wind) * dt_hours;
+            let wash_rate = (0.18 * precip) * dt_hours;
+            let total_clear = (1.0 - (-(disp_rate + wash_rate)).exp()).clamp(0.0, 0.95);
+            let washed_ppm = if disp_rate + wash_rate > 1e-6 {
+                p.air.smog_ppm * total_clear * (wash_rate / (disp_rate + wash_rate))
+            } else {
+                0.0
+            };
+            // Heavy dry smog (> 50 ppm) or wet acid-rain washout acidifies topsoil.
+            let dry_acid = ((p.air.smog_ppm - 50.0).max(0.0) / 1000.0) * 0.012 * dt_days;
+            let wet_acid = (washed_ppm / 400.0) * 0.08;
+            if dry_acid + wet_acid > 0.0 {
+                p.ground.soil_acidity_0_1 = (p.ground.soil_acidity_0_1 + dry_acid + wet_acid).clamp(0.0, 1.0);
+            }
+            p.air.smog_ppm = (p.air.smog_ppm * (1.0 - total_clear)).max(0.0);
+            if p.air.smog_ppm < 1e-3 {
+                p.air.smog_ppm = 0.0;
+            }
+        } else if p.ground.soil_acidity_0_1 > 0.0 {
+            // Natural mineral weathering & carbonate buffering slowly neutralize acid soil.
+            p.ground.soil_acidity_0_1 = (p.ground.soil_acidity_0_1 * (1.0 - acid_recover)).max(0.0);
+            if p.ground.soil_acidity_0_1 < 1e-4 {
+                p.ground.soil_acidity_0_1 = 0.0;
+            }
+        }
+
+        // 3. Toxic fallout settling & weathering decay (faster with rain runoff).
+        if p.ground.toxic_fallout_0_1 > 0.0 {
+            let rain_boost = 1.0 + 0.4 * p.air.rain_mm_hr.min(3.0);
+            let decay = (fallout_decay_base * rain_boost).clamp(0.0, 0.65);
+            p.ground.toxic_fallout_0_1 = (p.ground.toxic_fallout_0_1 * (1.0 - decay)).max(0.0);
+            if p.ground.toxic_fallout_0_1 < 1e-4 {
+                p.ground.toxic_fallout_0_1 = 0.0;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +407,63 @@ mod tests {
             fert_before
         );
         assert!((r.total_mass_kg() - mass_before).abs() < 1e-9, "zero fake mass created");
+    }
+
+    #[test]
+    fn smog_acidifies_soil_canopy_scrubs_it_and_fallout_decays() {
+        let mut rng = SplitMix64::new(88);
+        let mut r = FineRegion::generate(8, 10.0, ClimatePreset::CoolTemperate, 1.0, &mut rng);
+        let n = r.size as usize;
+        let bare = 2 * n + 2;
+        let wooded = 2 * n + 5;
+
+        r.patches[bare].ground.soil_organic_kg = r.patches[bare].area_m2 * 4.0;
+        r.patches[bare].sync();
+        let fert_clean = r.patches[bare].ground.soil_fertility_0_1;
+
+        // Dense industrial smoke + rain washout -> smog buildup & soil acidification.
+        r.patches[bare].air.smoke_kg = 4.0;
+        r.patches[wooded].air.smoke_kg = 4.0;
+        r.patches[bare].air.rain_mm_hr = 1.5;
+        r.patches[wooded].air.rain_mm_hr = 0.0;
+        for _ in 0..8 {
+            step_smog_and_fallout(&mut r.patches, n, 3600.0);
+            apply_canopy_smog_scrub(&mut r.patches[wooded], 1500.0, 3600.0);
+        }
+        r.patches[bare].sync();
+        assert!(
+            r.patches[bare].ground.soil_acidity_0_1 > 0.05,
+            "acid rain from dense smoke must acidify soil ({})",
+            r.patches[bare].ground.soil_acidity_0_1
+        );
+        assert!(
+            r.patches[bare].ground.soil_fertility_0_1 < fert_clean,
+            "soil acidification must reduce effective fertility"
+        );
+        // Compare bare vs wooded under identical dry smoke load.
+        r.patches[bare].air.rain_mm_hr = 0.0;
+        r.patches[bare].air.smog_ppm = 200.0;
+        r.patches[wooded].air.smog_ppm = 200.0;
+        apply_canopy_smog_scrub(&mut r.patches[wooded], 1500.0, 3600.0);
+        assert!(
+            r.patches[wooded].air.smog_ppm < r.patches[bare].air.smog_ppm * 0.92,
+            "woodland canopy must scrub airborne smog"
+        );
+
+        // Toxic fallout disc suppresses fertility and decays over seasons.
+        let f_idx = 5 * n + 5;
+        r.patches[f_idx].ground.soil_organic_kg = r.patches[f_idx].area_m2 * 4.0;
+        r.patches[f_idx].sync();
+        let fert_pre_fallout = r.patches[f_idx].ground.soil_fertility_0_1;
+        lay_toxic_fallout(&mut r.patches, n, 5, 5, 2.0, 0.9);
+        assert!(r.patches[f_idx].ground.toxic_fallout_0_1 >= 0.89);
+        assert!(r.patches[f_idx].ground.soil_fertility_0_1 < fert_pre_fallout * 0.35);
+        for _ in 0..240 {
+            step_smog_and_fallout(&mut r.patches, n, 86_400.0);
+        }
+        assert!(
+            r.patches[f_idx].ground.toxic_fallout_0_1 < 0.15,
+            "toxic fallout must weather away over multi-season timescales"
+        );
     }
 }

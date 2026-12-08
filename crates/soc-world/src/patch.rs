@@ -67,6 +67,9 @@ pub struct AirState {
     /// Vertical convective/chimney/bellows updraft velocity (m/s).
     #[serde(default)]
     pub draft_m_s: f32,
+    /// Suspended industrial/combustion/volcanic smog particulate load (ppm, `>= 0`).
+    #[serde(default)]
+    pub smog_ppm: f32,
 }
 
 impl AirState {
@@ -95,6 +98,8 @@ impl AirState {
             && self.snow_mm_hr >= 0.0
             && self.draft_m_s.is_finite()
             && self.draft_m_s >= 0.0
+            && self.smog_ppm.is_finite()
+            && self.smog_ppm >= 0.0
     }
 
     pub fn wind_speed_m_s(&self) -> f32 {
@@ -135,6 +140,7 @@ impl AirState {
         hasher.write_f32(self.rain_mm_hr);
         hasher.write_f32(self.snow_mm_hr);
         hasher.write_f32(self.draft_m_s);
+        hasher.write_f32(self.smog_ppm);
     }
 }
 
@@ -187,6 +193,12 @@ pub struct GroundState {
     /// Mineral alluvial silt bioavailability bonus `[0..1]` deposited by receding floodwaters.
     #[serde(default)]
     pub flood_silt_bonus_0_1: f32,
+    /// Soil acidification `[0..1]` from sustained smog/acid-rain deposition (reduces effective fertility).
+    #[serde(default)]
+    pub soil_acidity_0_1: f32,
+    /// Lingering toxic fallout/ash contamination `[0..1]` that degrades soil fertility and harms organisms.
+    #[serde(default)]
+    pub toxic_fallout_0_1: f32,
     #[serde(default)]
     pub water_vel_x_m_s: f32,
     #[serde(default)]
@@ -247,6 +259,10 @@ impl GroundState {
             && self.flood_depth_m >= 0.0
             && self.flood_silt_bonus_0_1.is_finite()
             && (0.0..=1.0).contains(&self.flood_silt_bonus_0_1)
+            && self.soil_acidity_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.soil_acidity_0_1)
+            && self.toxic_fallout_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.toxic_fallout_0_1)
             && self.water_microbes.is_valid()
             && (1..=200).contains(&self.bedrock_mat_id)
             && (1..=200).contains(&self.surface_mat_id)
@@ -418,6 +434,8 @@ impl GroundState {
         hasher.write_f64(self.lava_kg);
         hasher.write_f32(self.flood_depth_m);
         hasher.write_f32(self.flood_silt_bonus_0_1);
+        hasher.write_f32(self.soil_acidity_0_1);
+        hasher.write_f32(self.toxic_fallout_0_1);
         hasher.write_f64(self.aquifer_water_kg);
         hasher.write_f64(self.soil_water_kg);
         hasher.write_f64(self.soil_organic_kg);
@@ -511,10 +529,12 @@ impl WorldPatch {
         self.air.humidity_0_1 = (self.air.water_vapor_kg / sat).clamp(0.0, 1.0) as f32;
         self.ground.soil_moisture_0_1 =
             (self.ground.soil_water_kg / (self.area_m2 * SOIL_WATER_CAPACITY_KG_M2)).clamp(0.0, 1.0) as f32;
-        self.ground.soil_fertility_0_1 =
-            (self.ground.soil_organic_kg / (self.area_m2 * FERTILE_ORGANIC_KG_M2)
-                + 0.25 * f64::from(self.ground.flood_silt_bonus_0_1))
-                .clamp(0.0, 1.0) as f32;
+        let raw_fert = (self.ground.soil_organic_kg / (self.area_m2 * FERTILE_ORGANIC_KG_M2)
+            + 0.25 * f64::from(self.ground.flood_silt_bonus_0_1))
+        .clamp(0.0, 1.0);
+        let env_penalty = (1.0 - 0.50 * f64::from(self.ground.soil_acidity_0_1))
+            * (1.0 - 0.85 * f64::from(self.ground.toxic_fallout_0_1));
+        self.ground.soil_fertility_0_1 = (raw_fert * env_penalty).clamp(0.0, 1.0) as f32;
     }
 
     pub fn add_heat(&mut self, q_j: f64) {

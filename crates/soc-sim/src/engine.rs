@@ -1913,6 +1913,21 @@ impl Simulation {
                 h.sync_anatomy_scalars();
             }
 
+            // Atmospheric smog & toxic fallout respiratory/systemic harm.
+            {
+                let smog_ppm = self.region.patches[pi].air.smog_ppm;
+                let fallout = self.region.patches[pi].ground.toxic_fallout_0_1;
+                if smog_ppm > 80.0 || fallout > 0.05 {
+                    let smog_dose = ((smog_ppm - 80.0).max(0.0) / 400.0).min(1.5) * 0.025 * dt_days;
+                    let fallout_dose = fallout * 0.06 * dt_days;
+                    let h = &mut self.humans[idx];
+                    h.anatomy.torso_organs.organ_function_0_1 =
+                        (h.anatomy.torso_organs.organ_function_0_1 - smog_dose - fallout_dose).max(0.0);
+                    h.fatigue_0_1 = (h.fatigue_0_1 + (smog_dose + fallout_dose) * 0.8).min(1.0);
+                    h.sync_anatomy_scalars();
+                }
+            }
+
             // --- Nursing and pregnancy ---
             self.nurse_and_gestate(idx, dt_s, table);
 
@@ -2938,6 +2953,16 @@ impl Simulation {
                 table,
                 &mut self.mass_ledger,
             );
+            // Woodland canopy smog scrubbing: woody flora biomass absorbs airborne smog particulates.
+            if self.region.patches.iter().any(|p| p.air.smog_ppm > 1.0) {
+                for plant in &self.ecology.plants {
+                    if plant.body_kg <= 5.0 {
+                        continue;
+                    }
+                    let pi = self.region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
+                    soc_world::apply_canopy_smog_scrub(&mut self.region.patches[pi], plant.body_kg, macro_dt);
+                }
+            }
             self.energy_ledger.add_boundary_j(boundary_energy_j);
             let births_before = self.births_cum;
             self.reproduction((macro_dt / 86_400.0) as f32, table);
