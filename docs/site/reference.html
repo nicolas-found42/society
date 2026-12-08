@@ -43,6 +43,7 @@
         <li><a href="#ref-cli-fork-replay">fork-replay</a></li>
         <li><a href="#ref-cli-benchmark">benchmark</a></li>
         <li><a href="#ref-cli-validate-materials">validate-materials</a></li>
+        <li><a href="#ref-cli-query-evidence">query-evidence</a></li>
         <li><a href="#ref-viewer-cli">twelve-humans-viewer</a></li>
       </ul>
       <h4>Configuration</h4>
@@ -160,6 +161,14 @@
           <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
         </div>
         <p>Validates all 200 rows of <code>docs/plan/materials_basis_v1.csv</code> against physical bounds and prints raw/made/fold-in counts.</p>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-query-evidence">
+        <div class="ref-entry-header">
+          <h3>twelve-humans-cli query-evidence</h3>
+          <a class="ref-concept-link" href="learn.html#learn-observer">Concept: Model-View &amp; Observation</a>
+        </div>
+        <p>Queries persisted structured JSONL evidence by operation ID (<code>--op-id</code>), UTC time range (<code>--since</code> / <code>--until</code>), event prefix (<code>--event</code>), severity (<code>--level</code>), component (<code>--component</code>), environment (<code>--env</code>), and result cap (<code>--limit</code>). Emits machine-readable JSON with explicit <code>search_metadata</code> distinguishing empty matches (<code>ok</code>) from unavailable sources (<code>unavailable</code>).</p>
       </article>
 
       <article class="ref-entry" id="ref-viewer-cli">
