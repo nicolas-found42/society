@@ -530,16 +530,25 @@ impl FineRegion {
         self.solar_mean_w_m2 += (solar_abs - self.solar_mean_w_m2) * (1.0 - (-dt_s / (3.0 * 86_400.0)).exp());
         let solar_mean = self.solar_mean_w_m2;
 
-        // 1. Advance synoptic baroclinic atmosphere (replaces scalar storm random walk!).
+        // 1. Advance synoptic baroclinic atmosphere and climate anomalies (droughts & heat waves).
         self.synoptic.step(&self.planet, sky.season_factor, dt_s, weather_rng);
         // Advected frontal rainfall rate during deep synoptic baroclinic troughs
         // (temperate Earth mean ~750–950 mm/yr: light-to-moderate fronts 0.2–2.2 mm/hr, ~15% duty).
-        let frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -1150.0 {
+        let raw_frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -1150.0 {
             f64::from((-self.synoptic.pressure_anomaly_pa - 1150.0) / 500.0 * 0.35 * self.synoptic.moisture_flux_factor * rain_scale)
                 .clamp(0.0, 2.2)
         } else {
             0.0
         };
+        self.synoptic
+            .anomalies
+            .step(sky.season_factor, raw_frontal_mm_hr, rain_scale, dt_s, weather_rng);
+        let drought_inten = f64::from(self.synoptic.anomalies.drought_intensity_0_1);
+        let heat_inten = f64::from(self.synoptic.anomalies.heat_wave_intensity_0_1);
+        let frontal_mm_hr = raw_frontal_mm_hr * (1.0 - 0.85 * drought_inten);
+        let seasonal_target_k = seasonal_target_k + 8.5 * heat_inten + 2.5 * drought_inten;
+        let anomaly_evap_mult = 1.0 + 1.15 * drought_inten + 1.55 * heat_inten;
+        let anomaly_hum_mult = (1.0 - 0.45 * drought_inten - 0.22 * heat_inten).clamp(0.25, 1.0);
 
         #[inline(always)]
         fn fast_exp_neg(x: f64) -> f64 {
@@ -629,9 +638,9 @@ impl FineRegion {
                     p.ground.standing_water_kg += cond - dew_soak;
                     p.heat_j += cond * latent_v;
                 } else {
-                    // Solar + wind-driven evapotranspiration from surface & soil into air column
+                    // Solar + wind + drought/heat-wave driven evapotranspiration from surface & soil into air column
                     // (conserving exact H2O mass and latent heat L_v!).
-                    let wind_evap_boost = 1.0 + 0.35 * f64::from(p.air.wind_speed_m_s());
+                    let wind_evap_boost = (1.0 + 0.35 * f64::from(p.air.wind_speed_m_s())) * anomaly_evap_mult;
                     let pot = (sat - p.air.water_vapor_kg) * (infil_exp * wind_evap_boost).min(0.95);
                     let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.25 * p.ground.soil_water_kg;
                     let evap = pot.min(avail).min(0.05 * p.heat_j / latent_v).max(0.0);
@@ -666,7 +675,7 @@ impl FineRegion {
                 // Incoming open-atmosphere air is bounded below local saturation (<= 92% RH at t_now)
                 // so lateral boundary relaxation never acts as an infinite nighttime dew pump!
                 let sat_local = p.air.saturation_vapor_kg(t_now);
-                let vapor_target = (f64::from(base_hum) * p.air.saturation_vapor_kg(t_now.min(t_sky)))
+                let vapor_target = (f64::from(base_hum) * anomaly_hum_mult * p.air.saturation_vapor_kg(t_now.min(t_sky)))
                     .min(sat_local * 0.92);
                 let tau_v = 43_200.0 / (1.0 + wind * 0.5);
                 let d_vap = ((vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v)))
@@ -716,16 +725,35 @@ impl FineRegion {
         );
 
         // 4. Dynamic `MaCE` shallow-water & Darcy groundwater hydrology (zero `river_next`, real damming & canals!).
-        let hflux = step_mace_hydrology(
-            &mut self.patches,
-            n,
-            self.patch_size_m,
-            f64::from(self.planet.gravity_m_s2),
-            &self.river_source_kg,
-            seasonal_target_k,
-            dt_s,
-            &mut self.hydro_scratch,
-        );
+        // During severe droughts, headwater inflow equilibrium diminishes proportionally.
+        let hflux = if drought_inten > 0.01 && !self.river_source_kg.is_empty() {
+            let scaled: Vec<(u32, f64)> = self
+                .river_source_kg
+                .iter()
+                .map(|&(idx, eq)| (idx, eq * (1.0 - 0.45 * drought_inten)))
+                .collect();
+            step_mace_hydrology(
+                &mut self.patches,
+                n,
+                self.patch_size_m,
+                f64::from(self.planet.gravity_m_s2),
+                &scaled,
+                seasonal_target_k,
+                dt_s,
+                &mut self.hydro_scratch,
+            )
+        } else {
+            step_mace_hydrology(
+                &mut self.patches,
+                n,
+                self.patch_size_m,
+                f64::from(self.planet.gravity_m_s2),
+                &self.river_source_kg,
+                seasonal_target_k,
+                dt_s,
+                &mut self.hydro_scratch,
+            )
+        };
         flux.water_kg += hflux.water_kg;
         flux.boundary_energy_j += hflux.energy_j;
 
@@ -788,6 +816,7 @@ impl FineRegion {
 
     pub fn is_valid(&self) -> bool {
         self.patches.iter().all(WorldPatch::is_valid)
+            && self.synoptic.anomalies.is_valid()
             && self.cumulative_solar_in_j.is_finite()
             && self.cumulative_radiation_out_j.is_finite()
             && self.cumulative_boundary_j.is_finite()

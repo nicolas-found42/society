@@ -7,7 +7,7 @@ pub mod region;
 pub mod sky;
 pub mod waves;
 
-pub use atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
+pub use atmosphere::{AtmosphereScratch, ClimateAnomalyState, SynopticAtmosphere, step_atmosphere_dynamics};
 pub use condition::{ConditionOutcome, ReactionTerms, pair_exchange_j, surface_conductance_w_k, update_part_condition};
 pub use fire::{FireOutcome, ignition_temp_k, step_part_fire, step_reduction};
 pub use hydrology::{
