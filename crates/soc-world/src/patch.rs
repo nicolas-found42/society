@@ -171,9 +171,11 @@ pub struct GroundState {
     pub loose_matter: Option<Box<MatterSample>>,
     /// Loose raw mineral/organic deposits by archetype ID.
     pub deposits: Vec<(u16, f64)>,
-    /// Stratum 4: surface water, flowing channel water, snowpack, dynamic MaCE velocity & dam obstruction!
+    /// Stratum 4: surface water, flowing channel water, surface ice sheet, snowpack, dynamic MaCE velocity & dam obstruction!
     pub standing_water_kg: f64,
     pub flowing_water_kg: f64,
+    #[serde(default)]
+    pub surface_ice_kg: f64,
     #[serde(default)]
     pub snowpack_kg: f64,
     #[serde(default)]
@@ -209,6 +211,7 @@ impl GroundState {
                 self.bedrock_kg,
                 self.standing_water_kg,
                 self.flowing_water_kg,
+                self.surface_ice_kg,
                 self.snowpack_kg,
                 self.aquifer_water_kg,
                 self.soil_water_kg,
@@ -251,6 +254,18 @@ impl GroundState {
     #[inline]
     pub fn water_depth_m(&self, area_m2: f64) -> f64 {
         self.total_water_kg() / (1000.0 * area_m2.max(1.0))
+    }
+
+    /// Surface ice sheet thickness in meters (`surface_ice_kg / (917 * area_m2)`).
+    #[inline]
+    pub fn surface_ice_thickness_m(&self, area_m2: f64) -> f64 {
+        self.surface_ice_kg / (917.0 * area_m2.max(1.0))
+    }
+
+    /// True when the surface ice sheet is thick enough (`>= 8 cm`) to carry human/fauna foot traffic.
+    #[inline]
+    pub fn is_frozen_passable(&self, area_m2: f64) -> bool {
+        self.surface_ice_thickness_m(area_m2) >= 0.08
     }
 
     /// Hydraulic water-surface elevation (m): `elevation_m + water_depth_m`.
@@ -335,6 +350,7 @@ impl GroundState {
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
         let all_water = self.standing_water_kg
             + self.flowing_water_kg
+            + self.surface_ice_kg
             + self.snowpack_kg
             + self.soil_water_kg
             + self.aquifer_water_kg;
@@ -381,6 +397,7 @@ impl GroundState {
         hasher.write_f32(self.soil_fertility_0_1);
         hasher.write_f64(self.standing_water_kg);
         hasher.write_f64(self.flowing_water_kg);
+        hasher.write_f64(self.surface_ice_kg);
         hasher.write_f64(self.snowpack_kg);
         hasher.write_f64(self.aquifer_water_kg);
         hasher.write_f64(self.soil_water_kg);
@@ -455,6 +472,7 @@ impl WorldPatch {
             + chem::WATER_SPECIFIC_HEAT
                 * (self.ground.standing_water_kg
                     + self.ground.flowing_water_kg
+                    + self.ground.surface_ice_kg
                     + self.ground.snowpack_kg
                     + self.ground.soil_water_kg
                     + self.ground.aquifer_water_kg
@@ -516,10 +534,10 @@ impl WorldPatch {
         self.ground.chemical_energy_j(table)
     }
 
-    /// Net phase latent energy relative to liquid water (J): vapor holds `+L_v`, snowpack holds `-L_f`.
+    /// Net phase latent energy relative to liquid water (J): vapor holds `+L_v`, ice & snowpack hold `-L_f`.
     pub fn latent_energy_j(&self) -> f64 {
         self.air.water_vapor_kg * chem::WATER_LATENT_J_PER_KG
-            - self.ground.snowpack_kg * chem::WATER_FUSION_J_PER_KG
+            - (self.ground.snowpack_kg + self.ground.surface_ice_kg) * chem::WATER_FUSION_J_PER_KG
     }
 
     pub fn stored_energy_j(&self, table: &MaterialTable) -> f64 {

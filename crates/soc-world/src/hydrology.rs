@@ -15,6 +15,12 @@
 use crate::patch::{AQUIFER_CAPACITY_KG_M2, SOIL_WATER_CAPACITY_KG_M2, WorldPatch};
 use soc_matter::chem;
 
+/// Temperature below which shallow/shore surface water freezes into solid surface ice (`-3.0 °C`).
+pub const SURFACE_ICE_FREEZE_K: f64 = 270.15;
+/// Temperature above which surface ice thaws back into liquid water (`+0.5 °C`).
+/// The 3.5 K hysteresis dead-band prevents shoulder-season freeze/thaw flicker.
+pub const SURFACE_ICE_THAW_K: f64 = 273.65;
+
 /// Scratch buffers owned by `FineRegion` so `MaCE` hydrology allocates 0 bytes per step.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HydrologyScratch {
@@ -328,4 +334,160 @@ pub fn step_mace_hydrology(
     }
 
     bflux
+}
+
+/// Freeze shallow/shore surface water below `SURFACE_ICE_FREEZE_K` and thaw surface ice above
+/// `SURFACE_ICE_THAW_K` with a 3.5 K hysteresis dead-band. Deep open water far from land resists
+/// freezing, and all phase transitions conserve exact water mass (`0 µg`) and latent fusion heat
+/// (`0 µJ`).
+pub fn step_surface_ice(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
+    let total = size * size;
+    if dt_s <= 0.0 || patches.len() != total || size == 0 {
+        return;
+    }
+    let rate = (1.0 - (-dt_s / 14_400.0).exp()).clamp(0.0, 0.85);
+    let lf = chem::WATER_FUSION_J_PER_KG;
+
+    // `is_dry_land` depends only on `standing + flowing + surface_ice`, which is strictly invariant
+    // under freezing/thawing, so this single-pass neighbor check is order-independent.
+    let is_dry_land = |p: &WorldPatch| -> bool {
+        let total_surf_kg = p.ground.total_water_kg() + p.ground.surface_ice_kg;
+        total_surf_kg / (1000.0 * p.area_m2.max(1.0)) < 0.05
+    };
+
+    for i in 0..total {
+        let c = patches[i].heat_capacity_j_k();
+        let t = patches[i].heat_j / c;
+        if t < SURFACE_ICE_FREEZE_K {
+            let avail_liquid = patches[i].ground.total_water_kg();
+            if avail_liquid <= 1.0 || patches[i].ground.water_speed_m_s() > 1.2 {
+                continue;
+            }
+            let area = patches[i].area_m2;
+            let depth_m = patches[i].ground.water_depth_m(area);
+            let gx = i % size;
+            let gy = i / size;
+            let near_shore = (gx > 0 && is_dry_land(&patches[i - 1]))
+                || (gx + 1 < size && is_dry_land(&patches[i + 1]))
+                || (gy > 0 && is_dry_land(&patches[i - size]))
+                || (gy + 1 < size && is_dry_land(&patches[i + size]));
+            if depth_m > 1.2 && !near_shore {
+                continue;
+            }
+            let q_deficit = (SURFACE_ICE_FREEZE_K - t) * c;
+            let dm = (avail_liquid * rate).min(q_deficit / lf).max(0.0);
+            if dm > 1e-6 {
+                let from_standing = dm.min(patches[i].ground.standing_water_kg);
+                let from_flowing = (dm - from_standing).min(patches[i].ground.flowing_water_kg);
+                let frozen = from_standing + from_flowing;
+                patches[i].ground.standing_water_kg -= from_standing;
+                patches[i].ground.flowing_water_kg -= from_flowing;
+                patches[i].ground.surface_ice_kg += frozen;
+                patches[i].heat_j += frozen * lf;
+            }
+        } else if t > SURFACE_ICE_THAW_K && patches[i].ground.surface_ice_kg > 0.0 {
+            let q_surplus = (t - SURFACE_ICE_THAW_K) * c;
+            let dm = (patches[i].ground.surface_ice_kg * rate)
+                .min(q_surplus / lf)
+                .min(patches[i].heat_j / lf)
+                .max(0.0);
+            if dm > 1e-6 {
+                patches[i].ground.surface_ice_kg -= dm;
+                patches[i].ground.standing_water_kg += dm;
+                patches[i].heat_j -= dm * lf;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::region::FineRegion;
+    use soc_core::{ClimatePreset, SplitMix64};
+    use soc_matter::MaterialTable;
+
+    fn test_region() -> FineRegion {
+        let mut rng = SplitMix64::new(77);
+        FineRegion::generate(8, 10.0, ClimatePreset::CoolTemperate, 1.0, &mut rng)
+    }
+
+    #[test]
+    fn surface_ice_freezes_shallow_shore_holds_hysteresis_and_thaws_conserving_energy() {
+        let table = MaterialTable::builtin().expect("material table");
+        let mut r = test_region();
+        let n = r.size as usize;
+        // Make a 3x3 deep lake in the center (cells 3..6, 3..6); center (4,4) has no dry neighbors.
+        for gy in 0..n {
+            for gx in 0..n {
+                let idx = gy * n + gx;
+                let in_lake = (3..=5).contains(&gx) && (3..=5).contains(&gy);
+                r.patches[idx].ground.flowing_water_kg = 0.0;
+                r.patches[idx].ground.surface_ice_kg = 0.0;
+                r.patches[idx].ground.standing_water_kg = if in_lake {
+                    if gx == 4 && gy == 4 {
+                        // Deep center: 3.0 m deep, surrounded by water -> stays unfrozen
+                        3.0 * 1000.0 * r.patches[idx].area_m2
+                    } else {
+                        // Shallow shore: 0.5 m deep next to dry land -> freezes
+                        0.5 * 1000.0 * r.patches[idx].area_m2
+                    }
+                } else {
+                    0.0
+                };
+                // Cool every patch to 260 K (-13 °C).
+                let c = r.patches[idx].heat_capacity_j_k();
+                r.patches[idx].heat_j = c * 260.0;
+                r.patches[idx].sync();
+            }
+        }
+
+        let mass_before = r.total_mass_kg();
+        let energy_before = r.stored_energy_j(table);
+
+        for _ in 0..12 {
+            step_surface_ice(&mut r.patches, n, 3600.0);
+        }
+        let shore_idx = 3 * n + 3;
+        let deep_idx = 4 * n + 4;
+        assert!(
+            r.patches[shore_idx].ground.surface_ice_kg > 100.0,
+            "shallow shore water must freeze below 270.15 K"
+        );
+        assert!(
+            r.patches[shore_idx].ground.is_frozen_passable(r.patches[shore_idx].area_m2),
+            "sustained sub-zero cold should form load-bearing ice (>= 8 cm)"
+        );
+        assert_eq!(
+            r.patches[deep_idx].ground.surface_ice_kg, 0.0,
+            "deep open water with no dry shore must remain liquid"
+        );
+        assert!((r.total_mass_kg() - mass_before).abs() < 1e-6);
+        assert!((r.stored_energy_j(table) - energy_before).abs() < 1e-3);
+
+        // Place shore patch inside the hysteresis dead-band (272.0 K): ice must neither freeze nor thaw!
+        let ice_frozen = r.patches[shore_idx].ground.surface_ice_kg;
+        let c_shore = r.patches[shore_idx].heat_capacity_j_k();
+        r.patches[shore_idx].heat_j = c_shore * 272.0;
+        step_surface_ice(&mut r.patches, n, 3600.0);
+        assert_eq!(
+            r.patches[shore_idx].ground.surface_ice_kg, ice_frozen,
+            "hysteresis dead-band [270.15 K, 273.65 K] must hold ice steady"
+        );
+
+        // Warm shore patch to 285 K: ice must melt back to standing water conserving energy!
+        let mass_warm = r.total_mass_kg();
+        let c_shore = r.patches[shore_idx].heat_capacity_j_k();
+        r.patches[shore_idx].heat_j = c_shore * 285.0;
+        let energy_warm = r.stored_energy_j(table);
+        for _ in 0..24 {
+            step_surface_ice(&mut r.patches, n, 3600.0);
+        }
+        assert!(
+            r.patches[shore_idx].ground.surface_ice_kg < ice_frozen * 0.1,
+            "warm temperature above 273.65 K must melt surface ice"
+        );
+        assert!((r.total_mass_kg() - mass_warm).abs() < 1e-6);
+        assert!((r.stored_energy_j(table) - energy_warm).abs() < 1e-3);
+    }
 }

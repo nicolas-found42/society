@@ -1,5 +1,5 @@
 use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
-use crate::hydrology::{HydrologyScratch, step_mace_hydrology};
+use crate::hydrology::{HydrologyScratch, step_mace_hydrology, step_surface_ice};
 use crate::patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
     GROUND_HEAT_CAPACITY_J_K_M2, GroundState, SOIL_WATER_CAPACITY_KG_M2, WorldPatch,
@@ -369,6 +369,7 @@ impl FineRegion {
                         deposits: Vec::new(),
                         standing_water_kg,
                         flowing_water_kg,
+                        surface_ice_kg: 0.0,
                         snowpack_kg: 0.0,
                         water_vel_x_m_s: 0.0,
                         water_vel_y_m_s: init_vy,
@@ -727,6 +728,9 @@ impl FineRegion {
         );
         flux.water_kg += hflux.water_kg;
         flux.boundary_energy_j += hflux.energy_j;
+
+        // 4b. Surface water freeze/thaw with hysteresis (shallow/shore water freezes below -3 °C, thaws above +0.5 °C).
+        step_surface_ice(&mut self.patches, n, dt_s);
 
         // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);

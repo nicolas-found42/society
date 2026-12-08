@@ -10,7 +10,10 @@ pub mod waves;
 pub use atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
 pub use condition::{ConditionOutcome, ReactionTerms, pair_exchange_j, surface_conductance_w_k, update_part_condition};
 pub use fire::{FireOutcome, ignition_temp_k, step_part_fire, step_reduction};
-pub use hydrology::{HydrologyBoundaryFlux, HydrologyScratch, step_mace_hydrology};
+pub use hydrology::{
+    HydrologyBoundaryFlux, HydrologyScratch, SURFACE_ICE_FREEZE_K, SURFACE_ICE_THAW_K,
+    step_mace_hydrology, step_surface_ice,
+};
 pub use patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, Decomposition, FERTILE_ORGANIC_KG_M2,
     GROUND_HEAT_CAPACITY_J_K_M2, GroundState, SOIL_WATER_CAPACITY_KG_M2, WorldPatch,

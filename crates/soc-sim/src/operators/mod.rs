@@ -170,7 +170,13 @@ pub(crate) fn walk_heading(
     table: &MaterialTable,
 ) -> f64 {
     let pos = sim.humans[idx].pos;
-    let speed_scale = f64::from(sim.humans[idx].anatomy.locomotion_speed_scale());
+    let cur_pi = patch_index(sim, pos);
+    let cur_patch = &sim.region.patches[cur_pi];
+    let wading = cur_patch.ground.water_depth_m(cur_patch.area_m2) > 0.35
+        && !cur_patch.ground.is_frozen_passable(cur_patch.area_m2);
+    let terrain_speed_mult = if wading { 0.55 } else { 1.0 };
+    let terrain_energy_mult = if wading { 1.45 } else { 1.0 };
+    let speed_scale = f64::from(sim.humans[idx].anatomy.locomotion_speed_scale()) * terrain_speed_mult;
     let mut want = WALK_M_S * speed_scale * f64::from(speed_frac.clamp(0.05, 1.0)) * max_s.max(0.0);
     if let Some(stop_m) = target_stop_m {
         want = want.min(stop_m.max(0.0));
@@ -179,7 +185,7 @@ pub(crate) fn walk_heading(
         return 0.0;
     }
     let load = sim.humans[idx].total_kg() + carried_kg(sim, sim.humans[idx].id);
-    let need = WALK_J_PER_KG_M * load * want;
+    let need = WALK_J_PER_KG_M * terrain_energy_mult * load * want;
     let got = exert_into_patch(sim, idx, need, table);
     let step = if need > 0.0 { want * (got / need).clamp(0.0, 1.0) } else { 0.0 };
     let dx = f64::from(dir_rad.cos()) * step;
