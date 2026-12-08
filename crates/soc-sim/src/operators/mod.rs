@@ -13,7 +13,6 @@ pub mod survival;
 use crate::body;
 use crate::engine::{REACH_M, Simulation};
 use soc_core::{AgentId, WorldPos};
-use soc_biology::SpeciesCatalog;
 use soc_matter::{MaterialTable, chem};
 use soc_mind::{ActionOp, IntendedAction, ObsVec, OutcomeVec};
 use soc_objects::{AssemblyInstance, PartGeometry, PartSlice, PhysicalPart};
@@ -68,7 +67,6 @@ pub fn execute_operator(
     ctx: OperatorContext,
     obs_a: &ObsVec,
     table: &MaterialTable,
-    catalog: &SpeciesCatalog,
 ) -> OutcomeVec {
     let mut outcome = OutcomeVec::default();
     if !sim.humans[ctx.idx].alive {
@@ -82,7 +80,7 @@ pub fn execute_operator(
         | ActionOp::SeekComfort
         | ActionOp::SeekCompany
         | ActionOp::PlantSeed
-        | ActionOp::TendAnimal => survival::execute(sim, op, ctx, table, catalog, &mut outcome),
+        | ActionOp::TendAnimal => survival::execute(sim, op, ctx, table, &mut outcome),
         ActionOp::ApplyImpulse
         | ActionOp::ApplySustainedForce
         | ActionOp::TransferMatter
@@ -111,7 +109,7 @@ pub fn execute_operator(
                     }
                     let mut c = sub;
                     c.agent_pos = sim.humans[ctx.idx].pos;
-                    let o = execute_operator(sim, step_op, c, obs_a, table, catalog);
+                    let o = execute_operator(sim, step_op, c, obs_a, table);
                     sim.sync_held_positions(c.agent_id);
                     sim.prune_empty_assemblies();
                     outcome.sharpness_gain += o.sharpness_gain;
@@ -242,7 +240,8 @@ pub(crate) fn walk_toward(sim: &mut Simulation, idx: usize, target: WorldPos, wo
     if dist < 1e-3 {
         return 0.0;
     }
-    let want = (WALK_M_S * max_s.max(0.0)).min(dist);
+    let speed_scale = f64::from(sim.humans[idx].anatomy.locomotion_speed_scale());
+    let want = (WALK_M_S * speed_scale * max_s.max(0.0)).min(dist);
     let load = sim.humans[idx].total_kg() + carried_kg(sim, sim.humans[idx].id);
     let need = WALK_J_PER_KG_M * load * want;
     let got = exert_into_patch(sim, idx, need, table);
@@ -350,7 +349,7 @@ pub(crate) fn pick_up(sim: &mut Simulation, idx: usize, ai: usize) -> bool {
     let h = &sim.humans[idx];
     let (pos, aid) = (h.pos, h.id);
     let a = &sim.assemblies[ai];
-    if a.holder.is_some() || a.pos.distance_2d_m(pos) > REACH_M || !can_carry(sim, idx, a.total_mass_kg()) {
+    if a.is_carried_or_worn() || a.pos.distance_2d_m(pos) > REACH_M || !can_carry(sim, idx, a.total_mass_kg()) {
         return false;
     }
     sim.set_holder(ai, Some(aid));

@@ -2,6 +2,7 @@ pub mod chem;
 pub mod condition_rates;
 pub mod elements;
 pub mod gibbs;
+pub mod microbes;
 pub mod mix;
 pub mod rules;
 pub mod table;
@@ -13,6 +14,7 @@ pub use elements::{
     archetype_elem_fracs, archetype_elem_sparse, archetype_sample, chemical_energy_from_elements,
 };
 pub use gibbs::{GasExchange, ReactionKind};
+pub use microbes::{MicrobeGenome, MicrobePopulation, MicrobeStepOutcome, TransmissionVector};
 pub use mix::{MaterialMix, MaterialProps};
 pub use rules::{
     battery_voltage_v, describe_material_props, effective_electrical_cond, is_diode_junction,

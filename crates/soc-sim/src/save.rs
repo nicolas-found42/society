@@ -7,9 +7,9 @@ use soc_core::observability::{EventLevel, OpContext, build_version, events, reco
 use soc_core::{RunMode, SimulationConstants};
 use thiserror::Error;
 
-/// Version 4: Phase 2 24-element matter basis, 6-strata MaCE world, 3D flood-fill cavities,
-/// Port-Hamiltonian/MNA physics, and embodied operators. Rejects earlier save versions cleanly.
-pub const SAVE_SCHEMA_VERSION: u32 = 4;
+/// Version 5: Phase 3 continuous flora/fauna/microbe genomes, unified water/food/host microbes,
+/// 8-compartment functional human anatomy, and wearable `SkinZone` garments.
+pub const SAVE_SCHEMA_VERSION: u32 = 5;
 pub const ENGINE_BUILD_TAG: &str = "society-0.1.0";
 
 fn hex_hash(h: &[u8; 32]) -> String {

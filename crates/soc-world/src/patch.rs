@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use soc_core::{CanonicalHasher, Inventory, PatchId};
 use soc_matter::{
     FRACS_CARBON, FRACS_CO2, FRACS_N2, FRACS_O2, FRACS_WATER, MaterialTable, MatterSample,
-    archetype_elem_sparse, chem,
+    MicrobePopulation, archetype_elem_sparse, chem,
 };
 
 /// Heat capacity of the ground layer and air column per square meter (J/K/m^2).
@@ -185,8 +185,9 @@ pub struct GroundState {
     /// Effective hydraulic barrier height (m) of solid structures/dams built on this patch.
     #[serde(default)]
     pub obstruction_m: f32,
-    /// Water foulness [0..1] (replaced by waterborne MicrobePopulation in Phase 3).
-    pub water_foulness_0_1: f32,
+    /// Authoritative waterborne continuous-genome microbial colony (replaces linear `water_foulness_0_1`!).
+    #[serde(default)]
+    pub water_microbes: MicrobePopulation,
 }
 
 const fn default_bedrock_id() -> u16 {
@@ -229,8 +230,7 @@ impl GroundState {
             && self.obstruction_m >= 0.0
             && self.permeability_m_s.is_finite()
             && self.permeability_m_s >= 0.0
-            && self.water_foulness_0_1.is_finite()
-            && (0.0..=1.0).contains(&self.water_foulness_0_1)
+            && self.water_microbes.is_valid()
             && (1..=200).contains(&self.bedrock_mat_id)
             && (1..=200).contains(&self.surface_mat_id)
             && (1..=200).contains(&self.subsoil_mat_id)
@@ -391,7 +391,7 @@ impl GroundState {
         hasher.write_f32(self.discharge_m3_s);
         hasher.write_f32(self.obstruction_m);
         hasher.write_f32(self.permeability_m_s);
-        hasher.write_f32(self.water_foulness_0_1);
+        self.water_microbes.hash_into(hasher);
         hasher.write_u16(self.surface_mat_id);
         hasher.write_f64(self.surface_kg);
         hasher.write_u16(self.subsoil_mat_id);

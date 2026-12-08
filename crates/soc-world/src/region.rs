@@ -12,7 +12,10 @@ use soc_core::{
     CanonicalHasher, ClimatePreset, ComputeBackend, CpuSimdBackend, Inventory, MassLedger, PatchId,
     PlanetPhysicsConfig, ScenarioConfig, SeedStreams, SplitMix64, StreamDomain,
 };
-use soc_matter::{FRACS_CARBON, FRACS_CO2, FRACS_O2, FRACS_WATER, MaterialTable, chem};
+use soc_matter::{
+    FRACS_CARBON, FRACS_CO2, FRACS_O2, FRACS_WATER, MaterialTable, MicrobeGenome,
+    MicrobePopulation, chem,
+};
 
 /// Coarse planetary cell (`64 x 32` covering the whole planet).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -293,11 +296,15 @@ impl FineRegion {
                     * AQUIFER_CAPACITY_KG_M2
                     * f64::from(if dist_river < 5.0 { 0.72 } else { (base_hum * 0.55).clamp(0.1, 0.7) })
                     * f64::from(rain_scale).clamp(0.3, 1.4);
-                let water_foulness_0_1 = if is_river {
+                let wm_load = if is_river {
                     rng.range_f32(0.02, 0.12)
                 } else {
-                    rng.range_f32(0.35, 0.75)
+                    rng.range_f32(0.30, 0.68)
                 };
+                let water_microbes = MicrobePopulation::new(
+                    MicrobeGenome::random_waterborne(rng, config.ecology.pathogen_virulence),
+                    wm_load,
+                );
 
                 let soil_moisture = if dist_river < 4.0 {
                     (0.75 * rain_scale).clamp(0.15, 0.98)
@@ -361,7 +368,7 @@ impl FineRegion {
                         water_vel_y_m_s: init_vy,
                         discharge_m3_s: init_q,
                         obstruction_m: 0.0,
-                        water_foulness_0_1,
+                        water_microbes,
                     },
                     sunlight_w_m2: 0.0,
                     night_light_0_1: 0.0,
@@ -539,7 +546,7 @@ impl FineRegion {
         }
 
         let infil_exp = 1.0 - (-dt_s / 21_600.0).exp();
-        let foul_alpha = (1.0 - (-dt_s / (10.0 * 86_400.0)).exp()) as f32;
+        let dt_days_f32 = (dt_s / 86_400.0) as f32;
         let sun_w_m2 = sky.solar_irradiance_w_m2;
         let night_l = sky.night_light_0_1;
         let tide_m = sky.tide_level_m;
@@ -653,9 +660,12 @@ impl FineRegion {
                 cf.water_kg += d_vap;
                 cf.boundary_energy_j += q_vap + d_vap * latent_v;
 
-                // 2f. Water quality (replaced by waterborne MicrobePopulation in Phase 3).
-                let target_foul = if p.ground.water_speed_m_s() > 0.08 { 0.05 } else { 0.6 };
-                p.ground.water_foulness_0_1 += foul_alpha * (target_foul - p.ground.water_foulness_0_1);
+                // 2f. Real waterborne microbial dynamics (temp, flow flushing, dissolved organics, UV, salinity).
+                if p.ground.standing_water_kg + p.ground.flowing_water_kg > 1.0 {
+                    let speed = p.ground.water_speed_m_s();
+                    let nut = p.ground.soil_fertility_0_1;
+                    p.ground.water_microbes.step_water(p.air.temp_k, speed, nut, 0.0, sun_w_m2, dt_days_f32);
+                }
                 p.heat_j = p.heat_j.max(0.0);
             }
             cf

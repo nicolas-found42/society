@@ -8,6 +8,8 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+smallvec.workspace = true
 soc-core = { path = "../soc-core" }
-soc-world = { path = "../soc-world" }
 soc-matter = { path = "../soc-matter" }
+soc-objects = { path = "../soc-objects" }
+soc-world = { path = "../soc-world" }

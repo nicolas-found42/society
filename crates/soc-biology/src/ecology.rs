@@ -1,8 +1,8 @@
 // Parallel fixed-size arrays (body composition) are indexed together.
 #![allow(clippy::needless_range_loop)]
-use crate::species::{AnimalSpecies, AnimalTraits, PlantSpecies, PlantTraits, SpeciesCatalog};
+use crate::genome::{FaunaGenome, FaunaNeuralReflex, FloraGenome};
 use serde::{Deserialize, Serialize};
-use soc_core::{CanonicalHasher, Inventory, MassLedger, SpeciesId, SplitMix64, WorldPos};
+use soc_core::{CanonicalHasher, Inventory, MassLedger, SplitMix64, WorldPos};
 use soc_matter::{MaterialTable, chem};
 use soc_world::FineRegion;
 
@@ -31,18 +31,20 @@ pub struct EcoFlux {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlantIndividual {
     pub id: u64,
-    pub species_id: SpeciesId,
     pub pos: WorldPos,
-    pub traits: PlantTraits,
-    /// Stems, leaves and bark (the species' secondary material), kg.
+    /// Continuous 24-gene heritable autotroph genome (replaces fixed `SpeciesId`, `PlantTraits`,
+    /// and `cultivated_by_human`).
+    pub genome: FloraGenome,
+    /// Stems, leaves and bark (conserved structural biomass), kg.
     pub body_kg: f64,
-    /// Fruit, grain, wood or fiber (the species' harvest material), kg.
+    /// Fruit, grain, seed or fiber (conserved harvest biomass), kg.
     pub harvest_kg: f64,
+    /// Derived conserved archetype slot for stem elemental bookkeeping.
     pub body_mat_id: u16,
+    /// Derived conserved archetype slot for harvest elemental bookkeeping.
     pub harvest_mat_id: u16,
-    /// Derived: body mass over the species' structural size.
+    /// Derived: body mass over the genome's structural size.
     pub maturity_0_1: f32,
-    pub cultivated_by_human: bool,
     pub generation: u16,
 }
 
@@ -51,8 +53,21 @@ impl PlantIndividual {
         self.body_kg + self.harvest_kg
     }
 
-    fn structural_kg(&self) -> f64 {
-        f64::from(self.traits.yield_kg) * 0.5
+    #[inline]
+    pub fn structural_kg(&self) -> f64 {
+        self.genome.mature_structural_kg()
+    }
+
+    #[inline]
+    pub fn max_yield_kg(&self) -> f64 {
+        f64::from(self.genome.max_yield_kg())
+    }
+
+    /// Observer metric only (never a physics flag): identifies multi-generation edible lineages
+    /// whose continuous `shattering_0_1` gene shifted below wild shattering thresholds.
+    #[inline]
+    pub fn is_selected_lineage(&self) -> bool {
+        self.generation >= 1 && self.genome.harvest_is_edible() && self.genome.shattering_0_1() < 0.55
     }
 
     fn sync(&mut self) {
@@ -78,16 +93,14 @@ impl PlantIndividual {
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
         hasher.write_u64(self.id);
-        hasher.write_u64(self.species_id.raw());
         hasher.write_f64(self.pos.x_m);
         hasher.write_f64(self.pos.y_m);
-        self.traits.hash_into(hasher);
+        self.genome.hash_into(hasher);
         hasher.write_f64(self.body_kg);
         hasher.write_f64(self.harvest_kg);
         hasher.write_u16(self.body_mat_id);
         hasher.write_u16(self.harvest_mat_id);
         hasher.write_f32(self.maturity_0_1);
-        hasher.write_u8(u8::from(self.cultivated_by_human));
         hasher.write_u16(self.generation);
     }
 }
@@ -95,9 +108,11 @@ impl PlantIndividual {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimalIndividual {
     pub id: u64,
-    pub species_id: SpeciesId,
     pub pos: WorldPos,
-    pub traits: AnimalTraits,
+    /// Continuous 32-gene heritable heterotroph genome (replaces fixed `SpeciesId` & `AnimalTraits`).
+    pub genome: FaunaGenome,
+    /// Online sensorimotor reflex network (replaces scalar `habituated_0_1`!).
+    pub reflex: FaunaNeuralReflex,
     /// Authoritative body mass (kg), split by the fixed body composition.
     pub body_kg: f64,
     pub meat_mat_id: u16,
@@ -107,7 +122,6 @@ pub struct AnimalIndividual {
     /// Derived: body mass over adult mass.
     pub energy_0_1: f32,
     pub age_days: f32,
-    pub habituated_0_1: f32,
     pub generation: u16,
     /// A carcass: no longer moves, eats or breeds; it rots or is eaten.
     pub dead: bool,
@@ -137,7 +151,7 @@ impl AnimalIndividual {
     }
 
     fn sync(&mut self) {
-        self.energy_0_1 = (self.body_kg / f64::from(self.traits.body_mass_kg).max(0.1)).clamp(0.0, 1.0) as f32;
+        self.energy_0_1 = (self.body_kg / f64::from(self.genome.adult_mass_kg()).max(0.1)).clamp(0.0, 1.0) as f32;
     }
 
     /// Remove `kg` of body (all tissues in proportion) and return the per-material terms removed
@@ -151,10 +165,10 @@ impl AnimalIndividual {
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
         hasher.write_u64(self.id);
-        hasher.write_u64(self.species_id.raw());
         hasher.write_f64(self.pos.x_m);
         hasher.write_f64(self.pos.y_m);
-        self.traits.hash_into(hasher);
+        self.genome.hash_into(hasher);
+        self.reflex.hash_into(hasher);
         hasher.write_f64(self.body_kg);
         hasher.write_u16(self.meat_mat_id);
         hasher.write_u16(self.cover_mat_id);
@@ -162,7 +176,6 @@ impl AnimalIndividual {
         hasher.write_f32(self.health_0_1);
         hasher.write_f32(self.energy_0_1);
         hasher.write_f32(self.age_days);
-        hasher.write_f32(self.habituated_0_1);
         hasher.write_u16(self.generation);
         hasher.write_u8(u8::from(self.dead));
     }
@@ -186,40 +199,53 @@ fn e_of(table: &MaterialTable, id: u16) -> f64 {
     chem::chemical_energy_j_per_kg(&table.get(id).props)
 }
 
-fn new_animal(id: u64, sp: &AnimalSpecies, pos: WorldPos, traits: AnimalTraits, body_kg: f64, age_days: f32) -> AnimalIndividual {
+fn new_animal(
+    id: u64,
+    pos: WorldPos,
+    genome: FaunaGenome,
+    reflex: FaunaNeuralReflex,
+    body_kg: f64,
+    age_days: f32,
+    generation: u16,
+) -> AnimalIndividual {
+    let cover_mat_id = if genome.fur_insulation_r() > 1.05 { 43 } else { 38 }; // thick wool/fleece vs hide
     let mut a = AnimalIndividual {
         id,
-        species_id: sp.id,
         pos,
-        traits,
+        is_predator: genome.is_predator(),
+        genome,
+        reflex,
         body_kg,
-        meat_mat_id: sp.meat_mat_id,
-        cover_mat_id: sp.hide_or_fiber_mat_id,
-        is_predator: sp.is_predator,
+        meat_mat_id: 31,
+        cover_mat_id,
         health_0_1: 1.0,
         energy_0_1: 1.0,
         age_days,
-        habituated_0_1: 0.0,
-        generation: 0,
+        generation,
         dead: false,
     };
     a.sync();
     a
 }
 
-fn new_plant(id: u64, sp: &PlantSpecies, pos: WorldPos, traits: PlantTraits, body_kg: f64, harvest_kg: f64) -> PlantIndividual {
+fn new_plant(
+    id: u64,
+    pos: WorldPos,
+    genome: FloraGenome,
+    body_kg: f64,
+    harvest_kg: f64,
+    generation: u16,
+) -> PlantIndividual {
     let mut p = PlantIndividual {
         id,
-        species_id: sp.id,
         pos,
-        traits,
+        body_mat_id: genome.stem_archetype_id(),
+        harvest_mat_id: genome.harvest_archetype_id(),
+        genome,
         body_kg,
         harvest_kg,
-        body_mat_id: sp.secondary_mat_id,
-        harvest_mat_id: sp.harvest_mat_id,
         maturity_0_1: 0.0,
-        cultivated_by_human: false,
-        generation: 0,
+        generation,
     };
     p.sync();
     p
@@ -239,7 +265,7 @@ fn digest(
     }
     let e_food: f64 = food.iter().map(|&(id, kg)| kg * e_of(table, id)).sum();
     let e_b = animal.body_energy_j_per_kg(table).max(1.0);
-    let room = (f64::from(animal.traits.body_mass_kg) * 1.05 - animal.body_kg).max(0.0);
+    let room = (f64::from(animal.genome.adult_mass_kg()) * 1.05 - animal.body_kg).max(0.0);
     let m_t = (ASSIMILATION * e_food / e_b).min(m_f).min(room);
     let heat = e_food - m_t * e_b;
     let o2 = heat.max(0.0) / chem::THORNTON_J_PER_KG_O2;
@@ -315,61 +341,95 @@ pub struct EcologyState {
     pub next_entity_id: u64,
     pub plants: Vec<PlantIndividual>,
     pub animals: Vec<AnimalIndividual>,
-    /// Coarse far-away population counts per species index (PRD 3.1 Subsystem H).
-    pub coarse_plant_counts: [u32; 8],
-    pub coarse_animal_counts: [u32; 7],
-    /// Telemetry counters for M2 farming & taming emergence.
+    /// Coarse surrounding regional biomass reserves (tonnes) for far-boundary migration context.
+    pub coarse_flora_biomass_t: f32,
+    pub coarse_fauna_biomass_t: f32,
+    /// Pure observer telemetry counters for emergent agricultural selection & herding lineage births.
     pub cultivated_harvests: u32,
     pub tamed_births: u32,
 }
 
 impl EcologyState {
     pub fn generate(region: &FineRegion, resource_richness: f32, predator_density: f32, rng: &mut SplitMix64) -> Self {
-        let catalog = SpeciesCatalog::builtin_ref();
         let mut next_id = 1u64;
         let world_span = f64::from(region.size) * region.patch_size_m;
 
-        // Stands of wild plants: roughly one fruiting or seeding individual per 400 m^2 of open ground
-        // (a temperate meadow-woodland edge), scaled by richness.
+        // Stands of wild continuous-genome plants adapted to local elevation & soil moisture.
         let hectares = world_span * world_span / 10_000.0;
-        let plant_count = ((PLANTS_PER_HECTARE * hectares * f64::from(resource_richness)).max(80.0) as usize).min(plant_capacity(region));
-        // Richer ecosystems (e.g. fertile river valleys with richness > 1.0) bear fuller, faster-growing stands.
-        let rich_boost = if resource_richness > 1.0 {
-            resource_richness.sqrt().min(2.2)
+        let plant_count = ((PLANTS_PER_HECTARE * hectares * f64::from(resource_richness)).max(80.0) as usize)
+            .min(plant_capacity(region));
+        let rich_bias = if resource_richness > 1.0 {
+            ((resource_richness - 1.0) * 0.25).clamp(0.0, 0.35)
         } else {
-            1.0
+            0.0
         };
         let mut plants = Vec::with_capacity(plant_count);
         for _ in 0..plant_count {
-            let sp = &catalog.plants[rng.next_usize(catalog.plants.len())];
             let x = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
             let y = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
-            let mut traits = sp.base_traits.inherit(&sp.base_traits, rng);
-            traits.yield_kg = (traits.yield_kg * rich_boost).clamp(0.05, 8.0);
-            traits.growth_rate = (traits.growth_rate * rich_boost).clamp(0.1, 3.0);
-            let maturity = f64::from(rng.range_f32(0.45, 1.0));
-            let y_kg = f64::from(traits.yield_kg);
-            plants.push(new_plant(next_id, sp, WorldPos::new(x, y, 0), traits, 0.5 * y_kg * maturity, y_kg * maturity * 0.5));
+            let pi = region.patch_index_at_pos(x, y);
+            let patch = &region.patches[pi];
+            let mut genome = FloraGenome::sample_wild(patch.ground.elevation_m, patch.ground.soil_moisture_0_1, rng);
+            if rich_bias > 0.0 {
+                genome.genes[11] = (genome.genes[11] + rich_bias).clamp(0.0, 1.0);
+                genome.genes[13] = (genome.genes[13] + rich_bias).clamp(0.0, 1.0);
+            }
+            let maturity = f64::from(rng.range_f32(0.55, 1.0));
+            let struct_kg = genome.mature_structural_kg();
+            let y_kg = f64::from(genome.max_yield_kg());
+            plants.push(new_plant(
+                next_id,
+                WorldPos::new(x, y, 0),
+                genome,
+                struct_kg * maturity,
+                y_kg * maturity * 0.65,
+                0,
+            ));
             next_id += 1;
         }
 
-        // Wild animals per square kilometre: small and medium grazers, and a few predators.
+        // Wild continuous-genome fauna: herbivores, omnivores, and predators sampled directly from 32-gene space.
         let km2 = hectares / 100.0;
         let herbivore_count = ((HERBIVORES_PER_KM2 * km2 * f64::from(resource_richness)).max(20.0)) as usize;
         let predator_count = (PREDATORS_PER_KM2 * km2 * f64::from(predator_density)) as usize;
         let mut animals = Vec::with_capacity(herbivore_count + predator_count);
-        let herbivores: Vec<_> = catalog.animals.iter().filter(|a| !a.is_predator).collect();
-        let predators: Vec<_> = catalog.animals.iter().filter(|a| a.is_predator).collect();
-        for (count, pool, age) in [(herbivore_count, &herbivores, (60.0, 600.0)), (predator_count, &predators, (120.0, 900.0))] {
-            for _ in 0..count {
-                let sp = pool[rng.next_usize(pool.len())];
-                let x = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
-                let y = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
-                let traits = sp.base_traits.inherit(&sp.base_traits, rng);
-                let body = f64::from(traits.body_mass_kg) * f64::from(rng.range_f32(0.75, 1.0));
-                animals.push(new_animal(next_id, sp, WorldPos::new(x, y, 0), traits, body, rng.range_f32(age.0, age.1)));
-                next_id += 1;
-            }
+
+        for _ in 0..herbivore_count {
+            let x = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
+            let y = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
+            let mut genome = FaunaGenome::sample_wild(0.0, rng);
+            genome.genes[2] = genome.genes[2].min(0.45); // non-predator grazer/omnivore
+            let reflex = FaunaNeuralReflex::from_genome(&genome);
+            let body = f64::from(genome.adult_mass_kg()) * f64::from(rng.range_f32(0.75, 1.0));
+            animals.push(new_animal(
+                next_id,
+                WorldPos::new(x, y, 0),
+                genome,
+                reflex,
+                body,
+                rng.range_f32(60.0, 600.0),
+                0,
+            ));
+            next_id += 1;
+        }
+        for _ in 0..predator_count {
+            let x = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
+            let y = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
+            let mut genome = FaunaGenome::sample_wild(1.0, rng);
+            genome.genes[2] = rng.range_f32(0.68, 0.96);
+            genome.genes[6] = rng.range_f32(0.55, 0.92);
+            let reflex = FaunaNeuralReflex::from_genome(&genome);
+            let body = f64::from(genome.adult_mass_kg()) * f64::from(rng.range_f32(0.78, 1.0));
+            animals.push(new_animal(
+                next_id,
+                WorldPos::new(x, y, 0),
+                genome,
+                reflex,
+                body,
+                rng.range_f32(120.0, 900.0),
+                0,
+            ));
+            next_id += 1;
         }
 
         let plant_grid = PlantGrid::build(&plants, world_span);
@@ -378,8 +438,8 @@ impl EcologyState {
             next_entity_id: next_id,
             plants,
             animals,
-            coarse_plant_counts: [5000, 8000, 4000, 3500, 3000, 1500, 1200, 2000],
-            coarse_animal_counts: [1200, 600, 500, 300, 120, 40, 2500],
+            coarse_flora_biomass_t: (hectares as f32 * 45.0 * resource_richness).max(10.0),
+            coarse_fauna_biomass_t: (km2 as f32 * 8.5 * resource_richness).max(1.0),
             cultivated_harvests: 0,
             tamed_births: 0,
         }
@@ -450,7 +510,6 @@ impl EcologyState {
             if ring == 0 {
                 visit_cell(cx, cy, &mut best);
             } else {
-                // Top & bottom edges of ring
                 if cy >= ring {
                     for gx in x0..=x1 {
                         visit_cell(gx, y0, &mut best);
@@ -461,7 +520,6 @@ impl EcologyState {
                         visit_cell(gx, y1, &mut best);
                     }
                 }
-                // Left & right edges excluding corners already visited
                 let inner_y0 = if cy >= ring { y0 + 1 } else { y0 };
                 let inner_y1 = if cy + ring < cols { y1.saturating_sub(1) } else { y1 };
                 if inner_y0 <= inner_y1 {
@@ -514,8 +572,7 @@ impl EcologyState {
         }
     }
 
-    /// Indices (ascending) of plants within `r_m` of `(x, y)`. Uses the spatial index when it is
-    /// current, otherwise scans the whole list; both give the same answer.
+    /// Indices (ascending) of plants within `r_m` of `(x, y)`.
     pub fn plants_within(&self, x: f64, y: f64, r_m: f64) -> Vec<usize> {
         let r2 = r_m * r_m;
         let near = |i: &usize| {
@@ -573,7 +630,6 @@ impl EcologyState {
             return 0.0;
         }
         let world_span = f64::from(region.size) * region.patch_size_m;
-        let catalog = SpeciesCatalog::builtin_ref();
 
         // 1. Plants: photosynthesis (CO2 + water + absorbed sunlight -> tissue + O2), frost die-back.
         let mut new_plants = Vec::new();
@@ -586,9 +642,11 @@ impl EcologyState {
             let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
             let patch = &mut region.patches[pi];
             let temp_k = patch.air.temp_k;
-            if temp_k < p.traits.frost_tolerance_k {
+            let yield_cap = p.max_yield_kg();
+            let struct_kg = p.structural_kg();
+            if temp_k < p.genome.frost_tolerance_k() {
                 let frac = (0.03 * dt_days).min(0.4);
-                let harvest_floor = f64::from(p.traits.yield_kg) * 0.18;
+                let harvest_floor = yield_cap * 0.18;
                 let frost_harvest = (p.harvest_kg - harvest_floor).max(0.0) * frac;
                 let frost_body = (p.body_kg - 0.02).max(0.0) * frac * 0.4;
                 for (mat, kg) in [(p.harvest_mat_id, frost_harvest), (p.body_mat_id, frost_body)] {
@@ -609,80 +667,81 @@ impl EcologyState {
                     any_rx = true;
                 }
             } else {
-                // Multi-hour/daily macro ecology steps integrate across the diurnal cycle, so use
-                // at least the region's daily mean solar irradiance rather than an instantaneous midnight 0.
                 let eff_sun = if dt_days >= 0.4 {
                     patch.sunlight_w_m2.max(region.solar_mean_w_m2 as f32)
                 } else {
                     patch.sunlight_w_m2
                 };
                 if eff_sun > 0.0 {
-                let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
-                let soil_f = f64::from(patch.ground.soil_moisture_0_1 * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
-                let want = f64::from(p.traits.growth_rate * p.traits.yield_kg) * sun_f * soil_f * 0.3 * dt_days;
-                let into_body = p.body_kg < p.structural_kg();
-                let room = if into_body { p.structural_kg() - p.body_kg } else { f64::from(p.traits.yield_kg) * 1.4 - p.harvest_kg };
-                let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
-                let e = e_of(table, mat);
-                let mut kg = want.min(room.max(0.0));
-                if kg > 1e-9 && e > 0.0 {
-                    let mut ph = chem::photosynthesis(kg, e);
-                    let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
-                        .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
-                        .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
-                        .min(1.0);
-                    if limit < 1.0 {
-                        kg *= limit.max(0.0);
-                        ph = chem::photosynthesis(kg, e);
-                    }
-                    if kg > 1e-9 {
-                        patch.air.co2_kg -= ph.co2_kg;
-                        patch.ground.soil_water_kg -= ph.h2o_kg;
-                        patch.air.o2_kg += ph.o2_kg;
-                        patch.heat_j -= ph.heat_j;
-                        touched_patches[pi] = true;
-                        if into_body {
-                            p.body_kg += kg;
-                        } else {
-                            p.harvest_kg += kg;
+                    let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
+                    let drought_buf = 0.20 * p.genome.drought_tolerance_0_1();
+                    let moist = (patch.ground.soil_moisture_0_1 + drought_buf).clamp(0.02, 1.0);
+                    let soil_f = f64::from(moist * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
+                    let want = f64::from(p.genome.growth_rate()) * yield_cap * sun_f * soil_f * 0.3 * dt_days;
+                    let into_body = p.body_kg < struct_kg;
+                    let room = if into_body { struct_kg - p.body_kg } else { yield_cap * 1.4 - p.harvest_kg };
+                    let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
+                    let e = e_of(table, mat);
+                    let mut kg = want.min(room.max(0.0));
+                    if kg > 1e-9 && e > 0.0 {
+                        let mut ph = chem::photosynthesis(kg, e);
+                        let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
+                            .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
+                            .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
+                            .min(1.0);
+                        if limit < 1.0 {
+                            kg *= limit.max(0.0);
+                            ph = chem::photosynthesis(kg, e);
                         }
-                        slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] -= ph.co2_kg;
-                        slot_deltas[usize::from(chem::pool::WATER)] -= ph.h2o_kg;
-                        slot_deltas[usize::from(mat)] += kg;
-                        slot_deltas[usize::from(chem::pool::OXYGEN)] += ph.o2_kg;
-                        any_rx = true;
+                        if kg > 1e-9 {
+                            patch.air.co2_kg -= ph.co2_kg;
+                            patch.ground.soil_water_kg -= ph.h2o_kg;
+                            patch.air.o2_kg += ph.o2_kg;
+                            patch.heat_j -= ph.heat_j;
+                            touched_patches[pi] = true;
+                            if into_body {
+                                p.body_kg += kg;
+                            } else {
+                                p.harvest_kg += kg;
+                            }
+                            slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] -= ph.co2_kg;
+                            slot_deltas[usize::from(chem::pool::WATER)] -= ph.h2o_kg;
+                            slot_deltas[usize::from(mat)] += kg;
+                            slot_deltas[usize::from(chem::pool::OXYGEN)] += ph.o2_kg;
+                            any_rx = true;
+                        }
                     }
-                }
-                let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
-                if p.maturity_0_1 > 0.92
-                    && p.harvest_kg > 0.2
-                    && plant_len + new_plants.len() < cap
-                    && f64::from(plant_rng.next_f32()) < 0.015 * dt_days
-                {
-                    let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
-                    let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
-                    let child_traits = p.traits.inherit(&p.traits, plant_rng);
-                    p.harvest_kg -= seed_kg;
-                    let mut child = PlantIndividual {
-                        id: self.next_entity_id,
-                        species_id: p.species_id,
-                        pos: WorldPos::new(nx, ny, 0),
-                        traits: child_traits,
-                        body_kg: 0.0,
-                        harvest_kg: seed_kg,
-                        body_mat_id: p.body_mat_id,
-                        harvest_mat_id: p.harvest_mat_id,
-                        maturity_0_1: 0.0,
-                        cultivated_by_human: false,
-                        generation: p.generation.saturating_add(1),
-                    };
-                    child.sync();
-                    new_plants.push(child);
-                    self.next_entity_id += 1;
-                }
+                    // Natural seed dispersal scales continuously with the `shattering_0_1` gene!
+                    let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
+                    let shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+                    if p.maturity_0_1 > 0.90
+                        && p.harvest_kg > 0.2
+                        && plant_len + new_plants.len() < cap
+                        && f64::from(plant_rng.next_f32()) < shatter_rate * dt_days
+                    {
+                        let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                        let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                        let child_genome = FloraGenome::inherit(&p.genome, &p.genome, 1.0, plant_rng);
+                        p.harvest_kg -= seed_kg;
+                        let mut child = PlantIndividual {
+                            id: self.next_entity_id,
+                            pos: WorldPos::new(nx, ny, 0),
+                            genome: child_genome,
+                            body_kg: 0.0,
+                            harvest_kg: seed_kg,
+                            // Keep seed elemental identity exact on handoff (conserving all 24 elements).
+                            body_mat_id: child_genome.stem_archetype_id(),
+                            harvest_mat_id: p.harvest_mat_id,
+                            maturity_0_1: 0.0,
+                            generation: p.generation.saturating_add(1),
+                        };
+                        child.sync();
+                        new_plants.push(child);
+                        self.next_entity_id += 1;
+                    }
                 }
             }
-            if p.body_kg < p.structural_kg() && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
+            if p.body_kg < struct_kg && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
                 let kg = p.harvest_kg.min(0.01 * dt_days.max(0.0) + 0.005);
                 let e_h = e_of(table, p.harvest_mat_id);
                 let e_b = e_of(table, p.body_mat_id);
@@ -742,9 +801,8 @@ impl EcologyState {
             self.reindex(region);
         }
 
-        // Delegate animal update (typically ~50-200 individuals, negligible cost) via helper.
         let mut flux = EcoFlux::default();
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, catalog, &mut flux);
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux);
         for mut r in flux.reactions {
             chem::book_reaction(mass_ledger, &mut r);
         }
@@ -755,8 +813,7 @@ impl EcologyState {
         flux.boundary_energy_j
     }
 
-    /// Macro-cadence update: photosynthesis, frost die-back, seed dispersal, grazing, predation,
-    /// metabolism, breeding from the mother's body, death, rot, and migration across the edge.
+    /// Macro-cadence update returning an `EcoFlux` (used by unit tests & standalone biology probes).
     pub fn step_ecology(
         &mut self,
         region: &mut FineRegion,
@@ -771,9 +828,7 @@ impl EcologyState {
             return flux;
         }
         let world_span = f64::from(region.size) * region.patch_size_m;
-        let catalog = SpeciesCatalog::builtin_ref();
 
-        // 1. Plants: photosynthesis (CO2 + water + absorbed sunlight -> tissue + O2), frost die-back.
         let mut new_plants = Vec::new();
         let plant_len = self.plants.len();
         let cap = plant_capacity(region);
@@ -781,11 +836,11 @@ impl EcologyState {
             let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
             let patch = &mut region.patches[pi];
             let temp_k = patch.air.temp_k;
-            if temp_k < p.traits.frost_tolerance_k {
-                // Soft exposed fruit/foliage frost-dies gradually, while dormant roots/seeds
-                // retain a lean winter floor (~18% of nominal yield) beneath snow and leaf litter.
+            let yield_cap = p.max_yield_kg();
+            let struct_kg = p.structural_kg();
+            if temp_k < p.genome.frost_tolerance_k() {
                 let frac = (0.03 * dt_days).min(0.4);
-                let harvest_floor = f64::from(p.traits.yield_kg) * 0.18;
+                let harvest_floor = yield_cap * 0.18;
                 let frost_harvest = (p.harvest_kg - harvest_floor).max(0.0) * frac;
                 let frost_body = (p.body_kg - 0.02).max(0.0) * frac * 0.4;
                 for (mat, kg) in [(p.harvest_mat_id, frost_harvest), (p.body_mat_id, frost_body)] {
@@ -807,84 +862,80 @@ impl EcologyState {
                     ]);
                 }
             } else {
-                // Multi-hour/daily macro ecology steps integrate across the diurnal cycle, so use
-                // at least the region's daily mean solar irradiance rather than an instantaneous midnight 0.
                 let eff_sun = if dt_days >= 0.4 {
                     patch.sunlight_w_m2.max(region.solar_mean_w_m2 as f32)
                 } else {
                     patch.sunlight_w_m2
                 };
                 if eff_sun > 0.0 {
-                let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
-                let soil_f = f64::from(patch.ground.soil_moisture_0_1 * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
-                let want = f64::from(p.traits.growth_rate * p.traits.yield_kg) * sun_f * soil_f * 0.3 * dt_days;
-                let into_body = p.body_kg < p.structural_kg();
-                let room = if into_body { p.structural_kg() - p.body_kg } else { f64::from(p.traits.yield_kg) * 1.4 - p.harvest_kg };
-                let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
-                let e = e_of(table, mat);
-                let mut kg = want.min(room.max(0.0));
-                if kg > 1e-9 && e > 0.0 {
-                    let mut ph = chem::photosynthesis(kg, e);
-                    let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
-                        .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
-                        .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
-                        .min(1.0);
-                    if limit < 1.0 {
-                        kg *= limit.max(0.0);
-                        ph = chem::photosynthesis(kg, e);
-                    }
-                    if kg > 1e-9 {
-                        patch.air.co2_kg -= ph.co2_kg;
-                        patch.ground.soil_water_kg -= ph.h2o_kg;
-                        patch.air.o2_kg += ph.o2_kg;
-                        patch.heat_j -= ph.heat_j;
-                        patch.sync();
-                        if into_body {
-                            p.body_kg += kg;
-                        } else {
-                            p.harvest_kg += kg;
+                    let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
+                    let drought_buf = 0.20 * p.genome.drought_tolerance_0_1();
+                    let moist = (patch.ground.soil_moisture_0_1 + drought_buf).clamp(0.02, 1.0);
+                    let soil_f = f64::from(moist * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
+                    let want = f64::from(p.genome.growth_rate()) * yield_cap * sun_f * soil_f * 0.3 * dt_days;
+                    let into_body = p.body_kg < struct_kg;
+                    let room = if into_body { struct_kg - p.body_kg } else { yield_cap * 1.4 - p.harvest_kg };
+                    let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
+                    let e = e_of(table, mat);
+                    let mut kg = want.min(room.max(0.0));
+                    if kg > 1e-9 && e > 0.0 {
+                        let mut ph = chem::photosynthesis(kg, e);
+                        let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
+                            .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
+                            .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
+                            .min(1.0);
+                        if limit < 1.0 {
+                            kg *= limit.max(0.0);
+                            ph = chem::photosynthesis(kg, e);
                         }
-                        flux.reactions.push(vec![
-                            (chem::pool::CARBON_DIOXIDE, -ph.co2_kg),
-                            (chem::pool::WATER, -ph.h2o_kg),
-                            (mat, kg),
-                            (chem::pool::OXYGEN, ph.o2_kg),
-                        ]);
+                        if kg > 1e-9 {
+                            patch.air.co2_kg -= ph.co2_kg;
+                            patch.ground.soil_water_kg -= ph.h2o_kg;
+                            patch.air.o2_kg += ph.o2_kg;
+                            patch.heat_j -= ph.heat_j;
+                            patch.sync();
+                            if into_body {
+                                p.body_kg += kg;
+                            } else {
+                                p.harvest_kg += kg;
+                            }
+                            flux.reactions.push(vec![
+                                (chem::pool::CARBON_DIOXIDE, -ph.co2_kg),
+                                (chem::pool::WATER, -ph.h2o_kg),
+                                (mat, kg),
+                                (chem::pool::OXYGEN, ph.o2_kg),
+                            ]);
+                        }
                     }
-                }
-                // Seed dispersal: a ripe plant drops some of its harvest, which roots nearby.
-                let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
-                if p.maturity_0_1 > 0.92
-                    && p.harvest_kg > 0.2
-                    && plant_len + new_plants.len() < cap
-                    && f64::from(plant_rng.next_f32()) < 0.015 * dt_days
-                {
-                    let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
-                    let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
-                    let child_traits = p.traits.inherit(&p.traits, plant_rng);
-                    p.harvest_kg -= seed_kg;
-                    let mut child = PlantIndividual {
-                        id: self.next_entity_id,
-                        species_id: p.species_id,
-                        pos: WorldPos::new(nx, ny, 0),
-                        traits: child_traits,
-                        body_kg: 0.0,
-                        harvest_kg: seed_kg,
-                        body_mat_id: p.body_mat_id,
-                        harvest_mat_id: p.harvest_mat_id,
-                        maturity_0_1: 0.0,
-                        cultivated_by_human: false,
-                        generation: p.generation.saturating_add(1),
-                    };
-                    child.sync();
-                    new_plants.push(child);
-                    self.next_entity_id += 1;
-                }
+                    let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
+                    let shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+                    if p.maturity_0_1 > 0.90
+                        && p.harvest_kg > 0.2
+                        && plant_len + new_plants.len() < cap
+                        && f64::from(plant_rng.next_f32()) < shatter_rate * dt_days
+                    {
+                        let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                        let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                        let child_genome = FloraGenome::inherit(&p.genome, &p.genome, 1.0, plant_rng);
+                        p.harvest_kg -= seed_kg;
+                        let mut child = PlantIndividual {
+                            id: self.next_entity_id,
+                            pos: WorldPos::new(nx, ny, 0),
+                            genome: child_genome,
+                            body_kg: 0.0,
+                            harvest_kg: seed_kg,
+                            body_mat_id: child_genome.stem_archetype_id(),
+                            harvest_mat_id: p.harvest_mat_id,
+                            maturity_0_1: 0.0,
+                            generation: p.generation.saturating_add(1),
+                        };
+                        child.sync();
+                        new_plants.push(child);
+                        self.next_entity_id += 1;
+                    }
                 }
             }
-            // A seedling lives off its seed until it has a body.
-            if p.body_kg < p.structural_kg() && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
-                // Seed reserves become the first shoot: same energy, booked as a reaction.
+            if p.body_kg < struct_kg && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
                 let kg = p.harvest_kg.min(0.01 * dt_days.max(0.0) + 0.005);
                 let e_h = e_of(table, p.harvest_mat_id);
                 let e_b = e_of(table, p.body_mat_id);
@@ -916,7 +967,6 @@ impl EcologyState {
             p.sync();
         }
         self.plants.extend(new_plants);
-        // Plants that lost everything are gone (any crumbs rot into the soil).
         let before = self.plants.len();
         for p in self.plants.iter().filter(|p| p.biomass_kg() < 1e-4) {
             let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
@@ -929,7 +979,7 @@ impl EcologyState {
             self.reindex(region);
         }
 
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, catalog, &mut flux);
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux);
         flux
     }
 
@@ -942,10 +992,8 @@ impl EcologyState {
         world_span: f64,
         animal_rng: &mut SplitMix64,
         table: &MaterialTable,
-        catalog: &SpeciesCatalog,
         flux: &mut EcoFlux,
     ) {
-        // 2. Animals: move, metabolize, eat, breed, die, rot.
         let n_animals = self.animals.len();
         let mut births = Vec::new();
         for ai in 0..n_animals {
@@ -954,7 +1002,6 @@ impl EcologyState {
                 region.patch_index_at_pos(a.pos.x_m, a.pos.y_m)
             };
             if self.animals[ai].dead {
-                // Carcass rots into the soil.
                 let patch = &mut region.patches[pi];
                 let a = &mut self.animals[ai];
                 let warm = f64::from(((patch.air.temp_k - 273.0) / 30.0).clamp(0.0, 1.5));
@@ -976,8 +1023,10 @@ impl EcologyState {
             {
                 let a = &mut self.animals[ai];
                 a.age_days += dt_days as f32;
-                let step_m = f64::from(a.traits.speed_m_s) * dt_s.min(180.0) * 0.15;
-                let roam_scale = if a.habituated_0_1 > 0.5 { 0.12 } else { 1.0 };
+                let step_m = f64::from(a.genome.speed_m_s()) * dt_s.min(180.0) * 0.15;
+                // Emergent grazing restraint from continuous sensorimotor neural reflex calm!
+                let calm = a.reflex.calm_trust_0_1();
+                let roam_scale = if calm > 0.5 { 0.14 } else { 1.0 - 0.35 * f64::from(calm) };
                 let dx = animal_rng.range_f64(-step_m, step_m) * roam_scale;
                 let dy = animal_rng.range_f64(-step_m, step_m) * roam_scale;
                 a.pos.x_m = (a.pos.x_m + dx).clamp(4.0, world_span - 4.0);
@@ -1005,7 +1054,7 @@ impl EcologyState {
                     terms.push((chem::pool::WATER, ox.h2o_kg));
                     flux.reactions.push(terms);
                 }
-                let adult = f64::from(a.traits.body_mass_kg);
+                let adult = f64::from(a.genome.adult_mass_kg());
                 if a.body_kg < 0.55 * adult && a.age_days > 120.0 {
                     a.health_0_1 = (a.health_0_1 - (0.1 * dt_days) as f32).max(0.0);
                 } else {
@@ -1019,16 +1068,15 @@ impl EcologyState {
 
             let hungry = {
                 let a = &self.animals[ai];
-                a.body_kg < f64::from(a.traits.body_mass_kg)
+                a.body_kg < f64::from(a.genome.adult_mass_kg())
             };
             if hungry {
                 let (ax, ay, predator, adult) = {
                     let a = &self.animals[ai];
-                    (a.pos.x_m, a.pos.y_m, a.is_predator, f64::from(a.traits.body_mass_kg))
+                    (a.pos.x_m, a.pos.y_m, a.is_predator, f64::from(a.genome.adult_mass_kg()))
                 };
                 let bite = (0.06 * adult * dt_days).max(1e-6);
                 if predator {
-                    // Eat from a carcass within reach, or bring down a smaller herbivore.
                     let mut target = None;
                     let mut best = f64::INFINITY;
                     for (bi, b) in self.animals.iter().enumerate() {
@@ -1043,9 +1091,9 @@ impl EcologyState {
                     }
                     if let Some(bi) = target {
                         if !self.animals[bi].dead {
-                            let attack = f64::from(self.animals[ai].traits.aggression_0_1) * 0.3 * dt_days.min(1.0);
+                            let attack = f64::from(self.animals[ai].genome.aggression_0_1()) * 0.3 * dt_days.min(1.0);
                             if f64::from(animal_rng.next_f32()) < attack
-                                && f64::from(self.animals[bi].traits.body_mass_kg) < adult * 2.5
+                                && f64::from(self.animals[bi].genome.adult_mass_kg()) < adult * 2.5
                             {
                                 self.animals[bi].dead = true;
                                 self.animals[bi].health_0_1 = 0.0;
@@ -1061,7 +1109,6 @@ impl EcologyState {
                                     self.animals[ai] = a;
                                 }
                                 None => {
-                                    // Not eaten after all: put it back.
                                     self.animals[bi].body_kg += take;
                                     self.animals[bi].sync();
                                 }
@@ -1069,12 +1116,11 @@ impl EcologyState {
                         }
                     }
                 } else {
-                    // Graze the nearest plant within reach (zero allocation, deterministic tie-break on index).
                     let mut target: Option<usize> = None;
                     let mut best = f64::INFINITY;
                     self.for_each_plant_within(ax, ay, 30.0, |qi, d2| {
                         let q = &self.plants[qi];
-                        if q.biomass_kg() < 0.02 || table.get(q.harvest_mat_id).props.bio_utility < -0.3 {
+                        if q.biomass_kg() < 0.02 || q.genome.toxin_0_1() > 0.35 {
                             return;
                         }
                         if d2 < best || (d2 == best && target.is_none_or(|t| qi < t)) {
@@ -1099,29 +1145,31 @@ impl EcologyState {
                 }
             }
 
-            // Breeding: the young is made from the mother's own body.
+            // Breeding: offspring inherits continuous 32-gene genome + imprinted neural reflex weights.
             let a = &mut self.animals[ai];
-            let adult = f64::from(a.traits.body_mass_kg);
+            let adult = f64::from(a.genome.adult_mass_kg());
             if a.age_days > 180.0
                 && a.health_0_1 > 0.6
                 && a.body_kg > 0.95 * adult
                 && n_animals + births.len() < 160
-                && f64::from(animal_rng.next_f32()) < 0.004 * f64::from(a.traits.fertility_rate) * dt_days
+                && f64::from(animal_rng.next_f32()) < 0.004 * f64::from(a.genome.fertility_rate()) * dt_days
             {
-                let child_traits = a.traits.inherit(&a.traits, animal_rng);
+                let child_genome = FaunaGenome::inherit(&a.genome, &a.genome, 1.0, animal_rng);
+                let child_reflex = FaunaNeuralReflex::inherit_imprinted(&child_genome, &a.reflex);
                 let young_kg = 0.08 * adult;
                 a.body_kg -= young_kg;
                 a.sync();
-                if a.habituated_0_1 > 0.5 {
+                if a.reflex.calm_trust_0_1() > 0.5 {
                     self.tamed_births += 1;
                 }
                 let mut child = a.clone();
                 child.id = self.next_entity_id;
-                child.traits = child_traits;
+                child.genome = child_genome;
+                child.reflex = child_reflex;
+                child.is_predator = child_genome.is_predator();
                 child.body_kg = young_kg;
                 child.health_0_1 = 1.0;
                 child.age_days = 0.0;
-                child.habituated_0_1 = (a.habituated_0_1 * 0.9).clamp(0.0, 1.0);
                 child.generation = a.generation.saturating_add(1);
                 child.sync();
                 births.push(child);
@@ -1129,7 +1177,6 @@ impl EcologyState {
             }
         }
         self.animals.extend(births);
-        // Carcasses that have fully rotted leave their last crumbs on the ground.
         let mut i = 0;
         while i < self.animals.len() {
             if self.animals[i].dead && self.animals[i].body_kg < 0.05 {
@@ -1143,12 +1190,12 @@ impl EcologyState {
             }
         }
 
-        // 3. Herds wander in from the coarse world when the local population collapses. The
-        //    migrant's body crosses the region edge and is booked as boundary flux.
+        // Herds wander in across region edges when local grazers collapse (booked as boundary flux).
         let living_herbivores = self.animals.iter().filter(|a| !a.dead && !a.is_predator).count();
         if living_herbivores < 16 {
-            let herbivores: Vec<_> = catalog.animals.iter().filter(|a| !a.is_predator).collect();
-            let sp = herbivores[animal_rng.next_usize(herbivores.len())];
+            let mut genome = FaunaGenome::sample_wild(0.0, animal_rng);
+            genome.genes[2] = genome.genes[2].min(0.35);
+            let reflex = FaunaNeuralReflex::from_genome(&genome);
             let edge = animal_rng.next_usize(4);
             let along = animal_rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
             let (x, y) = match edge {
@@ -1157,8 +1204,8 @@ impl EcologyState {
                 2 => (along, 4.0),
                 _ => (along, world_span - 4.0),
             };
-            let body = f64::from(sp.base_traits.body_mass_kg) * 0.85;
-            let a = new_animal(self.next_entity_id, sp, WorldPos::new(x, y, 0), sp.base_traits, body, 200.0);
+            let body = f64::from(genome.adult_mass_kg()) * 0.85;
+            let a = new_animal(self.next_entity_id, WorldPos::new(x, y, 0), genome, reflex, body, 200.0, 0);
             for (id, f) in a.composition() {
                 flux.boundary.push((id, body * f));
             }
@@ -1168,12 +1215,15 @@ impl EcologyState {
         }
     }
 
-    /// Plant a seed taken from a person's hands. The new plant is made only of that seed.
-    pub fn plant_seed_cultivated(
+    /// Germinate a dropped seed on soil (zero `cultivated_by_human` flag, zero `SpeciesId`!).
+    /// `seed_mat_id` preserves exact 24-element conservation on the physical seed handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plant_seed(
         &mut self,
-        species_id: SpeciesId,
         pos: WorldPos,
-        parent_traits: PlantTraits,
+        parent_genome: FloraGenome,
+        disturbed_soil: bool,
+        seed_mat_id: u16,
         seed_kg: f64,
         capacity: usize,
         rng: &mut SplitMix64,
@@ -1181,14 +1231,9 @@ impl EcologyState {
         if self.plants.len() >= capacity || seed_kg <= 0.0 {
             return false;
         }
-        let catalog = SpeciesCatalog::builtin_ref();
-        let Some(sp) = catalog.plants.iter().find(|s| s.id == species_id) else {
-            return false;
-        };
-        let child_traits = parent_traits.inherit(&parent_traits, rng);
-        let mut p = new_plant(self.next_entity_id, sp, pos, child_traits, 0.0, seed_kg);
-        p.cultivated_by_human = true;
-        p.generation = 1;
+        let child_genome = FloraGenome::inherit_selected_seed(&parent_genome, disturbed_soil, rng);
+        let mut p = new_plant(self.next_entity_id, pos, child_genome, 0.0, seed_kg, 1);
+        p.harvest_mat_id = seed_mat_id; // exact 24-element identity of the physical seed!
         if self.plant_grid.len == self.plants.len() && self.plant_grid.cols > 0 {
             self.plant_grid.insert(self.plants.len(), p.pos);
         }
@@ -1207,12 +1252,8 @@ impl EcologyState {
         for a in &self.animals {
             a.hash_into(hasher);
         }
-        for c in self.coarse_plant_counts {
-            hasher.write_u32(c);
-        }
-        for c in self.coarse_animal_counts {
-            hasher.write_u32(c);
-        }
+        hasher.write_f32(self.coarse_flora_biomass_t);
+        hasher.write_f32(self.coarse_fauna_biomass_t);
         hasher.write_u32(self.cultivated_harvests);
         hasher.write_u32(self.tamed_births);
     }
@@ -1233,7 +1274,7 @@ mod tests {
         let mut prng = SplitMix64::new(88);
         let mut arng = SplitMix64::new(99);
         let mut wrng = SplitMix64::new(5);
-        assert!(!eco.plant_seed_cultivated(SpeciesId(2), WorldPos::new(128.0, 128.0, 0), eco.plants[0].traits, 0.0, 1000, &mut prng));
+        assert!(!eco.plant_seed(WorldPos::new(128.0, 128.0, 0), eco.plants[0].genome, true, 33, 0.0, 1000, &mut prng));
         let mut inv = Inventory::new();
         region.add_to_inventory(&mut inv);
         eco.add_to_inventory(&mut inv);

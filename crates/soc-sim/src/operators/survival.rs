@@ -6,8 +6,8 @@ use crate::operators::{
     OperatorContext, SIGHT_M, can_carry, exert_into_patch, held_by_mass, hunger, make_part, patch_index, pick_up, place_new,
     thirst, walk_away, walk_toward,
 };
-use soc_core::{SplitMix64, WorldPos};
-use soc_biology::SpeciesCatalog;
+use soc_biology::{FloraGenome, evaluate_garment_protection};
+use soc_core::{SkinZone, SplitMix64, WorldPos};
 use soc_matter::MaterialTable;
 use soc_mind::{ActionOp, OutcomeVec};
 
@@ -26,7 +26,6 @@ pub fn execute(
     op: ActionOp,
     ctx: OperatorContext,
     table: &MaterialTable,
-    catalog: &SpeciesCatalog,
     outcome: &mut OutcomeVec,
 ) {
     let idx = ctx.idx;
@@ -60,7 +59,7 @@ pub fn execute(
         }
         ActionOp::SeekComfort => seek_comfort(sim, ctx, table),
         ActionOp::SeekCompany => seek_company(sim, ctx, table),
-        ActionOp::PlantSeed => plant_seed(sim, ctx, table, catalog, outcome),
+        ActionOp::PlantSeed => plant_seed(sim, ctx, table, outcome),
         ActionOp::TendAnimal => {
             let pos = sim.humans[idx].pos;
             let near = sim
@@ -76,10 +75,10 @@ pub fn execute(
                 walk_toward(sim, idx, apos, ctx.world_span, ctx.busy_s(), table);
                 return;
             }
-            // Calm handling: the animal grows used to this person in proportion to its docility.
+            // Calm handling updates the animal's continuous sensorimotor neural reflex network.
             exert_into_patch(sim, idx, 0.5 * ctx.busy_s() * ctx.effort(), table);
             let a = &mut sim.ecology.animals[ai];
-            a.habituated_0_1 = (a.habituated_0_1 + 0.05 * a.traits.docility_0_1 * ctx.effort() as f32).min(1.0);
+            a.reflex.on_nonharmful_interaction(a.genome.habituation_plasticity(), ctx.effort() as f32);
         }
         _ => {}
     }
@@ -90,6 +89,24 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
     let h = &sim.humans[ctx.idx];
     let pos = h.pos;
     let cold = h.drives.cold >= h.drives.heat;
+    // If cold and carrying a flexible insulating wrap/hide/cloth, physically don it onto an exposed SkinZone!
+    if cold && h.drives.cold > 0.15 {
+        let open_zone = [SkinZone::Torso, SkinZone::Arms, SkinZone::Legs, SkinZone::Head, SkinZone::Feet]
+            .into_iter()
+            .find(|&z| sim.humans[ctx.idx].anatomy.skin_zone(z).worn_assembly.is_none());
+        if let Some(zone) = open_zone {
+            let candidate = held_by_mass(sim, ctx.idx).into_iter().find(|&ai| {
+                let a = &sim.assemblies[ai];
+                a.parts.iter().any(|p| p.props().hardness_mohs < 2.5 && p.props().thermal_cond_w_mk < 0.35)
+                    && evaluate_garment_protection(a, zone).cover_r_m2k_w > 0.08
+            });
+            if let Some(ai) = candidate {
+                sim.attach_garment(ctx.idx, zone, ai);
+                return;
+            }
+        }
+    }
+    let h = &sim.humans[ctx.idx];
     let step = sim.region.patch_size_m;
 
     // Pre-collect up to 16 nearby living peers ONCE via FlatSpatialGrid (eliminates O(N^3) scan).
@@ -279,7 +296,7 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
         let plant = &mut sim.ecology.plants[pli];
         plant.harvest_kg -= kg;
         let mat = plant.harvest_mat_id;
-        if plant.cultivated_by_human {
+        if plant.is_selected_lineage() {
             sim.ecology.cultivated_harvests += 1;
         }
         let pi = patch_index(sim, pos);
@@ -298,7 +315,7 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
             let bite_kg = meal_cap.min(room);
             let frac = (bite_kg / part.total_kg().max(1e-9)).min(1.0);
             if frac > 0.0 {
-                let microbes = part.microbe_load;
+                let microbes = part.microbes;
                 let slice = part.take_fraction(frac);
                 let meal = sim.eat_food_slice(idx, pi, slice, microbes, table);
                 outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
@@ -332,7 +349,10 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
                         {
                             let slice = part.take_fraction(1.0);
                             dst.absorb(&slice);
-                            dst.microbe_load = dst.microbe_load.max(part.microbe_load);
+                            if part.microbes.load_0_1 > dst.microbes.load_0_1 {
+                                dst.microbes = part.microbes;
+                            }
+                            dst.microbe_load = dst.microbes.load_0_1;
                             merged = true;
                             break;
                         }
@@ -387,7 +407,7 @@ fn taste_bite(sim: &mut Simulation, idx: usize, ai: usize, part: usize, dt_s: f6
     let p = &mut sim.assemblies[ai].parts[part];
     let meal_cap = (0.5 * (dt_s / 3600.0).max(1.0)).min(1.5);
     let bite = (meal_cap.min(sim.humans[idx].gut_room_kg()) / p.total_kg().max(1e-9)).min(1.0);
-    let microbes = p.microbe_load;
+    let microbes = p.microbes;
     let slice = p.take_fraction(bite);
     let meal = sim.eat_food_slice(idx, pi, slice, microbes, table);
     outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
@@ -421,28 +441,32 @@ fn drink(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outc
                 continue;
             }
             let (kg, q) = sim.region.patches[pi].take_surface_water(room.min(surface * 0.5));
+            let patch_wm = sim.region.patches[pi].ground.water_microbes;
             let p = &mut sim.assemblies[ai].parts[k];
             p.water_kg += kg;
             p.heat_j += q;
-            p.microbe_load = p.microbe_load.max(sim.region.patches[pi].ground.water_foulness_0_1);
+            if patch_wm.load_0_1 > p.microbes.load_0_1 {
+                p.microbes = patch_wm;
+            }
+            p.microbe_load = p.microbes.load_0_1;
             p.sync();
             break;
         }
-        let foul = sim.region.patches[pi].ground.water_foulness_0_1;
-        if drank > 0.0 && foul > 0.25 && sim.humans[idx].rng.next_f32() < foul {
-            sim.infect(idx, 0);
+        let wm = sim.region.patches[pi].ground.water_microbes;
+        if drank > 0.0 && wm.load_0_1 > 0.25 {
+            sim.expose_human_microbe(idx, wm.genome, wm.load_0_1);
         }
         return;
     }
     // No water underfoot: drink from a held vessel, else walk to the nearest visible water.
     for ai in held_by_mass(sim, idx) {
         let Some(k) = sim.assemblies[ai].parts.iter().position(|p| p.free_liquid_kg() > 0.0) else { continue };
-        let dirty = sim.assemblies[ai].parts[k].microbe_load > 0.5;
+        let pm = sim.assemblies[ai].parts[k].microbes;
         sim.check_for_pruning(ai);
         let drank = body::drink_from_part(&mut sim.humans[idx], &mut sim.assemblies[ai].parts[k], want, table);
         outcome.water_gain = drank as f32;
-        if dirty {
-            sim.infect(idx, 0);
+        if drank > 0.0 && pm.load_0_1 > 0.35 {
+            sim.expose_human_microbe(idx, pm.genome, pm.load_0_1);
         }
         return;
     }
@@ -479,15 +503,15 @@ fn drink(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outc
         if new_surf > 1.0 {
             let drank = body::drink_from_patch(&mut sim.humans[idx], &mut sim.region.patches[new_pi], want, table);
             outcome.water_gain = drank as f32;
-            let foul = sim.region.patches[new_pi].ground.water_foulness_0_1;
-            if drank > 0.0 && foul > 0.25 && sim.humans[idx].rng.next_f32() < foul {
-                sim.infect(idx, 0);
+            let wm = sim.region.patches[new_pi].ground.water_microbes;
+            if drank > 0.0 && wm.load_0_1 > 0.25 {
+                sim.expose_human_microbe(idx, wm.genome, wm.load_0_1);
             }
         }
     }
 }
 
-fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, catalog: &SpeciesCatalog, outcome: &mut OutcomeVec) {
+fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outcome: &mut OutcomeVec) {
     let _ = outcome;
     let idx = ctx.idx;
     let capacity = soc_biology::plant_capacity(&sim.region);
@@ -495,7 +519,7 @@ fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable,
         return;
     }
     let pos = sim.humans[idx].pos;
-    // A held piece of edible carbohydrate/seed matter is pressed into the soil.
+    // A held piece of edible carbohydrate/seed matter is pressed into disturbed soil.
     let mut found = None;
     'outer: for ai in held_by_mass(sim, idx) {
         for (k, p) in sim.assemblies[ai].parts.iter().enumerate() {
@@ -507,21 +531,20 @@ fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable,
                 && (c_frac - 0.444_466).abs() < 1e-3
                 && n_frac < 1e-6
                 && p.props().bio_utility > 0.2
-                && let Some(sp) = catalog.plants.first()
             {
-                found = Some((ai, k, sp.id, sp.base_traits));
+                found = Some((ai, k));
                 break 'outer;
             }
         }
     }
-    let Some((ai, k, species, base)) = found else { return };
-    let traits = sim
+    let Some((ai, k)) = found else { return };
+    let parent_genome = sim
         .ecology
         .plants
         .iter()
-        .filter(|p| p.species_id == species)
+        .filter(|p| p.genome.harvest_is_edible())
         .min_by(|a, b| a.pos.distance_2d_m(pos).total_cmp(&b.pos.distance_2d_m(pos)).then(a.id.cmp(&b.id)))
-        .map_or(base, |p| p.traits);
+        .map_or_else(FloraGenome::default, |p| p.genome);
     exert_into_patch(sim, idx, 2000.0 * ctx.effort(), table);
     sim.check_for_pruning(ai);
     let frac = (0.05 / sim.assemblies[ai].parts[k].dry_kg().max(1e-9)).min(1.0);
@@ -531,7 +554,7 @@ fn plant_seed(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable,
     sim.region.patches[pi].ground.soil_water_kg += slice.water_kg;
     sim.region.patches[pi].add_heat(slice.heat_j);
     let mut rng = SplitMix64::new(sim.humans[idx].rng.next_u64());
-    if !sim.ecology.plant_seed_cultivated(species, pos, traits, kg, capacity, &mut rng) {
+    if !sim.ecology.plant_seed(pos, parent_genome, true, 33, kg, capacity, &mut rng) {
         sim.region.patches[pi].ground.add_loose_matter(&slice.matter);
     }
 }

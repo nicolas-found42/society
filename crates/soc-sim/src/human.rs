@@ -15,6 +15,7 @@
 //! Temperatures, reserves and drives are derived from the stores, never set directly.
 
 use serde::{Deserialize, Serialize};
+use soc_biology::HumanAnatomy;
 use soc_core::{AgentId, CanonicalHasher, Inventory, SplitMix64, WorldPos};
 use soc_matter::{MaterialTable, chem};
 use soc_mind::{AgentMind, BodyDrives};
@@ -182,9 +183,9 @@ pub struct HumanAgent {
     pub injury_0_1: f32,
     pub fatigue_0_1: f32,
     pub illness_load_0_1: f32,
-    pub active_germ_idx: Option<u8>,
-    /// Acquired immunity per germ species [0..1].
-    pub immunity: [f32; 5],
+    /// Full 8-compartment functional anatomy: Head/Senses, Torso Organs, Gut, Circulatory/Immune
+    /// (with 32-bit adaptive epitope memory), Left/Right Manipulators, Legs/Locomotion, and 5 SkinZones.
+    pub anatomy: HumanAnatomy,
     /// Days pregnant (real 270-day gestation).
     pub pregnant_days: Option<f32>,
     pub partner_id: Option<AgentId>,
@@ -230,8 +231,7 @@ impl HumanAgent {
             injury_0_1: 0.0,
             fatigue_0_1: 0.1,
             illness_load_0_1: 0.0,
-            active_germ_idx: None,
-            immunity: [0.1; 5],
+            anatomy: HumanAnatomy::new(0.0),
             pregnant_days: None,
             partner_id: None,
             last_work_j: 0.0,
@@ -292,7 +292,6 @@ impl HumanAgent {
         h.parent_a = Some(parent_a);
         h.parent_b = Some(parent_b);
         h.generation = generation;
-        h.immunity = [0.05; 5];
         h.fatigue_0_1 = 0.2;
         h.tissue_kg = tissue_kg;
         h.water_kg = water_kg;
@@ -373,7 +372,7 @@ impl HumanAgent {
         1.8 * self.size_factor().powf(0.67)
     }
 
-    /// Refresh derived values from the stores.
+    /// Refresh derived values from the stores and synchronize 8-compartment anatomical mirrors.
     pub fn sync(&mut self, table: &MaterialTable) {
         let c = self.heat_capacity_j_k(table);
         self.heat_j = self.heat_j.max(0.0);
@@ -382,6 +381,19 @@ impl HumanAgent {
         let e = tissue_energy_j_per_kg(table);
         self.energy_kcal = ((self.tissue_kg - STARVATION_FLOOR * nt).max(0.0) * e / 4184.0) as f32;
         self.water_liters = (self.water_kg - DEHYDRATION_FLOOR * nw).max(0.0) as f32;
+        self.anatomy.torso_organs.sync_to_tissue_kg(self.tissue_kg, nt);
+        self.anatomy.torso_organs.temp_k = self.body_temp_k;
+        let legacy_gut_kg: f64 = self.gut.iter().map(|g| g.1).sum();
+        self.anatomy.sync_gut_contents(&self.gut_matter, legacy_gut_kg);
+    }
+
+    /// Refresh legacy scalar projections (`health_0_1`, `injury_0_1`, `illness_load_0_1`) strictly
+    /// from the 8-compartment [`HumanAnatomy`].
+    #[inline]
+    pub fn sync_anatomy_scalars(&mut self) {
+        self.health_0_1 = self.anatomy.torso_organs.organ_function_0_1;
+        self.injury_0_1 = self.anatomy.nociceptive_pain_0_1();
+        self.illness_load_0_1 = self.anatomy.circulatory_immune.total_illness_load();
     }
 
     /// Fraction of nominal tissue present (1.0 = well fed lean body).
@@ -441,6 +453,7 @@ impl HumanAgent {
             && self.injury_0_1.is_finite()
             && self.fatigue_0_1.is_finite()
             && self.illness_load_0_1.is_finite()
+            && self.anatomy.is_valid()
     }
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
@@ -473,10 +486,7 @@ impl HumanAgent {
         hasher.write_f32(self.injury_0_1);
         hasher.write_f32(self.fatigue_0_1);
         hasher.write_f32(self.illness_load_0_1);
-        hasher.write_u8(self.active_germ_idx.unwrap_or(u8::MAX));
-        for im in self.immunity {
-            hasher.write_f32(im);
-        }
+        self.anatomy.hash_into(hasher);
         hasher.write_f32(self.pregnant_days.unwrap_or(-1.0));
         hasher.write_u64(self.partner_id.map_or(0, AgentId::raw));
         for drive in [

@@ -19,11 +19,11 @@ use soc_core::observability::{EventLevel, OpContext, events, record_event, recor
 use soc_core::{
     AgeProfile, AgentId, AssemblyId, CadenceTier, CanonicalHasher, ComputeBackendKind, DirtyChunkHasher,
     DropZoneSpec, EnergyLedger, FlatSpatialGrid, HybridComputeDispatcher, Inventory, IslandPartition, MassLedger,
-    PartId, SandboxKitItem, ScenarioConfig, SeedStreams, SexDistribution, SimTime, SleepRegistry, SplitMix64,
-    StartKit, StreamDomain, WorldPos, merkle_root_from_leaves,
+    PartId, SandboxKitItem, ScenarioConfig, SeedStreams, SexDistribution, SimTime, SkinZone, SleepRegistry,
+    SplitMix64, StartKit, StreamDomain, WorldPos, merkle_root_from_leaves,
 };
-use soc_biology::{EcologyState, SpeciesCatalog};
-use soc_matter::{MaterialMix, MaterialTable, chem};
+use soc_biology::{EcologyState, evaluate_garment_protection};
+use soc_matter::{MaterialMix, MaterialTable, MicrobeGenome, MicrobePopulation, TransmissionVector, chem};
 use soc_mind::{ExperimentStrategy, IntendedAction, ObsVec, mutual_intelligibility};
 use soc_objects::{
     AssemblyInstance, PartGeometry, PhysicalPart, evaluate_cavity, has_electrical_activity,
@@ -261,7 +261,7 @@ impl ActionObjects {
             objects.set_id_index(a.instance_id, i as u32);
             if let Some(holder) = a.holder {
                 objects.add_held(holder, a.instance_id);
-            } else {
+            } else if a.worn_by.is_none() {
                 let patch = region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
                 objects.loose_by_patch[patch].push(a.instance_id);
             }
@@ -792,8 +792,8 @@ impl Simulation {
         let mut i = 0;
         while i < self.assemblies.len() {
             let a = &self.assemblies[i];
-            let theirs = a.holder.is_some_and(|hid| members.contains(&hid));
-            let at_home = a.holder.is_none() && people.iter().any(|h| h.pos.distance_2d_m(a.pos) <= 10.0);
+            let theirs = a.owner_agent().is_some_and(|hid| members.contains(&hid));
+            let at_home = !a.is_carried_or_worn() && people.iter().any(|h| h.pos.distance_2d_m(a.pos) <= 10.0);
             if theirs || at_home {
                 goods.push(self.assemblies.remove(i));
             } else {
@@ -1114,7 +1114,6 @@ impl Simulation {
 
     pub fn step_with_dt(&mut self, dt_s: f64, tier: CadenceTier) -> StepResult {
         let table = MaterialTable::builtin().expect("builtin 200-material table");
-        let catalog = SpeciesCatalog::builtin_ref();
         self.time.advance(dt_s);
         self.dirty_hasher.mark_dirty(0);
 
@@ -1194,13 +1193,13 @@ impl Simulation {
         let any_human_ran = due_count > 0;
         if any_human_ran {
             // === STAGE 3: Bodies & senses ===
-            self.stage3_bodies(&dts, table, catalog);
+            self.stage3_bodies(&dts, table);
 
             // === STAGE 4: Minds (parallel per-index buffer, writes intentions ONLY) ===
             let intents = self.stage4_minds_parallel(slot_end, &dts);
 
             // === STAGE 5: Resolve & act (strictly ascending AgentId order) ===
-            self.stage5_resolve_and_act(&intents, &dts, table, catalog);
+            self.stage5_resolve_and_act(&intents, &dts, table);
 
             // Refresh spatial human grid once after Stage 5 movement so Stage 6 reproduction and
             // the next tick's Stage 3 both see exact current positions identically!
@@ -1282,7 +1281,7 @@ impl Simulation {
         let mut any_potential = false;
         let mut any_needs_update = false;
         for a in &self.assemblies {
-            if a.holder.is_none()
+            if !a.is_carried_or_worn()
                 && (a.cavity.is_some()
                     || a.parts.len() >= 3
                     || a.parts.iter().any(|p| p.geom.hollow_vol_m3 > 0.0 || p.mass_kg >= 25.0))
@@ -1291,7 +1290,7 @@ impl Simulation {
                 if a.cavity_sig.0 == 0 || a.cavity_geom_sig() != a.cavity_sig.0 {
                     any_needs_update = true;
                 }
-            } else if a.holder.is_some() && a.cavity.is_some() {
+            } else if a.is_carried_or_worn() && a.cavity.is_some() {
                 any_needs_update = true;
             }
         }
@@ -1309,7 +1308,7 @@ impl Simulation {
             }
         }
         for a in &mut self.assemblies {
-            if a.holder.is_some() {
+            if a.is_carried_or_worn() {
                 a.cavity = None;
                 continue;
             }
@@ -1674,7 +1673,7 @@ impl Simulation {
     // ------------------------------------------------------------------------------------------
 
     #[inline(never)]
-    fn stage3_bodies(&mut self, dts: &[f64], table: &MaterialTable, catalog: &SpeciesCatalog) {
+    fn stage3_bodies(&mut self, dts: &[f64], table: &MaterialTable) {
         let has_grid = self.action_objects.is_some();
         let living: Vec<(AgentId, WorldPos)> = if has_grid {
             Vec::new()
@@ -1701,14 +1700,13 @@ impl Simulation {
             }
         }
 
-        // Pre-collect living unhabituated predators, shelter enclosures, and warm loose objects ONCE
-        // so Stage 3 never calls `nearby_assemblies` per human (huge win when thousands of cold parts exist).
+        // Pre-collect living unhabituated predators (via continuous FaunaNeuralReflex), shelters, and warm loose objects ONCE.
         let active_predators: SmallVec<[(WorldPos, f32); 16]> = self
             .ecology
             .animals
             .iter()
-            .filter(|a| !a.dead && a.is_predator && a.habituated_0_1 < 0.5)
-            .map(|a| (a.pos, a.traits.aggression_0_1))
+            .filter(|a| !a.dead && a.is_predator && a.reflex.calm_trust_0_1() < 0.5)
+            .map(|a| (a.pos, a.genome.aggression_0_1()))
             .collect();
         type ShelterEntry = (WorldPos, (f32, f32, f32));
         let shelter_enclosures: SmallVec<[ShelterEntry; 16]> = self
@@ -1779,7 +1777,10 @@ impl Simulation {
             };
             let shelter_r = enc.map_or(0.0, |e| f64::from(e.0) * 0.5) + huddle;
             let held = self.held_indices(id);
-            let (cover_r, cover_frac) = self.clothing(&held, table, &self.humans[idx]);
+            // Wearable protection comes strictly from assemblies attached to SkinZones (never held items!).
+            let (cover_r, cover_frac, wind_block, rain_block) = self.humans[idx].anatomy.effective_skin_protection();
+            let eff_wind = wind * (1.0 - wind_block);
+            let eff_wet = wet && rain_block < 0.65;
 
             // --- Reflexes BEFORE coupled digestion/metabolism: a person carrying food or water
             // in hand mouths/sips during the interval so digestion offsets multi-hour metabolic burn.
@@ -1806,8 +1807,8 @@ impl Simulation {
                     h,
                     patch,
                     &mut self.mass_ledger,
-                    wind,
-                    wet,
+                    eff_wind,
+                    eff_wet,
                     cover_r,
                     cover_frac,
                     shelter_r,
@@ -1815,6 +1816,12 @@ impl Simulation {
                     insensible_kg_s,
                     dt_s,
                     table,
+                );
+                h.anatomy.update_skin_thermal(
+                    h.body_temp_k,
+                    patch.air.temp_k,
+                    if sheltered { 0.0 } else { rain },
+                    dt_days,
                 );
             }
             {
@@ -1872,36 +1879,53 @@ impl Simulation {
             }
             if burn_pain > 0.0 {
                 let h = &mut self.humans[idx];
-                h.injury_0_1 = (h.injury_0_1 + burn_pain.min(1.0) * 0.05).min(1.0);
-                h.health_0_1 = (h.health_0_1 - burn_pain.min(1.0) * 0.02).max(0.0);
+                let p = burn_pain.min(1.0);
+                h.anatomy.right_manipulator.apply_trauma(p * 0.14, 0.0);
+                h.anatomy.skin_zone_mut(SkinZone::Arms).wound_0_1 =
+                    (h.anatomy.skin_zone(SkinZone::Arms).wound_0_1 + p * 0.10).min(1.0);
+                h.anatomy.torso_organs.organ_function_0_1 =
+                    (h.anatomy.torso_organs.organ_function_0_1 - p * 0.02).max(0.0);
+                h.sync_anatomy_scalars();
             }
 
             // --- Nursing and pregnancy ---
             self.nurse_and_gestate(idx, dt_s, table);
 
-            // --- Illness (Subsystem J) ---
+            // --- 8-Compartment Adaptive Epitope Immunity & Organ Function ---
             {
-                let disease = self.config.ecology.pathogen_virulence;
+                let virulence = self.config.ecology.pathogen_virulence;
+                let patch_o2_frac = {
+                    let a = &self.region.patches[pi].air;
+                    let tot = (a.inert_kg + a.o2_kg + a.co2_kg + a.water_vapor_kg).max(1.0);
+                    (a.o2_kg / tot) as f32
+                };
                 let h = &mut self.humans[idx];
-                if let Some(g_idx) = h.active_germ_idx {
-                    let germ = &catalog.germs[(g_idx as usize).min(catalog.germs.len() - 1)];
-                    let nutrition = (h.tissue_ratio() as f32).clamp(0.3, 1.0);
-                    let resist = (h.traits.disease_resistance + h.immunity[g_idx as usize]) * nutrition;
-                    let fever = ((h.body_temp_k - 310.15) / 2.0).clamp(0.0, 0.5);
-                    let delta = (germ.virulence_0_1 * disease - resist * (0.95 + fever)) * 0.16 * dt_days;
-                    h.illness_load_0_1 = (h.illness_load_0_1 + delta).clamp(0.0, 1.0);
-                    if h.illness_load_0_1 < 0.04 {
-                        h.active_germ_idx = None;
-                        h.illness_load_0_1 = 0.0;
-                        h.immunity[g_idx as usize] = (h.immunity[g_idx as usize] + 0.35).min(0.95);
-                    } else {
-                        h.health_0_1 = (h.health_0_1 - h.illness_load_0_1 * 0.06 * dt_days).clamp(0.0, 1.0);
-                    }
-                } else if h.tissue_ratio() > 0.8 && h.water_ratio() > 0.92 {
-                    h.illness_load_0_1 = (h.illness_load_0_1 - 0.2 * dt_days).max(0.0);
-                    h.injury_0_1 = (h.injury_0_1 - 0.08 * dt_days).max(0.0);
-                    h.health_0_1 = (h.health_0_1 + 0.05 * dt_days).min(1.0);
-                }
+                let tissue_ratio = h.tissue_ratio();
+                let water_ratio = h.water_ratio();
+                let nutrition = (tissue_ratio as f32).clamp(0.3, 1.0);
+                let immune_dmg = if !h.anatomy.circulatory_immune.active_infections.is_empty()
+                    || h.anatomy.circulatory_immune.toxin_load_0_1 > 0.0
+                    || h.anatomy.circulatory_immune.sepsis_0_1 > 0.0
+                {
+                    h.anatomy.circulatory_immune.step_immune(
+                        h.traits.disease_resistance,
+                        nutrition,
+                        h.body_temp_k,
+                        virulence,
+                        dt_days,
+                    )
+                } else {
+                    0.0
+                };
+                h.anatomy.update_organ_function(
+                    tissue_ratio,
+                    water_ratio,
+                    h.body_temp_k,
+                    patch_o2_frac,
+                    immune_dmg,
+                    dt_days,
+                );
+                h.sync_anatomy_scalars();
                 // Tiredness eases slowly even awake, faster when resting (Rest operator).
                 h.fatigue_0_1 = (h.fatigue_0_1 - 0.05 * dt_days).max(0.0);
             }
@@ -1919,9 +1943,20 @@ impl Simulation {
                         && !near_fire
                         && h.rng.next_f32() < 0.06 * self.config.ecology.predator_density * dt_days
                     {
-                        let dmg = 0.30 * agg;
-                        h.injury_0_1 = (h.injury_0_1 + dmg).min(1.0);
-                        h.health_0_1 = (h.health_0_1 - dmg).max(0.0);
+                        let torso_armor = h.anatomy.skin_zone(SkinZone::Torso).armor_mohs;
+                        let mitigation = (1.0 / (1.0 + 0.18 * torso_armor)).clamp(0.25, 1.0);
+                        let dmg = 0.30 * agg * mitigation;
+                        let hit_limb = h.rng.next_usize(3);
+                        match hit_limb {
+                            0 => h.anatomy.left_manipulator.apply_trauma(dmg * 0.9, dmg * 0.3),
+                            1 => h.anatomy.right_manipulator.apply_trauma(dmg * 0.9, dmg * 0.3),
+                            _ => h.anatomy.legs_locomotion.apply_trauma(dmg * 0.9, dmg * 0.35),
+                        }
+                        h.anatomy.skin_zone_mut(SkinZone::Torso).wound_0_1 =
+                            (h.anatomy.skin_zone(SkinZone::Torso).wound_0_1 + dmg * 0.5).min(1.0);
+                        h.anatomy.torso_organs.organ_function_0_1 =
+                            (h.anatomy.torso_organs.organ_function_0_1 - dmg).max(0.0);
+                        h.sync_anatomy_scalars();
                         if h.health_0_1 <= 0.0 {
                             h.death_cause = Some(DeathCause::Wildlife);
                         }
@@ -2014,27 +2049,63 @@ impl Simulation {
         }
     }
 
-    /// Insulation of worn covers: held sheet-like parts made of poor heat conductors.
-    fn clothing(&self, held: &[usize], table: &MaterialTable, h: &HumanAgent) -> (f64, f64) {
-        let mut area = 0.0;
-        let mut r_weighted = 0.0;
-        for &ai in held {
-            for p in &self.assemblies[ai].parts {
-                let a = f64::from(p.geom.length_m * p.geom.width_m);
-                if p.geom.thickness_m < 0.03 && a >= 0.2 {
-                    let k = f64::from(p.effective_props(table).thermal_cond_w_mk).max(0.02);
-                    let r = f64::from(p.geom.thickness_m) / k;
-                    area += a;
-                    r_weighted += r * a;
-                }
+    /// Physically attach an assembly onto a human [`SkinZone`] as a wearable garment.
+    /// Thermal, wind, rain, and armor protection derive strictly from the attached parts' geometry
+    /// and material properties (replacing the held-item `clothing()` heuristic!).
+    pub fn attach_garment(&mut self, human_idx: usize, zone: SkinZone, asm_idx: usize) -> bool {
+        if human_idx >= self.humans.len() || !self.humans[human_idx].alive || asm_idx >= self.assemblies.len() {
+            return false;
+        }
+        let agent_id = self.humans[human_idx].id;
+        let pos = self.humans[human_idx].pos;
+        let a = &self.assemblies[asm_idx];
+        let reachable = a.holder == Some(agent_id)
+            || (!a.is_carried_or_worn() && a.pos.distance_2d_m(pos) <= REACH_M);
+        if !reachable || a.parts.is_empty() {
+            return false;
+        }
+        // Detach any existing garment on that zone first so it drops cleanly to the ground.
+        if self.humans[human_idx].anatomy.skin_zone(zone).worn_assembly.is_some() {
+            self.detach_garment(human_idx, zone);
+        }
+        let aid = self.assemblies[asm_idx].instance_id;
+        let old_holder = self.assemblies[asm_idx].holder.take();
+        if let Some(objects) = &mut self.action_objects {
+            if let Some(h) = old_holder {
+                objects.remove_held(h, aid);
+            } else {
+                let pi = self.region.patch_index_at_pos(self.assemblies[asm_idx].pos.x_m, self.assemblies[asm_idx].pos.y_m);
+                objects.remove_loose(pi, aid);
             }
         }
-        if area <= 0.0 {
-            return (0.0, 0.0);
+        self.assemblies[asm_idx].worn_by = Some((agent_id, zone));
+        self.assemblies[asm_idx].pos = pos;
+        let metrics = evaluate_garment_protection(&self.assemblies[asm_idx], zone);
+        self.humans[human_idx].anatomy.skin_zone_mut(zone).apply_garment(aid, metrics);
+        self.dirty_hasher.mark_dirty(18);
+        self.dirty_hasher.mark_dirty(19);
+        true
+    }
+
+    /// Physically remove a worn garment from `zone`, placing it loose at the wearer's feet.
+    pub fn detach_garment(&mut self, human_idx: usize, zone: SkinZone) -> Option<usize> {
+        if human_idx >= self.humans.len() {
+            return None;
         }
-        // Fur and fiber trap a still-air layer under the cover.
-        let r = r_weighted / area + 0.1;
-        (r, (area / h.surface_area_m2()).min(1.0))
+        let aid = self.humans[human_idx].anatomy.skin_zone(zone).worn_assembly?;
+        let pos = self.humans[human_idx].pos;
+        self.humans[human_idx].anatomy.skin_zone_mut(zone).clear_garment();
+        let ai = self.assembly_index(aid)?;
+        self.assemblies[ai].worn_by = None;
+        self.assemblies[ai].holder = None;
+        self.assemblies[ai].pos = pos;
+        if let Some(objects) = &mut self.action_objects {
+            let pi = self.region.patch_index_at_pos(pos.x_m, pos.y_m);
+            objects.insert_loose(pi, aid);
+        }
+        self.dirty_hasher.mark_dirty(18);
+        self.dirty_hasher.mark_dirty(19);
+        Some(ai)
     }
 
     /// Exact mass- and energy-conserving sustenance for a calm sleep-island human waking from a
@@ -2161,14 +2232,16 @@ impl Simulation {
         let sip_budget_kg = (2.5 * dt_days).clamp(0.5, 12.0);
         for &ai in held {
             if thirsty {
-                let mut dirty = false;
+                let mut exposed: Option<MicrobePopulation> = None;
                 self.check_for_pruning(ai);
                 if let Some(part) = self.assemblies[ai].parts.iter_mut().find(|p| p.free_liquid_kg() > 0.0) {
-                    body::drink_from_part(&mut self.humans[idx], part, sip_budget_kg, table);
-                    dirty = part.microbe_load > 0.5;
+                    let drank = body::drink_from_part(&mut self.humans[idx], part, sip_budget_kg, table);
+                    if drank > 0.0 && part.microbes.load_0_1 > 0.35 {
+                        exposed = Some(part.microbes);
+                    }
                 }
-                if dirty {
-                    self.infect(idx, 0);
+                if let Some(pm) = exposed {
+                    self.expose_human_microbe(idx, pm.genome, pm.load_0_1);
                 }
             }
             if hungry && remaining_bite > 0.02 {
@@ -2188,7 +2261,7 @@ impl Simulation {
                 let part = &mut self.assemblies[ai].parts[slot];
                 let taken_kg = remaining_bite.min(part.total_kg());
                 let frac = (taken_kg / part.total_kg().max(1e-9)).min(1.0);
-                let microbes = part.microbe_load;
+                let microbes = part.microbes;
                 let slice = part.take_fraction(frac);
                 self.eat_food_slice_with_room(idx, pi, slice, microbes, remaining_bite, table);
                 remaining_bite = (remaining_bite - taken_kg).max(0.0);
@@ -2206,11 +2279,11 @@ impl Simulation {
         idx: usize,
         pi: usize,
         slice: soc_objects::PartSlice,
-        microbe_load: f32,
+        microbes: MicrobePopulation,
         table: &MaterialTable,
     ) -> body::Meal {
         let room = self.humans[idx].gut_room_kg();
-        self.eat_food_slice_with_room(idx, pi, slice, microbe_load, room, table)
+        self.eat_food_slice_with_room(idx, pi, slice, microbes, room, table)
     }
 
     pub(crate) fn eat_food_slice_with_room(
@@ -2218,7 +2291,7 @@ impl Simulation {
         idx: usize,
         pi: usize,
         slice: soc_objects::PartSlice,
-        microbe_load: f32,
+        microbes: MicrobePopulation,
         room_kg: f64,
         table: &MaterialTable,
     ) -> body::Meal {
@@ -2227,20 +2300,22 @@ impl Simulation {
         patch.ground.add_loose_matter(&meal.waste_matter);
         if meal.toxic_dose > 0.0 {
             let h = &mut self.humans[idx];
+            h.anatomy.ingest_toxin_dose(meal.toxic_dose);
             let harm = (meal.toxic_dose * 4.0).min(1.0) as f32;
-            h.health_0_1 = (h.health_0_1 - harm * 0.5).max(0.0);
-            h.illness_load_0_1 = (h.illness_load_0_1 + harm * 0.4).min(1.0);
+            h.anatomy.torso_organs.organ_function_0_1 =
+                (h.anatomy.torso_organs.organ_function_0_1 - harm * 0.5).max(0.0);
+            h.sync_anatomy_scalars();
             if h.health_0_1 <= 0.0 {
                 h.death_cause = Some(DeathCause::Illness);
             }
         }
-        if microbe_load > 0.5 {
-            self.infect(idx, 1);
+        if microbes.load_0_1 > 0.40 {
+            self.expose_human_microbe(idx, microbes.genome, microbes.load_0_1);
         }
         meal
     }
 
-    /// Swallow food, book the digestion, drop waste, and apply toxins and germs.
+    /// Swallow food, book the digestion, drop waste, and apply toxins and microbial exposure.
     #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn eat_food(
         &mut self,
@@ -2275,28 +2350,49 @@ impl Simulation {
         }
         if meal.toxic_dose > 0.0 {
             let h = &mut self.humans[idx];
+            h.anatomy.ingest_toxin_dose(meal.toxic_dose);
             let harm = (meal.toxic_dose * 4.0).min(1.0) as f32;
-            h.health_0_1 = (h.health_0_1 - harm * 0.5).max(0.0);
-            h.illness_load_0_1 = (h.illness_load_0_1 + harm * 0.4).min(1.0);
+            h.anatomy.torso_organs.organ_function_0_1 =
+                (h.anatomy.torso_organs.organ_function_0_1 - harm * 0.5).max(0.0);
+            h.sync_anatomy_scalars();
             if h.health_0_1 <= 0.0 {
                 h.death_cause = Some(DeathCause::Illness);
             }
         }
-        if microbe_load > 0.5 {
-            self.infect(idx, 1);
+        if microbe_load > 0.45 {
+            let mut rng = SplitMix64::new(self.humans[idx].rng.next_u64());
+            let g = MicrobeGenome::random_host_pathogen(
+                &mut rng,
+                TransmissionVector::Foodborne,
+                self.config.ecology.pathogen_virulence,
+            );
+            self.expose_human_microbe(idx, g, microbe_load);
         }
         meal
     }
 
-    pub(crate) fn infect(&mut self, idx: usize, germ: u8) {
-        let strength = self.config.ecology.pathogen_virulence * self.config.ecology.pathogen_diversity.sqrt();
+    /// Expose a human to a continuous-genome microbial strain with 32-bit surface epitope matching!
+    pub fn expose_human_microbe(&mut self, idx: usize, mut genome: MicrobeGenome, dose_0_1: f32) -> bool {
+        if idx >= self.humans.len() || !self.humans[idx].alive {
+            return false;
+        }
+        let strength = (self.config.ecology.pathogen_virulence * self.config.ecology.pathogen_diversity.sqrt()).clamp(0.1, 3.0);
         let mut_rate = self.config.hazards.novel_pathogen_mutation_rate;
         let h = &mut self.humans[idx];
-        let eff_immunity = (h.immunity[germ as usize] / (1.0 + 0.12 * (mut_rate - 1.0).max(0.0))).clamp(0.0, 0.95);
-        if h.active_germ_idx.is_none() && h.rng.next_f32() < 0.25 * strength * (1.0 - eff_immunity) {
-            h.active_germ_idx = Some(germ);
-            h.illness_load_0_1 = 0.25;
+        if mut_rate > 1.0 && h.rng.next_f32() < ((mut_rate - 1.0) * 0.15).clamp(0.0, 0.5) {
+            genome = genome.mutate(mut_rate, &mut h.rng);
         }
+        let roll = h.rng.next_f32();
+        let established = h.anatomy.circulatory_immune.expose_microbe(
+            genome,
+            (dose_0_1 * strength * 0.65).clamp(0.0, 1.0),
+            h.traits.disease_resistance,
+            roll,
+        );
+        if established {
+            h.sync_anatomy_scalars();
+        }
+        established
     }
 
     fn nurse_and_gestate(&mut self, idx: usize, dt_s: f64, table: &MaterialTable) {
@@ -2568,7 +2664,6 @@ impl Simulation {
         intents: &[Option<IntendedAction>],
         dts: &[f64],
         table: &MaterialTable,
-        catalog: &SpeciesCatalog,
     ) {
         let world_span = f64::from(self.region.size) * self.region.patch_size_m;
         let mut instrument_positions: SmallVec<[WorldPos; 32]> = self
@@ -2647,7 +2742,7 @@ impl Simulation {
                 intent,
             };
             let asm_before = self.assemblies.len();
-            let outcome = execute_operator(self, intent.op, op_ctx, &obs_a, table, catalog);
+            let outcome = execute_operator(self, intent.op, op_ctx, &obs_a, table);
             if matches!(intent.op, soc_mind::ActionOp::TransferMatter | soc_mind::ActionOp::ApplySustainedForce) {
                 instrument_positions.clear();
                 instrument_positions.extend(
@@ -2663,10 +2758,7 @@ impl Simulation {
                     }
                 }
             }
-            let h_pos = self.humans[idx].pos;
-            for i in self.held_indices(agent_id) {
-                self.move_assembly(i, h_pos);
-            }
+            self.sync_held_positions(agent_id);
             self.prune_empty_assemblies_deferred();
 
             if intent.strategy != ExperimentStrategy::SurvivalReflex || outcome.pain_incurred > 0.0 || outcome.utility_magnitude() > 0.0 {
@@ -3013,12 +3105,10 @@ impl Simulation {
             } else if h.body_temp_k <= 297.0 || h.body_temp_k >= 316.5 {
                 Some(DeathCause::Thermal)
             } else if h.illness_load_0_1 >= 0.98
-                || (h.health_0_1 <= 0.0 && h.active_germ_idx.is_some())
+                || h.health_0_1 <= 0.0
                 || (h.age_days >= 70.0 * 365.0 && f64::from(h.rng.next_f32()) < 0.0004 * f64::from(dt_days) * (h.age_days / 365.0 - 69.0))
             {
                 Some(DeathCause::Illness)
-            } else if h.health_0_1 <= 0.0 {
-                Some(DeathCause::Wildlife)
             } else {
                 None
             };
@@ -3063,6 +3153,9 @@ impl Simulation {
             self.region.patches[gpi].ground.add_loose_matter(&gut_matter);
             for i in self.held_indices(aid) {
                 self.set_holder(i, None);
+            }
+            for zone in SkinZone::ALL {
+                self.detach_garment(idx, zone);
             }
             self.deaths_by_cause[c as usize] += 1;
             let unrecorded = self.humans[idx]
@@ -3616,12 +3709,12 @@ impl Simulation {
         v
     }
 
-    /// Nearest loose (unheld) assembly within `radius` of `pos` passing `filter`.
+    /// Nearest loose (unheld and unworn) assembly within `radius` of `pos` passing `filter`.
     pub(crate) fn nearest_loose<F: Fn(&AssemblyInstance) -> bool>(&self, pos: WorldPos, radius: f64, filter: F) -> Option<usize> {
         self.nearby_loose_assemblies(pos, radius)
             .into_iter()
             .map(|i| (i, &self.assemblies[i]))
-            .filter(|(_, a)| a.holder.is_none() && !a.parts.is_empty() && filter(a))
+            .filter(|(_, a)| !a.is_carried_or_worn() && !a.parts.is_empty() && filter(a))
             .min_by(|(_, a), (_, b)| {
                 a.pos
                     .distance_2d_m(pos)
@@ -3631,11 +3724,11 @@ impl Simulation {
             .map(|(i, _)| i)
     }
 
-    /// Loose (`holder.is_none()`) assembly indices within a circle using O(1) `loose_by_patch`.
+    /// Loose (`!is_carried_or_worn()`) assembly indices within a circle using O(1) `loose_by_patch`.
     pub(crate) fn nearby_loose_assemblies(&self, pos: WorldPos, radius: f64) -> SmallVec<[usize; 32]> {
         let near = |&i: &usize| {
             let a = &self.assemblies[i];
-            a.holder.is_none() && !a.parts.is_empty() && a.pos.distance_2d_m(pos) <= radius
+            !a.is_carried_or_worn() && !a.parts.is_empty() && a.pos.distance_2d_m(pos) <= radius
         };
         let Some(objects) = &self.action_objects else {
             return (0..self.assemblies.len()).filter(near).collect();
@@ -3687,7 +3780,7 @@ impl Simulation {
 
     pub(crate) fn move_assembly(&mut self, i: usize, pos: WorldPos) {
         let a = &mut self.assemblies[i];
-        if a.holder.is_none()
+        if !a.is_carried_or_worn()
             && let Some(objects) = &mut self.action_objects
         {
             let old = self.region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
@@ -3737,14 +3830,22 @@ impl Simulation {
 
     pub(crate) fn sync_held_positions(&mut self, agent: AgentId) {
         let fast_idx = agent.raw().saturating_sub(1) as usize;
-        let pos = if self.humans.get(fast_idx).is_some_and(|h| h.id == agent) {
-            Some(self.humans[fast_idx].pos)
+        let h_idx = if self.humans.get(fast_idx).is_some_and(|h| h.id == agent) {
+            Some(fast_idx)
         } else {
-            self.humans.iter().find(|h| h.id == agent).map(|h| h.pos)
+            self.humans.iter().position(|h| h.id == agent)
         };
-        if let Some(pos) = pos {
+        if let Some(hi) = h_idx {
+            let pos = self.humans[hi].pos;
             for i in self.held_indices(agent) {
                 self.assemblies[i].pos = pos;
+            }
+            let worn_ids: [Option<AssemblyId>; 5] =
+                std::array::from_fn(|zi| self.humans[hi].anatomy.skin_zones[zi].worn_assembly);
+            for wid in worn_ids.into_iter().flatten() {
+                if let Some(ai) = self.assembly_index(wid) {
+                    self.assemblies[ai].pos = pos;
+                }
             }
         }
     }
@@ -3768,7 +3869,7 @@ impl Simulation {
             objects.set_id_index(asm.instance_id, idx as u32);
             if let Some(holder) = asm.holder {
                 objects.add_held(holder, asm.instance_id);
-            } else {
+            } else if asm.worn_by.is_none() {
                 let pi = self.region.patch_index_at_pos(asm.pos.x_m, asm.pos.y_m);
                 objects.loose_by_patch[pi].push(asm.instance_id);
             }
@@ -3853,10 +3954,16 @@ impl Simulation {
             return false;
         }
         let old_holder = self.assemblies[i].holder.take();
+        let old_worn = self.assemblies[i].worn_by.take();
+        if let Some((wearer_id, zone)) = old_worn
+            && let Some(h) = self.humans.iter_mut().find(|h| h.id == wearer_id)
+        {
+            h.anatomy.skin_zone_mut(zone).clear_garment();
+        }
         if let Some(objects) = &mut self.action_objects {
             if let Some(h) = old_holder {
                 objects.remove_held(h, aid);
-            } else {
+            } else if old_worn.is_none() {
                 objects.remove_loose(pi, aid);
             }
             objects.set_id_index(aid, u32::MAX);
@@ -3902,6 +4009,11 @@ impl Simulation {
         let pi = self.region.patch_index_at_pos(pos.x_m, pos.y_m);
         if !remove_depleted_parts(&mut self.assemblies[i], &mut self.region.patches[pi]) {
             return false;
+        }
+        if let Some((wearer_id, zone)) = self.assemblies[i].worn_by.take()
+            && let Some(h) = self.humans.iter_mut().find(|h| h.id == wearer_id)
+        {
+            h.anatomy.skin_zone_mut(zone).clear_garment();
         }
         self.assemblies.remove(i);
         true
@@ -4190,6 +4302,7 @@ mod tests {
         sim.observe_storage(false, table);
 
         let mut spoiled = sim.clone();
+        spoiled.assemblies[food].parts[0].microbes.load_0_1 = 1.0;
         spoiled.assemblies[food].parts[0].microbe_load = 1.0;
         spoiled.sky.season_factor = 1.0;
         spoiled.observe_storage(true, table);

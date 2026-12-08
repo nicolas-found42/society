@@ -3000,8 +3000,10 @@ name = "soc-biology"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "smallvec",
  "soc-core",
  "soc-matter",
+ "soc-objects",
  "soc-world",
 ]
 

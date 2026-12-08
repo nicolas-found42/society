@@ -66,7 +66,8 @@ fn apply_impulse(
         return;
     }
 
-    let blow_j = (22.0 * ctx.effort() * f64::from(sim.humans[idx].traits.strength)).clamp(4.0, 90.0);
+    let grip = f64::from(sim.humans[idx].anatomy.manipulator_grip_scale());
+    let blow_j = (22.0 * ctx.effort() * f64::from(sim.humans[idx].traits.strength) * grip).clamp(2.0, 90.0);
     let w = exert(sim, idx, blow_j, table);
     if w <= 1.0 {
         return;
@@ -156,7 +157,9 @@ fn apply_sustained_force(
         && !sim.assemblies[ai].parts.is_empty()
         && !sim.assemblies[bi].parts.is_empty()
     {
-        let work_j = (140.0 * ctx.effort() * (busy / 60.0).clamp(0.25, 8.0)).clamp(30.0, 1200.0);
+        let grip = f64::from(sim.humans[idx].anatomy.manipulator_grip_scale());
+        let prec = sim.humans[idx].anatomy.manipulator_precision_scale();
+        let work_j = (140.0 * ctx.effort() * grip * (busy / 60.0).clamp(0.25, 8.0)).clamp(15.0, 1200.0);
         let pa_props = sim.assemblies[ai].parts[0].props();
         let pb_props = sim.assemblies[bi].parts[0].props();
 
@@ -206,7 +209,7 @@ fn apply_sustained_force(
         let edge_before = sim.assemblies[bi].parts[0].geom.edge_radius_um;
         let dt_heat = rub_pair(sim, idx, ai, bi, work_j, busy, table);
         let a_copy = sim.assemblies[ai].parts[0].clone();
-        if evaluate_grind(&a_copy, &mut sim.assemblies[bi].parts[0], work_j as f32, table) {
+        if evaluate_grind(&a_copy, &mut sim.assemblies[bi].parts[0], (work_j as f32) * prec, table) {
             let edge_after = sim.assemblies[bi].parts[0].geom.edge_radius_um;
             sim.capabilities.record_edge(edge_after);
             outcome.sharpness_gain = ((edge_before - edge_after) / edge_before.max(1.0)).clamp(0.01, 0.5);

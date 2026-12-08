@@ -61,7 +61,7 @@ pub fn update_part_condition(
     // Fast LIQSS quiescence path: inert cool parts at ambient temperature & equilibrium moisture cost O(0).
     let dry = part.dry_kg();
     let hyg = f64::from(rates.hygroscopic_rate_per_day);
-    let absorb_cap = dry * (0.02 + 0.28 * hyg.min(1.0));
+    let absorb_cap = dry * if raining { 0.25 } else { 0.02 + 0.28 * hyg.min(1.0) };
     let boiling = f64::from(patch.air.water_boiling_point_k());
     let t_part0 = f64::from(part.temp_k);
     let target0 = if t_part0 >= boiling {
@@ -141,17 +141,13 @@ pub fn update_part_condition(
         part.sync();
     }
 
-    // 3. Thermal transformation (sterilization, cooking, silicate sintering/vitrification via gibbs.rs!).
+    // 3. Thermal transformation (cooking, silicate sintering/vitrification via gibbs.rs!).
     let t_part = part.temp_k;
     if t_part >= rates.thermal_change_onset_k {
         let excess = (t_part - rates.thermal_change_onset_k) / 100.0;
         let d_hist = (f64::from(rates.thermal_change_rate_per_s) * f64::from(1.0 + excess) * dt_s).clamp(0.0, 0.5) as f32;
         part.temp_history += d_hist;
         part.chem_change = (part.chem_change + d_hist).clamp(0.0, 1.0);
-        if t_part >= 345.0 {
-            let kill = (dt_s as f32 * 0.02 * ((t_part - 340.0) / 30.0).clamp(0.2, 5.0)).clamp(0.0, 0.99);
-            part.microbe_load *= 1.0 - kill;
-        }
         // High-temperature clay/silicate sintering & vitrification (> 900 K): fuses bonds & seals wall pores!
         if t_part >= 900.0 && part.matter.elem_kg[soc_matter::Element::Si as usize] > 1e-6 && part.matter.bonds.metallic < 0.3 {
             let ex = gibbs::step_sintering_vitrification(&mut part.matter, f64::from(t_part), dt_s);
@@ -164,22 +160,35 @@ pub fn update_part_condition(
         }
     }
 
-    // 4. Microbial growth & organic rot (exact 24-element conservation via `patch.decompose_sample`!).
-    if rates.decay_rate_per_day > 0.0 && part.temp_k > 274.0 && part.temp_k < 340.0 {
-        let temp_opt = (1.0 - ((part.temp_k - 305.0).abs() / 35.0)).clamp(0.05, 1.0);
-        let moist_factor = (part.moisture * 4.0).clamp(0.02, 1.0);
-        let enclosure_shield = if in_enclosure { 0.45 } else { 1.0 };
-        let growth = rates.decay_rate_per_day * temp_opt * moist_factor * enclosure_shield * decay_rate_scale * dt_days as f32;
-        part.microbe_load = (part.microbe_load + growth).clamp(0.0, 3.0);
-        part.chem_change = (part.chem_change + growth * 0.5).clamp(0.0, 1.0);
-        if part.microbe_load > 0.5 {
-            let frac = (f64::from(part.microbe_load - 0.5) * 0.05 * f64::from(temp_opt) * dt_days).clamp(0.0, 0.35);
-            if frac > 1e-6 && part.dry_kg() > 1e-5 {
-                let slice = part.take_fraction(frac);
-                patch.heat_j += slice.heat_j;
-                patch.ground.soil_water_kg += slice.water_kg;
-                patch.decompose_sample(&slice.matter);
+    // 4. Unified continuous-genome microbial dynamics: thermal boiling sterilization, osmotic salting
+    //    & drying preservation, anaerobic sugar fermentation (`gibbs::step_fermentation`), & spoilage!
+    if rates.decay_rate_per_day > 0.0 || part.microbes.load_0_1 > 0.0 {
+        let o2_frac = patch.air.o2_fraction() as f32;
+        let m_out = part.microbes.step_on_part(
+            &part.matter,
+            part.temp_k,
+            part.moisture,
+            o2_frac,
+            patch.sunlight_w_m2,
+            decay_rate_scale,
+            in_enclosure,
+            dt_s,
+        );
+        part.microbe_load = part.microbes.load_0_1;
+        if m_out.fermentation_drive > 0.0 && part.matter.bonds.carbohydrate > 0.25 {
+            let ex = gibbs::step_fermentation(&mut part.matter, part.moisture, f64::from(part.temp_k), dt_s);
+            if ex.kind.is_some() {
+                patch.air.co2_kg += ex.delta_co2_kg;
+                part.heat_j = (part.heat_j + ex.heat_released_j).max(0.0);
+                part.chem_change = (part.chem_change + 0.08).min(1.0);
+                part.sync();
             }
+        } else if m_out.decomposition_frac > 1e-6 && part.dry_kg() > 1e-5 {
+            part.chem_change = (part.chem_change + (m_out.decomposition_frac as f32) * 2.0).min(1.0);
+            let slice = part.take_fraction(m_out.decomposition_frac);
+            patch.heat_j += slice.heat_j;
+            patch.ground.soil_water_kg += slice.water_kg;
+            patch.decompose_sample(&slice.matter);
         }
     }
 
@@ -241,6 +250,7 @@ mod tests {
         let table = MaterialTable::builtin().unwrap();
         let geom = PartGeometry::from_box_and_edge(0.1, 0.1, 0.04, 0.5, 5000.0, 1.0);
         let mut meat = PhysicalPart::new(PartId(1), MaterialMix::pure(31), geom, 0.5, 380.0);
+        meat.microbes.load_0_1 = 0.4;
         meat.microbe_load = 0.4;
         let raw_bio = meat.props().bio_utility;
         let mut p = patch();

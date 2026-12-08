@@ -10,10 +10,10 @@ use crate::cavity::CavityState;
 use crate::marks::PhysicalMark;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use soc_core::{AgentId, AssemblyId, CanonicalHasher, Inventory, NUM_ELEMENTS, PartId, WorldPos};
+use soc_core::{AgentId, AssemblyId, CanonicalHasher, Inventory, NUM_ELEMENTS, PartId, SkinZone, WorldPos};
 use soc_matter::{
-    FRACS_WATER, MaterialMix, MaterialProps, MaterialTable, MatterSample, archetype_sample, chem,
-    describe_material_props,
+    FRACS_WATER, MaterialMix, MaterialProps, MaterialTable, MatterSample, MicrobePopulation,
+    archetype_sample, chem, describe_material_props,
 };
 
 /// Primitive 3D solid/cavity shape class of a [`PhysicalPart`].
@@ -321,7 +321,11 @@ pub struct PhysicalPart {
     /// Derived: water share of total mass (`0..1`).
     pub moisture: f32,
     pub temp_history: f32,
+    /// Mirror of `microbes.load_0_1` for fast property & sensory reads.
     pub microbe_load: f32,
+    /// Authoritative surface/internal continuous-genome microbial colony (spoilage, fermentation, pathogens).
+    #[serde(default)]
+    pub microbes: MicrobePopulation,
     pub chem_change: f32,
     /// Authoritative absorbed or contained water (`H2O`) in kg.
     pub water_kg: f64,
@@ -381,6 +385,7 @@ impl PhysicalPart {
             moisture: 0.0,
             temp_history: 0.0,
             microbe_load: 0.0,
+            microbes: MicrobePopulation::default(),
             chem_change: 0.0,
             water_kg: w,
             heat_j,
@@ -511,6 +516,7 @@ impl PhysicalPart {
         } else {
             0.0
         };
+        self.microbe_load = self.microbes.load_0_1;
         self.heat_j = self.heat_j.max(0.0);
         let c_tot = (self.cached_base.dry_heat_cap_j_k + self.water_kg * chem::WATER_SPECIFIC_HEAT).max(1e-9);
         let t = (self.heat_j / c_tot).max(2.7);
@@ -742,6 +748,7 @@ impl PhysicalPart {
             && self.temp_history >= 0.0
             && self.microbe_load.is_finite()
             && self.microbe_load >= 0.0
+            && self.microbes.is_valid()
             && (0.0..=1.0).contains(&self.chem_change)
             && self.electric_charge_c.is_finite()
             && self.angular_vel_rad_s.is_finite()
@@ -758,6 +765,7 @@ impl PhysicalPart {
         hasher.write_f32(self.moisture);
         hasher.write_f32(self.temp_history);
         hasher.write_f32(self.microbe_load);
+        self.microbes.hash_into(hasher);
         hasher.write_f32(self.chem_change);
         hasher.write_f64(self.water_kg);
         hasher.write_f64(self.heat_j);
@@ -930,9 +938,12 @@ pub struct AssemblyInstance {
     pub cavity: Option<CavityState>,
     /// Pure internal solver memoization over unchanged linear/digital sub-islands (no leaked names).
     pub cache: Option<BehaviorCache>,
-    /// Person carrying this assembly; its position follows theirs.
+    /// Person carrying this assembly in hand; held items NEVER count as worn `SkinZone` garments.
     #[serde(default)]
     pub holder: Option<AgentId>,
+    /// Person physically wearing this assembly attached to a [`SkinZone`] (`AttachDetachBody`, US #26).
+    #[serde(default)]
+    pub worn_by: Option<(AgentId, SkinZone)>,
     /// Simulated time (s) when this assembly was made or gathered.
     #[serde(default)]
     pub created_s: f64,
@@ -966,6 +977,7 @@ impl AssemblyInstance {
             cavity: None,
             cache: None,
             holder: None,
+            worn_by: None,
             created_s: 0.0,
             weathered_s: 0.0,
             cavity_sig: CavitySig(0),
@@ -1002,9 +1014,21 @@ impl AssemblyInstance {
         part_mass + joint_mass
     }
 
+    /// Whether this assembly is physically held in hand OR attached to a body `SkinZone`.
+    #[inline]
+    pub fn is_carried_or_worn(&self) -> bool {
+        self.holder.is_some() || self.worn_by.is_some()
+    }
+
+    /// Agent currently holding or wearing this assembly, if any.
+    #[inline]
+    pub fn owner_agent(&self) -> Option<AgentId> {
+        self.holder.or_else(|| self.worn_by.map(|(a, _)| a))
+    }
+
     /// Hydraulic barrier height (m) presented by a grounded, low-porosity solid structure (enables damming!).
     pub fn hydraulic_obstruction_m(&self) -> f32 {
-        if self.holder.is_some() {
+        if self.is_carried_or_worn() {
             return 0.0;
         }
         let solid_mass = self.total_mass_kg() as f32;
@@ -1110,6 +1134,14 @@ impl AssemblyInstance {
             hasher.write_u8(0);
         }
         hasher.write_u64(self.holder.map_or(0, AgentId::raw));
+        match self.worn_by {
+            Some((a, z)) => {
+                hasher.write_u8(1);
+                hasher.write_u64(a.raw());
+                hasher.write_u8(z as u8);
+            }
+            None => hasher.write_u8(0),
+        }
         hasher.write_f64(self.created_s);
         hasher.write_f64(self.weathered_s);
     }

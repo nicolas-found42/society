@@ -18,13 +18,23 @@
 //! 14. Pressure-gradient wind, orographic condensation/rain-shadow & snowpack freeze/melt conservation
 //! 15. Exact `i128` planetary-scale conservation ledger & 24-element integrity
 //! 16. `ComputeBackend` bit-exact CPU SIMD vs. Apple M5 Pro `wgpu` Metal 4 parity
+//! 17. Unified microbial water fouling, river flow flushing, and boiling sterilization
+//! 18. Salting/drying spoilage suppression & anaerobic fermentation (`0 µg` 24-element conservation)
+//! 19. Continuous 24-gene flora & 32-gene fauna genome heredity, non-shattering selection & neural reflex
+//! 20. Wearable `SkinZone` garment winter protection vs. bare & held-only (`attach_garment`)
+//! 21. Localized 8-compartment limb trauma independently impairing grip vs. locomotion speed
+//! 22. Adaptive 32-bit surface-epitope immunity (re-exposure protection + distant-strain evasion)
 
+use crate::engine::Simulation;
+use soc_biology::{FaunaGenome, FaunaNeuralReflex, FloraGenome, HumanAnatomy};
 use soc_core::{
     AssemblyId, ClimatePreset, ComputeBackend, CpuSimdBackend, DeltaAccumulator, EnergyLedger,
-    Inventory, MassLedger, PartId, SimTime, SplitMix64, WgpuBackend, WorldPos, j_to_uj,
+    Inventory, MassLedger, PartId, ScenarioConfig, SimTime, SkinZone, SplitMix64, WgpuBackend,
+    WorldPos, j_to_uj,
 };
 use soc_matter::{
-    BondTopology, Element, MaterialMix, MaterialTable, MatterSample, archetype_sample, gibbs,
+    BondTopology, Element, MaterialMix, MaterialTable, MatterSample, MicrobeGenome,
+    MicrobePopulation, TransmissionVector, archetype_sample, gibbs,
 };
 use soc_objects::{
     AssemblyInstance, PartGeometry, PhysicalJoint, PhysicalPart, apply_thermal_quench,
@@ -57,7 +67,7 @@ impl PhysicsLabReport {
     }
 }
 
-/// Execute the full 16-case headless Phase 2 Primitive Physics Lab suite deterministically.
+/// Execute the full 22-case headless Primitive Physics & Biology Lab suite deterministically.
 pub fn run_physics_lab() -> PhysicsLabReport {
     let table = MaterialTable::builtin().expect("builtin elemental basis");
     let cases = vec![
@@ -77,6 +87,12 @@ pub fn run_physics_lab() -> PhysicsLabReport {
         case_orographic_atmosphere_and_snowpack_conservation(table),
         case_i128_planetary_ledger_conservation(),
         case_compute_backend_cpu_gpu_parity(),
+        case_microbial_water_fouling_and_boiling(),
+        case_microbial_salting_drying_and_fermentation(table),
+        case_continuous_flora_and_fauna_genomes(),
+        case_skin_zone_wearable_garment_winter_protection(),
+        case_localized_limb_trauma_grip_and_speed(),
+        case_adaptive_32bit_epitope_immunity(),
     ];
     PhysicsLabReport { cases }
 }
@@ -261,6 +277,7 @@ fn case_clay_sintering_and_boiling_sterilization(table: &MaterialTable) -> Physi
         0.5,
         385.0,
     );
+    food.microbes.load_0_1 = 0.85;
     food.microbe_load = 0.85;
     let mut warm_patch = FineRegion::generate(4, 16.0, ClimatePreset::Mild, 1.0, &mut rng).patches[0].clone();
     warm_patch.heat_j = warm_patch.heat_capacity_j_k() * 390.0;
@@ -667,16 +684,246 @@ fn case_compute_backend_cpu_gpu_parity() -> PhysicsLabCase {
     }
 }
 
+fn case_microbial_water_fouling_and_boiling() -> PhysicsLabCase {
+    let mut rng = SplitMix64::new(301);
+    let mut stagnant = MicrobePopulation::new(MicrobeGenome::random_waterborne(&mut rng, 1.0), 0.12);
+    let mut river = stagnant;
+    for _ in 0..28 {
+        stagnant.step_water(299.0, 0.0, 0.85, 0.0, 40.0, 0.5);
+        river.step_water(288.0, 1.5, 0.10, 0.0, 450.0, 0.5);
+    }
+    let bloom = stagnant.load_0_1;
+    let river_load = river.load_0_1;
+    let mut boiled = stagnant;
+    boiled.step_water(373.0, 0.0, 0.75, 0.0, 0.0, 0.05);
+    let passed = bloom > 0.30 && river_load < 0.06 && boiled.load_0_1 < 0.01;
+    PhysicsLabCase {
+        name: "microbial_water_fouling_and_boiling",
+        passed,
+        detail: format!("stagnant={bloom:.3}, river={river_load:.3}, boiled={:.4}", boiled.load_0_1),
+    }
+}
+
+fn case_microbial_salting_drying_and_fermentation(table: &MaterialTable) -> PhysicsLabCase {
+    let mut rng = SplitMix64::new(302);
+    let mut fresh_meat = PhysicalPart::new(
+        PartId(701),
+        MaterialMix::pure(31),
+        PartGeometry::from_box_and_edge(0.14, 0.10, 0.06, 0.8, 4000.0, 1.0),
+        0.8,
+        302.0,
+    );
+    fresh_meat.water_kg = 0.25;
+    fresh_meat.microbes = MicrobePopulation::new(MicrobeGenome::random_food_spoilage(&mut rng, 1.0), 0.15);
+    fresh_meat.sync();
+
+    let mut salted_meat = fresh_meat.clone();
+    // Rub NaCl onto the meat surface & dry it: osmotic salinity + low moisture suppress microbes!
+    let salt = archetype_sample(17, 0.06, 302.0);
+    salted_meat.matter.merge_from(&salt);
+    salted_meat.water_kg = 0.01;
+    salted_meat.sync();
+
+    let mut region = FineRegion::generate(4, 16.0, ClimatePreset::Mild, 1.0, &mut rng);
+    region.patches[0].heat_j = region.patches[0].heat_capacity_j_k() * 302.0;
+    region.patches[0].air.humidity_0_1 = 0.80;
+    region.patches[0].sync();
+    let mut p_fresh = region.patches[0].clone();
+    let mut p_salted = region.patches[0].clone();
+    for _ in 0..10 {
+        let _ = update_part_condition(&mut fresh_meat, &mut p_fresh, false, 86_400.0, 1.0, table);
+        let _ = update_part_condition(&mut salted_meat, &mut p_salted, false, 86_400.0, 1.0, table);
+    }
+
+    // Anaerobic fermentation on sweet fruit sealed with low O2 conserves all 24 elements!
+    let mut mash_geom = PartGeometry::from_box_and_edge(0.18, 0.14, 0.14, 1.0, 4000.0, 1.0);
+    mash_geom.hollow_vol_m3 = 0.002;
+    let mut mash = PhysicalPart::new(
+        PartId(702),
+        MaterialMix::pure(34),
+        mash_geom,
+        1.0,
+        298.0,
+    );
+    mash.water_kg = 0.70;
+    mash.microbes = MicrobePopulation::new(MicrobeGenome::random_fermenter(&mut rng), 0.30);
+    mash.sync();
+    let mut p_ferm = region.patches[0].clone();
+    p_ferm.air.o2_kg = 1.0; // anaerobic sealed jar atmosphere
+    p_ferm.heat_j = p_ferm.heat_capacity_j_k() * 298.0;
+    p_ferm.sync();
+    let mut inv0 = Inventory::new();
+    mash.add_to_inventory(&mut inv0);
+    p_ferm.add_to_inventory(&mut inv0);
+    let ledger = MassLedger::from_start(&inv0);
+    for _ in 0..8 {
+        let _ = update_part_condition(&mut mash, &mut p_ferm, true, 86_400.0, 1.0, table);
+    }
+    let mut inv1 = Inventory::new();
+    mash.add_to_inventory(&mut inv1);
+    p_ferm.add_to_inventory(&mut inv1);
+    let elem_ok = ledger.check_elements(&inv1, 1e-6).is_none();
+    let passed = fresh_meat.microbes.load_0_1 > salted_meat.microbes.load_0_1 + 0.25
+        && mash.matter.bonds.hydrocarbon > 0.01
+        && elem_ok;
+    PhysicsLabCase {
+        name: "microbial_salting_drying_and_fermentation",
+        passed,
+        detail: format!(
+            "fresh_load={:.3}, salted_load={:.3}, ferm_alcohol_bond={:.3}, elem_ok={elem_ok}",
+            fresh_meat.microbes.load_0_1, salted_meat.microbes.load_0_1, mash.matter.bonds.hydrocarbon
+        ),
+    }
+}
+
+fn case_continuous_flora_and_fauna_genomes() -> PhysicsLabCase {
+    let mut rng = SplitMix64::new(303);
+    let mut grain = FloraGenome::sample_wild(20.0, 0.65, &mut rng);
+    grain.genes[1] = 0.12;
+    grain.genes[3] = 0.86;
+    grain.genes[6] = 0.85; // wild shattering
+    grain.genes[10] = 0.05;
+    let init_shatter = grain.shattering_0_1();
+    let mut cur = grain;
+    for _ in 0..14 {
+        cur = FloraGenome::inherit_selected_seed(&cur, true, &mut rng);
+    }
+    let timber = {
+        let mut t = grain;
+        t.genes[1] = 0.90;
+        t.genes[3] = 0.15;
+        t
+    };
+    let fg = FaunaGenome::sample_wild(0.0, &mut rng);
+    let mut reflex = FaunaNeuralReflex::from_genome(&fg);
+    let fear0 = reflex.human_fear_drive();
+    for _ in 0..12 {
+        reflex.on_nonharmful_interaction(fg.habituation_plasticity(), 1.0);
+    }
+    let fear_calm = reflex.human_fear_drive();
+    reflex.on_aversive_stimulus(0.8);
+    let fear_pain = reflex.human_fear_drive();
+
+    let passed = cur.shattering_0_1() < init_shatter - 0.15
+        && grain.harvest_sample(1.0, 295.0).derive_props().bio_utility > 0.55
+        && timber.harvest_sample(1.0, 295.0).derive_props().bio_utility < 0.05
+        && fear_calm < fear0 - 0.25
+        && fear_pain > fear_calm + 0.30;
+    PhysicsLabCase {
+        name: "continuous_flora_and_fauna_genomes",
+        passed,
+        detail: format!(
+            "shatter {:.2}->{:.2}, fauna_fear {:.2}->{:.2}->{:.2}",
+            init_shatter, cur.shattering_0_1(), fear0, fear_calm, fear_pain
+        ),
+    }
+}
+
+fn case_skin_zone_wearable_garment_winter_protection() -> PhysicsLabCase {
+    let cfg = ScenarioConfig {
+        seed: soc_core::SeedSpec::Fixed(304),
+        fine_grid_size: 16,
+        ..ScenarioConfig::default()
+    };
+    let mut sim_bare = Simulation::new(cfg.clone()).expect("bare sim");
+    let mut sim_held = Simulation::new(cfg.clone()).expect("held sim");
+    let mut sim_worn = Simulation::new(cfg).expect("worn sim");
+
+    // Force freezing windy outdoor conditions (-15 C, 8 m/s wind).
+    for sim in [&mut sim_bare, &mut sim_held, &mut sim_worn] {
+        for p in &mut sim.region.patches {
+            p.air.temp_k = 258.15;
+            p.air.wind_x_m_s = 8.0;
+            p.air.rain_mm_hr = 0.0;
+        }
+    }
+    let cloak_geom = PartGeometry::from_box_and_edge(1.05, 0.85, 0.018, 2.2, 5000.0, 1.0);
+    let hpos = sim_held.humans[0].pos;
+    let hid = sim_held.humans[0].id;
+    let cloak_held = PhysicalPart::new(PartId(9901), MaterialMix::pure(38), cloak_geom.clone(), 2.2, 295.0);
+    let _ = sim_held.spawn_assembly(cloak_held, hpos, Some(hid), Some(hid));
+
+    let cloak_worn_t = PhysicalPart::new(PartId(9902), MaterialMix::pure(38), cloak_geom.clone(), 2.2, 295.0);
+    let ai_t = sim_worn.spawn_assembly(cloak_worn_t, hpos, Some(hid), Some(hid));
+    let cloak_worn_l = PhysicalPart::new(PartId(9903), MaterialMix::pure(38), cloak_geom, 2.2, 295.0);
+    let ai_l = sim_worn.spawn_assembly(cloak_worn_l, hpos, Some(hid), Some(hid));
+    let attached = sim_worn.attach_garment(0, SkinZone::Torso, ai_t)
+        && sim_worn.attach_garment(0, SkinZone::Legs, ai_l);
+
+    let (r_bare, _, _, _) = sim_bare.humans[0].anatomy.effective_skin_protection();
+    let (r_held, _, _, _) = sim_held.humans[0].anatomy.effective_skin_protection();
+    let (r_worn, frac_worn, wind_worn, _) = sim_worn.humans[0].anatomy.effective_skin_protection();
+    // Step skin thermal physics in sub-freezing wind: worn garments retain far warmer skin!
+    sim_bare.humans[0].anatomy.update_skin_thermal(310.15, 258.15, 0.0, 0.25);
+    sim_held.humans[0].anatomy.update_skin_thermal(310.15, 258.15, 0.0, 0.25);
+    sim_worn.humans[0].anatomy.update_skin_thermal(310.15, 258.15, 0.0, 0.25);
+    let t_bare = sim_bare.humans[0].anatomy.skin_zone(SkinZone::Torso).temp_k;
+    let t_held = sim_held.humans[0].anatomy.skin_zone(SkinZone::Torso).temp_k;
+    let t_worn = sim_worn.humans[0].anatomy.skin_zone(SkinZone::Torso).temp_k;
+    let passed = attached
+        && r_bare == 0.0
+        && r_held == 0.0
+        && r_worn > 0.30
+        && frac_worn > 0.55
+        && wind_worn > 0.40
+        && (t_bare - t_held).abs() < 1e-4
+        && t_worn > t_bare + 5.0;
+    PhysicsLabCase {
+        name: "skin_zone_wearable_garment_winter_protection",
+        passed,
+        detail: format!("R_held={r_held:.2}, R_worn={r_worn:.2}, skin_T bare={t_bare:.1}K held={t_held:.1}K worn={t_worn:.1}K"),
+    }
+}
+
+fn case_localized_limb_trauma_grip_and_speed() -> PhysicsLabCase {
+    let mut a = HumanAnatomy::new(22.0);
+    let grip0 = a.manipulator_grip_scale();
+    let speed0 = a.locomotion_speed_scale();
+    a.right_manipulator.apply_trauma(0.7, 0.6);
+    let grip_injured = a.manipulator_grip_scale();
+    let speed_after_hand = a.locomotion_speed_scale();
+    a.legs_locomotion.apply_trauma(0.6, 0.7);
+    let speed_injured = a.locomotion_speed_scale();
+    let passed = grip_injured < grip0 * 0.70
+        && (speed_after_hand - speed0).abs() < 1e-6
+        && speed_injured < speed0 * 0.40;
+    PhysicsLabCase {
+        name: "localized_limb_trauma_grip_and_speed",
+        passed,
+        detail: format!("grip {grip0:.2}->{grip_injured:.2}, speed {speed0:.2}->{speed_after_hand:.2}->{speed_injured:.2}"),
+    }
+}
+
+fn case_adaptive_32bit_epitope_immunity() -> PhysicsLabCase {
+    let mut rng = SplitMix64::new(306);
+    let mut a = HumanAnatomy::new(22.0);
+    let strain = MicrobeGenome::random_host_pathogen(&mut rng, TransmissionVector::Waterborne, 0.9);
+    let infected = a.circulatory_immune.expose_microbe(strain, 0.85, 0.3, 0.05);
+    for _ in 0..22 {
+        a.circulatory_immune.step_immune(0.65, 1.0, 311.5, 0.8, 1.0);
+    }
+    let cleared = a.circulatory_immune.active_infections.is_empty();
+    let exact_rec = a.circulatory_immune.epitope_recognition(strain.epitope);
+    let cousin_rec = a.circulatory_immune.epitope_recognition(strain.epitope ^ 0b11);
+    let novel_rec = a.circulatory_immune.epitope_recognition(!strain.epitope);
+    let passed = infected && cleared && exact_rec > 0.65 && cousin_rec > 0.45 && novel_rec == 0.0;
+    PhysicsLabCase {
+        name: "adaptive_32bit_epitope_immunity",
+        passed,
+        detail: format!("cleared={cleared}, exact={exact_rec:.2}, cousin={cousin_rec:.2}, novel={novel_rec:.2}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_phase2_physics_lab_cases_pass() {
+    fn all_physics_lab_cases_pass() {
         let report = run_physics_lab();
         for c in &report.cases {
             assert!(c.passed, "physics-lab case '{}' failed: {}", c.name, c.detail);
         }
-        assert_eq!(report.cases.len(), 16);
+        assert_eq!(report.cases.len(), 22);
     }
 }

@@ -308,6 +308,20 @@ impl RunningView {
                             "Health: {:.2} | Injury: {:.2} | Illness: {:.2} | Surplus: {:.2}",
                             h.health_0_1, h.injury_0_1, h.illness_load_0_1, h.drives.survival_surplus
                         ));
+                        let (cov_r, cov_f, w_blk, r_blk) = h.anatomy.effective_skin_protection();
+                        ui.label(format!(
+                            "Anatomy: Grip {:.0}% | Locomotion {:.0}% | Blood O2 {:.0}% | Antibodies {}",
+                            h.anatomy.manipulator_grip_scale() * 100.0,
+                            h.anatomy.locomotion_speed_scale() * 100.0,
+                            h.anatomy.circulatory_immune.blood_o2_0_1 * 100.0,
+                            h.anatomy.circulatory_immune.epitope_memory.len(),
+                        ));
+                        ui.label(format!(
+                            "Worn Cover: R={cov_r:.2} ({:.0}% body, wind {:.0}%, rain {:.0}%)",
+                            cov_f * 100.0,
+                            w_blk * 100.0,
+                            r_blk * 100.0,
+                        ));
                         ui.label(format!("Strategy: {:?} | Last Action: {:?}", h.mind.last_strategy, h.mind.last_action));
                         ui.label(format!(
                             "Learned Rules: {} / 256 | Lexicon: {} words ({} shared)",
@@ -380,11 +394,11 @@ impl RunningView {
                         p.air.humidity_0_1, p.air.rain_mm_hr, p.air.snow_mm_hr, p.air.smoke_kg
                     ));
                     ui.label(format!(
-                        "Soil Moisture: {:.2} | Fertility: {:.2} | Water: {:.0} kg (foul {:.2})",
+                        "Soil Moisture: {:.2} | Fertility: {:.2} | Water: {:.0} kg (microbes {:.2})",
                         p.ground.soil_moisture_0_1,
                         p.ground.soil_fertility_0_1,
                         p.ground.total_water_kg(),
-                        p.ground.water_foulness_0_1
+                        p.ground.water_microbes.load_0_1
                     ));
                     ui.label(format!(
                         "Fire: {:.0} K (fuel {:.2} kg) | Airflow: {:.2} m/s | Enclosure R: {:.2}",
