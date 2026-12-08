@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Learn — Twelve Humans Documentation</title>
+  <title>Learn — Society Documentation</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="topbar-inner">
       <a class="brand" href="index.html">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span>Twelve Humans</span>
+        <span>Society</span>
         <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
       </a>
       <nav class="top-nav" aria-label="Primary">
@@ -35,7 +35,7 @@
     <aside class="sidebar" aria-label="Learn concepts">
       <h4>Learning Graph Order</h4>
       <ul>
-        <li><a href="#learn-why">1. Why Twelve Humans</a></li>
+        <li><a href="#learn-why">1. Why Society</a></li>
         <li><a href="#learn-determinism">2. Determinism &amp; Cadence</a></li>
         <li><a href="#learn-materials">3. 200-Material Basis &amp; Rx</a></li>
         <li><a href="#learn-objects">4. Objects, Tools &amp; Caches</a></li>
@@ -54,17 +54,17 @@
     </aside>
 
     <main class="content">
-      <h1>Learn Twelve Humans</h1>
+      <h1>Learn Society</h1>
       <p class="lead">
         This section introduces every concept in dependency order. Each concept has one home here; every guide and reference entry links back to its heading.
       </p>
 
-      <h2 id="learn-why">1. Why Twelve Humans</h2>
+      <h2 id="learn-why">1. Why Society</h2>
       <p>
         Strategy games script history. They hardcode item types, building menus, recipes of the form <code>A + B = C</code>, and named eras. When a player unlocks "Bronze Working", the engine flips a flag. Nothing physical happened.
       </p>
       <p>
-        Twelve Humans removes every shortcut. Twelve adult humans start with zero knowledge, zero language, and bare hands (or an unlabelled physical cache). The observer can never intervene after start. Tools, fire, shelters, food storage, farming, smelting, batteries, switching circuits, written records, and long-distance signal links must emerge solely from continuous material properties, physical operators, and numeric cause-and-effect learning.
+        Society removes every shortcut. Twelve adult humans start with zero knowledge, zero language, and bare hands (or an unlabelled physical cache). The observer can never intervene after start. Tools, fire, shelters, food storage, farming, smelting, batteries, switching circuits, written records, and long-distance signal links must emerge solely from continuous material properties, physical operators, and numeric cause-and-effect learning.
       </p>
       <table>
         <thead>
@@ -85,7 +85,7 @@
         Multi-decade emergent runs are impossible to debug if re-running the same seed diverges or if saving and reloading shifts the timeline. Wall-clock step sizes, shared RNGs, and unordered hash maps break reproducibility.
       </p>
       <p>
-        <code>th-core</code> enforces same-architecture bit-identical determinism on Apple silicon. One 64-bit master seed splits via <a href="reference.html#ref-seed-streams"><code>SeedStreams</code></a> into isolated <a href="reference.html#ref-splitmix64"><code>SplitMix64</code></a> streams for world generation, weather, wildlife, plants, reactions, and every individual human. Changing one human's thinking logic never shifts the weather.
+        <code>soc-core</code> enforces same-architecture bit-identical determinism on Apple silicon. One 64-bit master seed splits via <a href="reference.html#ref-seed-streams"><code>SeedStreams</code></a> into isolated <a href="reference.html#ref-splitmix64"><code>SplitMix64</code></a> streams for world generation, weather, wildlife, plants, reactions, and every individual human. Changing one human's thinking logic never shifts the weather.
       </p>
       <p>
         World coordinates use IEEE-754 <code>f64</code> meters plus a discrete vertical layer (<code>-2</code> deep ore through <code>+2</code> canopy/roof) in <a href="reference.html#ref-world-pos"><code>WorldPos</code></a>. All floating-point sorts use canonical <code>total_cmp</code>. Step sizes are selected strictly from world state through <a href="reference.html#ref-cadence-tier"><code>CadenceTier</code></a> (<code>Fast</code> 1/60 s, <code>Thinking</code> 0.25 s, <code>Body</code> 60 s, <code>Macro</code> 3600 s). Full world snapshots hash to a 32-byte BLAKE3 digest via <a href="reference.html#ref-canonical-hasher"><code>CanonicalHasher</code></a>.
@@ -101,7 +101,7 @@
         Modeling individual atoms is too slow for generational runs, yet hardcoding named substances ("iron", "silicon") creates hidden tech trees.
       </p>
       <p>
-        <code>th-materials</code> loads all 200 substances from <code>docs/plan/materials_basis_v1.csv</code> into <a href="reference.html#ref-material-table"><code>MaterialTable</code></a>. Every substance is a fixed record of 13 continuous numbers (<a href="reference.html#ref-material-props"><code>MaterialProps</code></a>) measured at 293 K and 1 atm. Fifty-eight substances are raw and can spawn at world creation; 142 are made and appear only through physical transformation. Any solid or fluid part blends up to four materials via <a href="reference.html#ref-material-mix"><code>MaterialMix</code></a> whose fractions normalize and sum to <code>1.0</code> within <code>1e-5</code>.
+        <code>soc-matter</code> loads all 200 substances from <code>docs/plan/materials_basis_v1.csv</code> into <a href="reference.html#ref-material-table"><code>MaterialTable</code></a>. Every substance is a fixed record of 13 continuous numbers (<a href="reference.html#ref-material-props"><code>MaterialProps</code></a>) measured at 293 K and 1 atm. Fifty-eight substances are raw and can spawn at world creation; 142 are made and appear only through physical transformation. Any solid or fluid part blends up to four materials via <a href="reference.html#ref-material-mix"><code>MaterialMix</code></a> whose fractions normalize and sum to <code>1.0</code> within <code>1e-5</code>.
       </p>
       <p>
         A single signed polarity scale, <code>rx_polarity</code> (<code>-1.0</code> electron donor to <code>+1.0</code> oxidizer/acceptor), unifies three domains without separate recipe tables:
@@ -115,7 +115,7 @@
 
       <h2 id="learn-objects">4. Parts, Assemblies, Tool Physics &amp; Behavior Caches</h2>
       <p>
-        When an engine defines a <code>Knife</code> class or a <code>Shelter</code> class, it restricts what villagers can invent. Instead, every object in Twelve Humans is an <a href="reference.html#ref-assembly-instance"><code>AssemblyInstance</code></a> made of <a href="reference.html#ref-physical-part"><code>PhysicalPart</code></a>s connected by <code>PhysicalJoint</code>s.
+        When an engine defines a <code>Knife</code> class or a <code>Shelter</code> class, it restricts what villagers can invent. Instead, every object in Society is an <a href="reference.html#ref-assembly-instance"><code>AssemblyInstance</code></a> made of <a href="reference.html#ref-physical-part"><code>PhysicalPart</code></a>s connected by <code>PhysicalJoint</code>s.
       </p>
       <p>
         Any object can be used for any task. Performance comes strictly from geometry (<a href="reference.html#ref-part-geometry"><code>PartGeometry</code></a>) and contact material properties:
@@ -131,7 +131,7 @@
 
       <h2 id="learn-world">5. Sky, Atmosphere, Unified Decay &amp; Heritable Ecology</h2>
       <p>
-        Without seasonal scarcity, weather, and spoilage, humans have no physical reason to invent fire, shelter, or storage. <code>th-world</code> and <code>th-ecology</code> couple four continuous systems:
+        Without seasonal scarcity, weather, and spoilage, humans have no physical reason to invent fire, shelter, or storage. <code>soc-world</code> and <code>soc-biology</code> couple four continuous systems:
       </p>
       <ul>
         <li><strong>Sky</strong> (<a href="reference.html#ref-compute-sky"><code>compute_sky</code></a>): a pure function of simulation time and latitude driving solar irradiance, day/night light, seasons, and lunar tides.</li>
@@ -158,7 +158,7 @@
 
       <h2 id="learn-minds">6. Masked Minds, Causal Rules, Emergent Language &amp; Social Memory</h2>
       <p>
-        If an agent can read material IDs or true property values, discovery is fake. <code>th-mind</code> enforces strict sensory masking and bounded numeric cognition with zero heap allocation on the hot thinking loop.
+        If an agent can read material IDs or true property values, discovery is fake. <code>soc-mind</code> enforces strict sensory masking and bounded numeric cognition with zero heap allocation on the hot thinking loop.
       </p>
       <ul>
         <li><strong>Masked Perception</strong> (<a href="reference.html#ref-obs-vec"><code>ObsVec</code></a>, <a href="reference.html#ref-sense-profile"><code>SenseProfile</code></a>): 6 bare senses start at coarse precision (0.30–0.40); 4 hidden channels (heat flow, magnetism, electricity, bandgap) start strictly at <code>0.0</code> and wake at <code>0.25</code> only upon physical exposure.</li>
@@ -194,7 +194,7 @@
 
       <h2 id="learn-observer">8. Strict Model-View Separation &amp; Observation</h2>
       <p>
-        The simulation engine crates (<code>th-core</code> through <code>th-sim</code>) compile with zero rendering, windowing, or UI dependencies. In <code>th-viewer</code>, <a href="reference.html#ref-sim-controller"><code>SimController</code></a> owns the mutable <a href="reference.html#ref-simulation"><code>Simulation</code></a> exclusively on a background thread and publishes immutable <code>Arc&lt;Simulation&gt;</code> <a href="reference.html#ref-snapshot-frame"><code>SnapshotFrame</code></a>s to the UI thread.
+        The simulation engine crates (<code>soc-core</code> through <code>soc-sim</code>) compile with zero rendering, windowing, or UI dependencies. In <code>soc-viewer</code>, <a href="reference.html#ref-sim-controller"><code>SimController</code></a> owns the mutable <a href="reference.html#ref-simulation"><code>Simulation</code></a> exclusively on a background thread and publishes immutable <code>Arc&lt;Simulation&gt;</code> <a href="reference.html#ref-snapshot-frame"><code>SnapshotFrame</code></a>s to the UI thread.
       </p>
       <p>
         The UI thread sends only read-only <a href="reference.html#ref-observer-command"><code>ObserverCommand</code></a>s (pause, step, jump, speed, save, load, fork, auto-pause) and inspects state through 9 data overlays, 5 vertical layers, and 5 inspection tools (Person, Object, Patch, Cause Tracer, and the "How far did they get" report). Developer material names stay behind an explicit toggle and never enter villager minds.
@@ -213,7 +213,7 @@
   </div>
 
   <footer>
-    Twelve Humans Documentation · <a href="index.html">Quick Starts</a> · <a href="guides.html">Guides</a> · <a href="reference.html">Reference</a> · <a href="materials.html">200 Materials</a>
+    Society Documentation · <a href="index.html">Quick Starts</a> · <a href="guides.html">Guides</a> · <a href="reference.html">Reference</a> · <a href="materials.html">200 Materials</a>
   </footer>
   <script src="assets/app.js"></script>
 </body>

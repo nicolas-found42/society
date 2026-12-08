@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/th-core",
-    "crates/th-materials",
-    "crates/th-objects",
-    "crates/th-world",
-    "crates/th-ecology",
-    "crates/th-mind",
-    "crates/th-sim",
-    "crates/th-cli",
-    "crates/th-viewer",
+    "crates/soc-core",
+    "crates/soc-matter",
+    "crates/soc-objects",
+    "crates/soc-world",
+    "crates/soc-biology",
+    "crates/soc-mind",
+    "crates/soc-sim",
+    "crates/soc-cli",
+    "crates/soc-viewer",
 ]
 
 [workspace.package]

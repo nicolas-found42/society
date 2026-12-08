@@ -1,0 +1,13 @@
+[package]
+name = "soc-biology"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+soc-core = { path = "../soc-core" }
+soc-world = { path = "../soc-world" }
+soc-matter = { path = "../soc-matter" }

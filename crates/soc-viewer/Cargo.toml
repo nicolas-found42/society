@@ -1,0 +1,23 @@
+[package]
+name = "soc-viewer"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "society-viewer"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+serde_json.workspace = true
+soc-core = { path = "../soc-core" }
+soc-matter = { path = "../soc-matter" }
+soc-objects = { path = "../soc-objects" }
+soc-world = { path = "../soc-world" }
+soc-sim = { path = "../soc-sim" }

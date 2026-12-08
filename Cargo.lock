@@ -2998,6 +2998,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "soc-biology"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "soc-core",
+ "soc-matter",
+ "soc-world",
+]
+
+[[package]]
+name = "soc-cli"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "clap",
+ "rayon",
+ "serde_json",
+ "soc-core",
+ "soc-matter",
+ "soc-objects",
+ "soc-sim",
+]
+
+[[package]]
+name = "soc-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
+name = "soc-matter"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "serde",
+ "soc-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "soc-mind"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "soc-core",
+ "soc-matter",
+]
+
+[[package]]
+name = "soc-objects"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "smallvec",
+ "soc-core",
+ "soc-matter",
+]
+
+[[package]]
+name = "soc-sim"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "rayon",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "soc-biology",
+ "soc-core",
+ "soc-matter",
+ "soc-mind",
+ "soc-objects",
+ "soc-world",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "soc-viewer"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "eframe",
+ "egui",
+ "image",
+ "serde_json",
+ "soc-core",
+ "soc-matter",
+ "soc-objects",
+ "soc-sim",
+ "soc-world",
+]
+
+[[package]]
+name = "soc-world"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "soc-core",
+ "soc-matter",
+ "soc-objects",
+]
+
+[[package]]
 name = "spirv"
 version = "0.3.0+sdk-1.3.268.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3105,113 +3213,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "th-cli"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "clap",
- "rayon",
- "serde_json",
- "th-core",
- "th-materials",
- "th-objects",
- "th-sim",
-]
-
-[[package]]
-name = "th-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml",
-]
-
-[[package]]
-name = "th-ecology"
-version = "0.1.0"
-dependencies = [
- "serde",
- "th-core",
- "th-materials",
- "th-world",
-]
-
-[[package]]
-name = "th-materials"
-version = "0.1.0"
-dependencies = [
- "csv",
- "serde",
- "th-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "th-mind"
-version = "0.1.0"
-dependencies = [
- "serde",
- "th-core",
- "th-materials",
-]
-
-[[package]]
-name = "th-objects"
-version = "0.1.0"
-dependencies = [
- "serde",
- "smallvec",
- "th-core",
- "th-materials",
-]
-
-[[package]]
-name = "th-sim"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "rayon",
- "serde",
- "serde_json",
- "smallvec",
- "th-core",
- "th-ecology",
- "th-materials",
- "th-mind",
- "th-objects",
- "th-world",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "th-viewer"
-version = "0.1.0"
-dependencies = [
- "clap",
- "eframe",
- "egui",
- "image",
- "serde_json",
- "th-core",
- "th-materials",
- "th-objects",
- "th-sim",
-]
-
-[[package]]
-name = "th-world"
-version = "0.1.0"
-dependencies = [
- "serde",
- "th-core",
- "th-materials",
- "th-objects",
 ]
 
 [[package]]

@@ -70,7 +70,7 @@ def main() -> None:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>200-Material Basis — Twelve Humans Documentation</title>
+  <title>Matter &amp; Materials Reference — Society Documentation</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
@@ -78,7 +78,7 @@ def main() -> None:
     <div class="topbar-inner">
       <a class="brand" href="index.html">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span>Twelve Humans</span>
+        <span>Society</span>
         <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
       </a>
       <nav class="top-nav" aria-label="Primary">
@@ -144,7 +144,7 @@ def main() -> None:
   </div>
 
   <footer>
-    Twelve Humans Documentation · Generated from <code>materials_basis_v1.csv</code> · <a href="index.html">Quick Starts</a> · <a href="learn.html">Learn</a> · <a href="reference.html">Reference</a>
+    Society Documentation · Generated from <code>materials_basis_v1.csv</code> · <a href="index.html">Quick Starts</a> · <a href="learn.html">Learn</a> · <a href="reference.html">Reference</a>
   </footer>
   <script src="assets/app.js"></script>
 </body>

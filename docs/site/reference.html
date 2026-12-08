@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Reference — Twelve Humans Documentation</title>
+  <title>Reference — Society Documentation</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="topbar-inner">
       <a class="brand" href="index.html">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span>Twelve Humans</span>
+        <span>Society</span>
         <span class="brand-tag">RUST 2024 · APPLE SILICON</span>
       </a>
       <nav class="top-nav" aria-label="Primary">
@@ -35,7 +35,7 @@
     <aside class="sidebar" aria-label="Reference index">
       <h4>CLI Binaries</h4>
       <ul>
-        <li><a href="#ref-cli">twelve-humans-cli</a></li>
+        <li><a href="#ref-cli">society-cli</a></li>
         <li><a href="#ref-cli-run">run</a></li>
         <li><a href="#ref-cli-sweep">sweep</a></li>
         <li><a href="#ref-cli-determinism-audit">determinism-audit</a></li>
@@ -44,7 +44,7 @@
         <li><a href="#ref-cli-benchmark">benchmark</a></li>
         <li><a href="#ref-cli-validate-materials">validate-materials</a></li>
         <li><a href="#ref-cli-query-evidence">query-evidence</a></li>
-        <li><a href="#ref-viewer-cli">twelve-humans-viewer</a></li>
+        <li><a href="#ref-viewer-cli">society-viewer</a></li>
       </ul>
       <h4>Configuration</h4>
       <ul>
@@ -81,19 +81,24 @@
         Handwritten reference for every CLI subcommand, flag, scenario field, public Rust export, invariant, and telemetry structure. Every entry links to its concept home in <a href="learn.html">Learn</a>.
       </p>
 
-      <h2 id="ref-cli">CLI: <code>twelve-humans-cli</code></h2>
+      <h2 id="ref-cli">CLI: <code>society-cli</code></h2>
 
       <article class="ref-entry" id="ref-cli-run">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli run</h3>
+          <h3>society-cli run</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
         <p>Run a single simulation seed headlessly. Writes <code>repro_&lt;seed&gt;_&lt;tick&gt;.bin</code> (a loadable <a href="#ref-save-file"><code>SaveFile</code></a> with its flight recorder) the first time a stall is diagnosed and on any invariant failure, and exits non-zero on an invariant failure.</p>
         <table>
           <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
           <tbody>
-            <tr><td><code>--scenario &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Load versioned TOML <a href="#ref-scenario-config"><code>ScenarioConfig</code></a>.</td></tr>
+            <tr><td><code>--scenario &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Load versioned TOML <a href="#ref-scenario-config"><code>ScenarioConfig</code></a> (v2).</td></tr>
+            <tr><td><code>--preset &lt;SLUG&gt;</code></td><td>String</td><td>None</td><td>One-click preset (<code>default</code>, <code>solo</code>, <code>two_bands</code>, <code>colony_100</code>, <code>harsh_winter</code>, <code>high_gravity</code>, <code>sandbox</code>).</td></tr>
             <tr><td><code>--seed &lt;U64&gt;</code></td><td>u64</td><td><code>1</code></td><td>Master world seed when <code>--scenario</code> is omitted.</td></tr>
+            <tr><td><code>--founders &lt;U16&gt;</code></td><td>u16</td><td>None</td><td>Override Band 0 founder count (<code>1..=500+</code>).</td></tr>
+            <tr><td><code>--grid-size &lt;U16&gt;</code></td><td>u16</td><td>None</td><td>Override fine region side length (<code>16..=256</code>).</td></tr>
+            <tr><td><code>--gravity &lt;F32&gt;</code></td><td>f32</td><td>None</td><td>Override planetary gravity in m/s² (<code>1.0..=30.0</code>).</td></tr>
+            <tr><td><code>--run-mode &lt;MODE&gt;</code></td><td>String</td><td>None</td><td><code>canonical</code> (zero-intervention) or <code>sandbox</code> (non-canonical testbench).</td></tr>
             <tr><td><code>--days &lt;F64&gt;</code></td><td>f64</td><td><code>365.0</code></td><td>Simulated duration in days.</td></tr>
             <tr><td><code>--threads &lt;USIZE&gt;</code></td><td>usize</td><td><code>1</code></td><td>Rayon worker threads for Stage 4 mind thinking.</td></tr>
             <tr><td><code>--save-out &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write final binary <a href="#ref-save-file"><code>SaveFile</code></a> checkpoint.</td></tr>
@@ -105,7 +110,7 @@
 
       <article class="ref-entry" id="ref-cli-sweep">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli sweep</h3>
+          <h3>society-cli sweep</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
         <p>Execute a parallel multi-seed sweep across CPU cores and report invariant failures, extinctions, and observed milestone indicators.</p>
@@ -125,7 +130,7 @@
 
       <article class="ref-entry" id="ref-cli-determinism-audit">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli determinism-audit</h3>
+          <h3>society-cli determinism-audit</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
         <p>Runs one seed straight through (1 thread), again with a halfway save/reload, and again with N threads, asserting bit-identical BLAKE3 state hashes (<a href="#ref-inv-04"><code>INV-04</code></a>). Flags: <code>--seed</code> (default <code>42</code>), <code>--steps</code> (default <code>120</code>), <code>--threads</code> (default <code>8</code>).</p>
@@ -133,7 +138,7 @@
 
       <article class="ref-entry" id="ref-cli-fuzz-tools">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli fuzz-tools</h3>
+          <h3>society-cli fuzz-tools</h3>
           <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
         </div>
         <p>Generates random physical assemblies and checks <a href="#ref-inv-06"><code>INV-06</code></a> across cutting, heating, brittle fracture vs. ductile bending, and electrolyte conducting. Flags: <code>--trials</code> (default <code>5000</code>), <code>--seed</code> (default <code>2026</code>).</p>
@@ -141,7 +146,7 @@
 
       <article class="ref-entry" id="ref-cli-fork-replay">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli fork-replay</h3>
+          <h3>society-cli fork-replay</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
         <p>Loads a binary <a href="#ref-save-file"><code>SaveFile</code></a>, runs both baseline and a constant-modified fork for <code>--days</code> (default <code>365.0</code>), and compares population, temperature, rules, and state hashes. Flags: <code>--save &lt;PATH&gt;</code>, <code>--days</code>, <code>--curiosity-w-max</code>, <code>--airflow-heat-boost</code>, <code>--decay-rate-scale</code>.</p>
@@ -149,7 +154,7 @@
 
       <article class="ref-entry" id="ref-cli-benchmark">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli benchmark</h3>
+          <h3>society-cli benchmark</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
         <p>Measures wall time, sim-years per real minute, step/patch/person latency, and save/load latency on host hardware. Flags: <code>--days</code> (default <code>365.0</code>), <code>--grid-size</code> (default <code>32</code>).</p>
@@ -157,7 +162,7 @@
 
       <article class="ref-entry" id="ref-cli-validate-materials">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli validate-materials</h3>
+          <h3>society-cli validate-materials</h3>
           <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
         </div>
         <p>Validates all 200 rows of <code>docs/plan/materials_basis_v1.csv</code> against physical bounds and prints raw/made/fold-in counts.</p>
@@ -165,7 +170,7 @@
 
       <article class="ref-entry" id="ref-cli-query-evidence">
         <div class="ref-entry-header">
-          <h3>twelve-humans-cli query-evidence</h3>
+          <h3>society-cli query-evidence</h3>
           <a class="ref-concept-link" href="learn.html#learn-observer">Concept: Model-View &amp; Observation</a>
         </div>
         <p>Queries persisted structured JSONL evidence by operation ID (<code>--op-id</code>), UTC time range (<code>--since</code> / <code>--until</code>), event prefix (<code>--event</code>), severity (<code>--level</code>), component (<code>--component</code>), environment (<code>--env</code>), and result cap (<code>--limit</code>). Emits machine-readable JSON with explicit <code>search_metadata</code> distinguishing empty matches (<code>ok</code>) from unavailable sources (<code>unavailable</code>).</p>
@@ -173,16 +178,18 @@
 
       <article class="ref-entry" id="ref-viewer-cli">
         <div class="ref-entry-header">
-          <h3>twelve-humans-viewer</h3>
+          <h3>society-viewer</h3>
           <a class="ref-concept-link" href="learn.html#learn-observer">Concept: Model-View &amp; Observation</a>
         </div>
-        <p>Launches the interactive 2D macOS observer or renders an offscreen 512×512 PNG frame headlessly.</p>
+        <p>Launches into the interactive <strong>World Setup Screen</strong> (live 2D procedural preview map, <code>1..=500</code> multi-band founding placement, planetary/ecology/hazard dials, Canonical vs. Sandbox toggle, SaveFile loader) whenever neither <code>--scenario</code> nor <code>--load-save</code> is supplied, or renders offscreen PNG frames headlessly.</p>
         <table>
           <thead><tr><th>Flag</th><th>Type</th><th>Default</th><th>Effect</th></tr></thead>
           <tbody>
-            <tr><td><code>--seed &lt;U64&gt;</code></td><td>u64</td><td><code>1</code></td><td>World seed when no scenario or save is provided.</td></tr>
-            <tr><td><code>--scenario &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Start from a TOML scenario file.</td></tr>
-            <tr><td><code>--load-save &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Start from a saved binary checkpoint.</td></tr>
+            <tr><td><code>--seed &lt;U64&gt;</code></td><td>u64</td><td>None</td><td>Initial seed for World Setup Screen or offscreen render.</td></tr>
+            <tr><td><code>--preset &lt;SLUG&gt;</code></td><td>String</td><td>None</td><td>Pre-populate World Setup Screen or offscreen render from a preset.</td></tr>
+            <tr><td><code>--scenario &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Bypass Setup Screen and launch directly from a TOML v2 scenario file.</td></tr>
+            <tr><td><code>--load-save &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Bypass Setup Screen and launch directly from a <code>SaveFile</code> v3 checkpoint.</td></tr>
+            <tr><td><code>--render-setup-preview &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Render the World Setup 2D procedural preview map with band pins to PNG and exit.</td></tr>
             <tr><td><code>--render-offscreen &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Render a PNG offscreen and exit without opening a window.</td></tr>
             <tr><td><code>--offscreen-days &lt;F64&gt;</code></td><td>f64</td><td><code>10.0</code></td><td>Simulated days to advance before offscreen capture.</td></tr>
             <tr><td><code>--overlay &lt;NAME&gt;</code></td><td>String</td><td><code>terrain</code></td><td>Overlay mode: <code>terrain</code>, <code>temperature</code>, <code>moisture</code>, <code>smoke</code>, <code>light</code>, <code>fertility</code>, <code>condition</code>, <code>sickness</code>, <code>knowledge</code>.</td></tr>
@@ -195,27 +202,31 @@
 
       <article class="ref-entry" id="ref-scenario-config">
         <div class="ref-entry-header">
-          <h3>ScenarioConfig &amp; HarshnessConfig (th-core)</h3>
+          <h3>ScenarioConfig v2, FoundingBandConfig &amp; PlanetPhysicsConfig (soc-core)</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
         <pre><code>pub struct ScenarioConfig {
-    pub schema_version: u32,          // must equal 1
-    pub seed: u64,
+    pub schema_version: u32,          // must equal 2 (rejects v1 explicitly)
+    pub seed: SeedSpec,               // integer or "random"
+    pub run_mode: RunMode,            // canonical_observer | physics_sandbox
     pub climate: ClimatePreset,       // mild | cool_temperate | warm_savanna | harsh_winter | arid_steppe
-    pub start_day_of_year: u16,       // 0..365 (default 110, late spring)
-    pub start_kit: StartKit,          // nothing | small_cache
-    pub starting_females: u8,         // 0..=12 (default 6; 12 adults total)
-    pub harshness: HarshnessConfig,   // predator_density, disease_strength, resource_richness, inbreeding_harm
+    pub custom_temp_offset_k: f32,    // -40.0..=40.0
+    pub custom_moisture_scale: f32,   // 0.1..=3.0
+    pub start_day_of_year: u16,       // 0..planet.year_days (default 110)
     pub fine_grid_size: u16,          // 16..=256 (default 64)
     pub patch_size_m: f64,            // 2.0..=100.0 (default 16.0)
+    pub bands: Vec&lt;FoundingBandConfig&gt;, // 1..N bands, 1..=500+ total founders
+    pub planet: PlanetPhysicsConfig,  // gravity, day/year, axial tilt, solar, pressure, O2/CO2, tectonics, minerals
+    pub ecology: EcologyDialConfig,   // flora_biomass_richness, predator_density, pathogen_diversity/virulence, inbreeding_harm
+    pub hazards: HazardConfig,        // volcanic_ash_events, climate_drift_enabled, novel_pathogen_mutation_rate
     pub constants: SimulationConstants,
 }</code></pre>
       </article>
 
       <article class="ref-entry" id="ref-simulation-constants">
         <div class="ref-entry-header">
-          <h3>SimulationConstants (th-core)</h3>
-          <a class="ref-concept-link" href="learn.html#learn-why">Concept: Why Twelve Humans</a>
+          <h3>SimulationConstants (soc-core)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-why">Concept: Why Society</a>
         </div>
         <p>Universal physical and cognitive tuning parameters that apply globally and never reference a specific material or invention: <code>curiosity_w_max</code> (<code>1.0</code>), <code>curiosity_beta_novel</code> (<code>0.35</code>), <code>hidden_sense_wake_threshold</code> (<code>0.15</code>), <code>decay_rate_scale</code> (<code>1.0</code>), <code>foraging_cost_scale</code> (<code>1.0</code>), <code>airflow_heat_boost</code> (<code>1.0</code>), <code>lexicon_coin_rate</code> (<code>1.0</code>), <code>stall_window_days</code> (<code>180</code>), <code>stall_velocity_threshold</code> (<code>0.002</code>), <code>energy_tolerance_rel</code> (<code>1e-4</code>).</p>
       </article>
@@ -224,7 +235,7 @@
 
       <article class="ref-entry" id="ref-splitmix64">
         <div class="ref-entry-header">
-          <h3 id="ref-seed-streams">SplitMix64 &amp; SeedStreams (th-core)</h3>
+          <h3 id="ref-seed-streams">SplitMix64 &amp; SeedStreams (soc-core)</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
         <pre><code>pub struct SplitMix64 { /* deterministic 64-bit state */ }
@@ -234,7 +245,7 @@ pub struct SeedStreams { /* derives isolated streams per StreamDomain + sub_key 
 
       <article class="ref-entry" id="ref-world-pos">
         <div class="ref-entry-header">
-          <h3 id="ref-cadence-tier">WorldPos &amp; CadenceTier (th-core)</h3>
+          <h3 id="ref-cadence-tier">WorldPos &amp; CadenceTier (soc-core)</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
         <pre><code>pub struct WorldPos { pub x_m: f64, pub y_m: f64, pub layer: i8 }
@@ -244,7 +255,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-canonical-hasher">
         <div class="ref-entry-header">
-          <h3>CanonicalHasher (th-core)</h3>
+          <h3>CanonicalHasher (soc-core)</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
         <p>Canonical little-endian BLAKE3 digest builder normalizing <code>-0.0</code> to <code>+0.0</code> before hashing for bit-identical state verification.</p>
@@ -252,7 +263,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-material-table">
         <div class="ref-entry-header">
-          <h3 id="ref-material-props">MaterialTable, MaterialProps &amp; MaterialMix (th-materials)</h3>
+          <h3 id="ref-material-props">MaterialTable, MaterialProps &amp; MaterialMix (soc-matter)</h3>
           <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
         </div>
         <p id="ref-material-mix"><code>MaterialTable::builtin()</code> loads and validates all 200 substances. <code>MaterialMix</code> blends up to 4 material IDs with normalized mass fractions and computes effective 13-property records via <code>effective_props(table)</code>.</p>
@@ -260,7 +271,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-battery-voltage">
         <div class="ref-entry-header">
-          <h3 id="ref-rx-reaction">battery_voltage_v, rx_reaction_rate &amp; is_diode_junction (th-materials)</h3>
+          <h3 id="ref-rx-reaction">battery_voltage_v, rx_reaction_rate &amp; is_diode_junction (soc-matter)</h3>
           <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
         </div>
         <p id="ref-diode-junction">First-principles functions operating strictly on <code>MaterialProps</code>: open-circuit galvanic voltage in conducting fluids, temperature-activated opposite-Rx reaction rate, and opposite-Rx semiconductor junction detection (<code>0.5 &lt;= Eg &lt;= 3.6 eV</code>).</p>
@@ -268,7 +279,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-assembly-instance">
         <div class="ref-entry-header">
-          <h3 id="ref-physical-part">PartGeometry, PhysicalPart &amp; AssemblyInstance (th-objects)</h3>
+          <h3 id="ref-physical-part">PartGeometry, PhysicalPart &amp; AssemblyInstance (soc-objects)</h3>
           <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
         </div>
         <p id="ref-part-geometry">Represents every tool, vessel, shelter, kiln, machine, and circuit as joined parts with continuous dimensions, sharpness (<code>edge_radius_um</code>), processing state, and condition fields (<code>moisture</code>, <code>temp_history</code>, <code>microbe_load</code>, <code>chem_change</code>).</p>
@@ -276,7 +287,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-evaluate-cut">
         <div class="ref-entry-header">
-          <h3 id="ref-evaluate-strike">evaluate_cut, evaluate_strike_fracture &amp; evaluate_enclosure (th-objects)</h3>
+          <h3 id="ref-evaluate-strike">evaluate_cut, evaluate_strike_fracture &amp; evaluate_enclosure (soc-objects)</h3>
           <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
         </div>
         <p id="ref-evaluate-enclosure">Computes cutting pressure, crush waste, grip stamina cost, mass-conserving brittle flaking vs. ductile work-hardening, abrasive grinding, and emergent enclosed volume/insulation metrics.</p>
@@ -284,7 +295,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-behavior-cache">
         <div class="ref-entry-header">
-          <h3 id="ref-physical-mark">BehaviorCache &amp; PhysicalMark (th-objects)</h3>
+          <h3 id="ref-physical-mark">BehaviorCache &amp; PhysicalMark (soc-objects)</h3>
           <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
         </div>
         <p><code>BehaviorCache</code> stores <code>ContinuousMap</code>, <code>LookupTable</code>, or <code>ChannelModel</code> input-output maps and invalidates on thermal, fatigue, or structural disturbance. <code>PhysicalMark</code> stores serialized rule records on physical media.</p>
@@ -292,7 +303,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-fine-region">
         <div class="ref-entry-header">
-          <h3 id="ref-world-patch">compute_sky, FineRegion, WorldPatch &amp; update_part_condition (th-world)</h3>
+          <h3 id="ref-world-patch">compute_sky, FineRegion, WorldPatch &amp; update_part_condition (soc-world)</h3>
           <a class="ref-concept-link" href="learn.html#learn-world">Concept: World, Decay &amp; Ecology</a>
         </div>
         <p id="ref-compute-sky">Drives deterministic sun/moon/tide forcing, conservative <code>f64</code>-mass water/atmosphere diffusion, active combustion with forced airflow, and <span id="ref-update-part-condition"><code>update_part_condition</code></span> unified decay.</p>
@@ -300,7 +311,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-ecology-state">
         <div class="ref-entry-header">
-          <h3>EcologyState (th-ecology)</h3>
+          <h3>EcologyState (soc-biology)</h3>
           <a class="ref-concept-link" href="learn.html#learn-world">Concept: World, Decay &amp; Ecology</a>
         </div>
         <p>Manages individual plants and animals near humans, coarse far-away species counts, seasonal frost die-back, heritable trait mutation, seed cultivation, and multi-generation habituation/taming.</p>
@@ -308,7 +319,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-agent-mind">
         <div class="ref-entry-header">
-          <h3 id="ref-obs-vec">ObsVec, SenseProfile, RuleBank, Lexicon &amp; SocialMemory (th-mind)</h3>
+          <h3 id="ref-obs-vec">ObsVec, SenseProfile, RuleBank, Lexicon &amp; SocialMemory (soc-mind)</h3>
           <a class="ref-concept-link" href="learn.html#learn-minds">Concept: Masked Minds &amp; Language</a>
         </div>
         <p id="ref-sense-profile">Complete numeric cognition with <span id="ref-rule-bank">256-slot <code>RuleBank</code></span>, <span id="ref-causal-rule"><code>CausalRule</code></span> surprise splitting, 4-step backward planning and skill bundling, <span id="ref-lexicon">emergent <code>Lexicon</code></span>, and <span id="ref-social-memory">64-slot <code>SocialMemory</code></span>. Audited for zero leaked knowledge by <code>RuleBank::audit_no_leak</code>.</p>
@@ -316,7 +327,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-simulation">
         <div class="ref-entry-header">
-          <h3 id="ref-save-file">Simulation, SaveFile &amp; SummarizedSettlement (th-sim)</h3>
+          <h3 id="ref-save-file">Simulation, SaveFile &amp; SummarizedSettlement (soc-sim)</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
         <p id="ref-summarized-settlement"><code>Simulation</code> runs the strict 7-stage Master Tick DAG across 6 domain operator modules. <code>SaveFile</code> serializes versioned binary checkpoints (save schema 2) and forks with BLAKE3 hashes; loading a save from another schema version fails with a message naming both versions. <code>Simulation::summarize_group</code> moves people and the goods they hold or that lie within 10 m into a <code>SummarizedSettlement</code>, which steps their bodies with the same metabolism, digestion, water and heat laws as the full simulation at a coarse cadence; <code>expand_settlement</code> puts them back. Mass, energy, people and learned rules are conserved across both moves.</p>
@@ -324,7 +335,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-sim-controller">
         <div class="ref-entry-header">
-          <h3 id="ref-observer-command">SimController, ObserverCommand &amp; SnapshotFrame (th-viewer)</h3>
+          <h3 id="ref-observer-command">SimController, ObserverCommand &amp; SnapshotFrame (soc-viewer)</h3>
           <a class="ref-concept-link" href="learn.html#learn-observer">Concept: Model-View &amp; Observation</a>
         </div>
         <p id="ref-snapshot-frame">Runs mutable <code>Simulation</code> exclusively on a background thread and publishes immutable <code>Arc&lt;Simulation&gt;</code> snapshots over a non-blocking channel to the UI thread.</p>
@@ -353,7 +364,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-world-envelope-sample">
         <div class="ref-entry-header">
-          <h3>WorldEnvelopeSample (th-sim)</h3>
+          <h3>WorldEnvelopeSample (soc-sim)</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
         <p>Daily telemetry snapshot covering all 6 capability axes: People (<code>living_agents</code>, <code>births_cum</code>, <code>deaths_by_cause[7]</code>), Survival &amp; Free Time, Heat &amp; Chemistry, Mechanics &amp; Precision, Electricity &amp; Light, and Knowledge &amp; Language.</p>
@@ -361,7 +372,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
 
       <article class="ref-entry" id="ref-stall-detector">
         <div class="ref-entry-header">
-          <h3 id="ref-flight-recorder">StallDetector &amp; FlightRecorder (th-sim)</h3>
+          <h3 id="ref-flight-recorder">StallDetector &amp; FlightRecorder (soc-sim)</h3>
           <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
         </div>
         <p><code>StallDetector</code> computes log-scale frontier velocity over a sliding window and assigns one of six <code>StallSignature</code> diagnoses (<code>SurvivalTrap</code>, <code>KnowledgeErosion</code>, <code>BlindSpot</code>, <code>StuckControlAxis</code>, <code>ClumsyTools</code>, <code>SplitLanguage</code>). <code>FlightRecorder</code> retains the last 4,096 forensic events in a fixed ring buffer.</p>
@@ -370,7 +381,7 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
   </div>
 
   <footer>
-    Twelve Humans Documentation · <a href="index.html">Quick Starts</a> · <a href="learn.html">Learn</a> · <a href="guides.html">Guides</a> · <a href="materials.html">200 Materials</a>
+    Society Documentation · <a href="index.html">Quick Starts</a> · <a href="learn.html">Learn</a> · <a href="guides.html">Guides</a> · <a href="materials.html">200 Materials</a>
   </footer>
   <script src="assets/app.js"></script>
 </body>

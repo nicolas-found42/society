@@ -1,14 +1,51 @@
-schema_version = 1
+schema_version = 2
 seed = 42
+run_mode = "canonical_observer"
 climate = "mild"
+custom_temp_offset_k = 0.0
+custom_moisture_scale = 1.0
 start_day_of_year = 110
-start_kit = "nothing"
-starting_females = 6
 fine_grid_size = 64
 patch_size_m = 16.0
 
-[harshness]
+[[bands]]
+name = "Deep Valley"
+count = 12
+trait_variance_scale = 1.0
+
+[bands.sex_distribution]
+kind = "exact_females"
+females = 6
+
+[bands.age_profile]
+kind = "young_adults"
+
+[bands.start_kit]
+kind = "nothing"
+
+[bands.drop_zone]
+kind = "auto_habitable_valley"
+
+[planet]
+gravity_m_s2 = 9.80665
+day_length_s = 86400.0
+year_days = 365
+axial_tilt_deg = 23.44
+solar_constant_w_m2 = 1361.0
+surface_pressure_pa = 101325.0
+o2_mass_fraction = 0.2314
+co2_mass_fraction = 0.0006
+tectonic_activity = 1.0
+mineral_richness = 1.2
+
+[ecology]
+flora_biomass_richness = 1.2
 predator_density = 0.9
-disease_strength = 0.9
-resource_richness = 1.2
+pathogen_diversity = 0.9
+pathogen_virulence = 0.9
 inbreeding_harm = true
+
+[hazards]
+volcanic_ash_events = false
+climate_drift_enabled = false
+novel_pathogen_mutation_rate = 1.0
