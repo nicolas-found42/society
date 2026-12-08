@@ -44,6 +44,7 @@ pub enum ActionOp {
     TeachNearby = 30,
     BundledSkill = 31,
     SeekComfort = 32,
+    SeekCompany = 33,
 }
 
 impl ActionOp {
@@ -115,6 +116,7 @@ impl ActionOp {
             30 => Some(Self::TeachNearby),
             31 => Some(Self::BundledSkill),
             32 => Some(Self::SeekComfort),
+            33 => Some(Self::SeekCompany),
             _ => None,
         }
     }

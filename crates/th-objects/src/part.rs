@@ -72,7 +72,6 @@ impl PartGeometry {
             && self.curvature_inv_m >= 0.0
             && self.edge_radius_um.is_finite()
             && self.edge_radius_um > 0.0
-            && self.bevel_angle_rad.is_finite()
             && self.bevel_angle_rad > 0.0
             && self.bevel_angle_rad < std::f32::consts::PI
             && self.roughness_um.is_finite()
@@ -411,21 +410,15 @@ impl PhysicalPart {
             && self.mass_kg >= 0.0
             && self.temp_k.is_finite()
             && self.temp_k >= 2.7
-            && self.crystallinity.is_finite()
             && (0.0..=1.0).contains(&self.crystallinity)
-            && self.work_hardening.is_finite()
             && (0.0..=1.0).contains(&self.work_hardening)
-            && self.fatigue_damage.is_finite()
             && (0.0..=1.0).contains(&self.fatigue_damage)
-            && self.dopant_rx.is_finite()
             && (-1.0..=1.0).contains(&self.dopant_rx)
-            && self.moisture.is_finite()
             && (0.0..=1.0).contains(&self.moisture)
             && self.temp_history.is_finite()
             && self.temp_history >= 0.0
             && self.microbe_load.is_finite()
             && self.microbe_load >= 0.0
-            && self.chem_change.is_finite()
             && (0.0..=1.0).contains(&self.chem_change)
     }
 
@@ -577,7 +570,6 @@ impl PhysicalJoint {
             && self.shear_limit_n >= 0.0
             && self.torque_limit_nm.is_finite()
             && self.torque_limit_nm >= 0.0
-            && self.tightness_0_1.is_finite()
             && (0.0..=1.0).contains(&self.tightness_0_1)
     }
 

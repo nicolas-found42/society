@@ -3,7 +3,7 @@
 use crate::body;
 use crate::engine::{REACH_M, Simulation};
 use crate::operators::{
-    OperatorContext, SIGHT_M, can_carry, exert_into_patch, held_by_mass, hunger, make_part, patch_index, place_new,
+    OperatorContext, SIGHT_M, can_carry, exert_into_patch, held_by_mass, hunger, make_part, patch_index, pick_up, place_new,
     thirst, walk_away, walk_toward,
 };
 use th_core::{SplitMix64, WorldPos};
@@ -17,6 +17,9 @@ const PICK_KG_S: f64 = 1.0 / 600.0;
 const PICK_J_PER_KG: f64 = 1500.0;
 /// Most a person drinks per second (kg/s).
 const DRINK_KG_S: f64 = 1.0 / 60.0;
+/// Distance at which a person can smell exposed food on the ground (m).
+const FOOD_SCENT_M: f64 = 12.0;
+pub(crate) const COMPANY_SIGHT_M: f64 = 100.0;
 
 pub fn execute(
     sim: &mut Simulation,
@@ -56,6 +59,7 @@ pub fn execute(
             }
         }
         ActionOp::SeekComfort => seek_comfort(sim, ctx, table),
+        ActionOp::SeekCompany => seek_company(sim, ctx, table),
         ActionOp::PlantSeed => plant_seed(sim, ctx, table, catalog, outcome),
         ActionOp::TendAnimal => {
             let pos = sim.humans[idx].pos;
@@ -91,7 +95,12 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
         let shelter = sim.enclosure_at(at);
         let wind = if shelter.is_some() { 0.0 } else { f64::from(patch.air.wind_speed_m_s()) };
         let wet = patch.air.rain_mm_hr > 0.5 && shelter.is_none_or(|e| e.1 < 0.5);
-        let shelter_r = shelter.map_or(0.0, |e| f64::from(e.0) * 0.5);
+        let huddle = if cold {
+            body::huddle_resistance(at, sim.humans.iter().filter(|other| other.alive && other.id != h.id).map(|other| other.pos))
+        } else {
+            0.0
+        };
+        let shelter_r = shelter.map_or(0.0, |e| f64::from(e.0) * 0.5) + huddle;
         let loss = body::core_to_air_conductance_w_k(h, wind, wet, 0.0, 0.0, shelter_r)
             * f64::from(h.body_temp_k - patch.air.temp_k);
         let travel = pos.distance_2d_m(at) * 0.2;
@@ -110,7 +119,10 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
         .map(|i| &sim.assemblies[i])
         .filter(|a| a.holder.is_none() && a.enclosure.is_some_and(|e| e.can_shelter_person()))
         .map(|a| a.pos);
-    for at in open_air.chain(cover) {
+    let company = sim.humans.iter()
+        .filter(|other| cold && other.alive && !other.is_infant() && other.id != h.id && pos.distance_2d_m(other.pos) <= 2.0 * step)
+        .map(|other| other.pos);
+    for at in open_air.chain(cover).chain(company) {
         let value = score(at);
         if value > best_score {
             best = at;
@@ -122,11 +134,53 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
     }
 }
 
+fn seek_company(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable) {
+    let h = &sim.humans[ctx.idx];
+    let want_partner = f64::from(h.reproductive_drive());
+    let target = sim.humans.iter()
+        .filter(|other| other.alive && !other.is_infant() && other.id != h.id)
+        .filter_map(|other| {
+            let distance = h.pos.distance_2d_m(other.pos);
+            if distance > COMPANY_SIGHT_M {
+                return None;
+            }
+            let relation = h.mind.social.get(other.id);
+            let familiarity = relation.map_or(0.0, |r| f64::from(r.familiarity));
+            let kinship = relation.map_or(0.0, |r| r.kinship);
+            let attraction = if h.sex != other.sex && kinship < 0.25 {
+                want_partner * f64::from(other.reproductive_drive())
+            } else {
+                0.0
+            };
+            let score = (1.0 + familiarity + 2.0 * attraction) / (1.0 + distance / 24.0);
+            Some((score, distance, other))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.2.id.cmp(&a.2.id)));
+    if let Some((_, distance, peer)) = target
+        && distance > 2.0
+    {
+        walk_toward(sim, ctx.idx, peer.pos, ctx.world_span, ctx.busy_s(), table);
+    }
+}
+
 fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outcome: &mut OutcomeVec) {
     let idx = ctx.idx;
     let pos = sim.humans[idx].pos;
     // A hungry person goes for what smells like food; otherwise for whatever bears.
     let hungry = hunger(sim, idx, table) > 0.03;
+    if hungry && let Some(ai) = sim.nearest_loose(pos, FOOD_SCENT_M, |assembly| {
+        !assembly.is_burning() && assembly.parts.iter().any(|p| edible_morsel(p, table))
+    }) {
+        let target = sim.assemblies[ai].pos;
+        if target.distance_2d_m(pos) > REACH_M {
+            walk_toward(sim, idx, target, ctx.world_span, ctx.busy_s(), table);
+        } else if let Some(part) = sim.assemblies[ai].parts.iter().position(|p| edible_morsel(p, table)) {
+            // Hold what fits in the person's load before biting. If it is too heavy, eat in place.
+            pick_up(sim, idx, ai);
+            taste_bite(sim, idx, ai, part, table, outcome);
+        }
+        return;
+    }
     let smells_edible = |mat: u16| {
         let b = table.get(mat).props.bio_utility;
         b > 0.1
@@ -184,22 +238,33 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
 
     // A hungry person bites into what they just picked if it is soft enough to chew.
     if hunger(sim, idx, table) > 0.03 && soft {
-        if crate::body::tastes_bitter(&sim.assemblies[ai].parts[0], table) {
-            // Bitter: spat out and dropped.
-            sim.set_holder(ai, None);
-            outcome.pain_incurred += 0.3;
-            return;
-        }
-        sim.check_for_pruning(ai);
-        let p = &mut sim.assemblies[ai].parts[0];
-        let bite = (0.5_f64.min(sim.humans[idx].gut_room_kg()) / p.total_kg().max(1e-9)).min(1.0);
-        let microbes = p.microbe_load;
-        let slice = p.take_fraction(bite);
-        let food: Vec<(u16, f64)> = slice.comp.iter().copied().filter(|c| c.0 != 0 && c.1 > 0.0).collect();
-        let meal = sim.eat_food(idx, pi, &food, slice.water_kg, slice.heat_j, microbes, table);
-        outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
-        outcome.pain_incurred += (meal.toxic_dose * 4.0).min(1.0) as f32;
+        taste_bite(sim, idx, ai, 0, table, outcome);
     }
+}
+
+fn edible_morsel(part: &th_objects::PhysicalPart, table: &MaterialTable) -> bool {
+    let props = part.effective_props(table);
+    part.dry_kg() >= 0.005 && props.bio_utility > 0.1 && body::chewable(&props)
+        && !body::tastes_bitter(part, table)
+}
+
+fn taste_bite(sim: &mut Simulation, idx: usize, ai: usize, part: usize, table: &MaterialTable, outcome: &mut OutcomeVec) {
+    if body::tastes_bitter(&sim.assemblies[ai].parts[part], table) {
+        sim.set_holder(ai, None);
+        outcome.pain_incurred += 0.3;
+        return;
+    }
+    let pos = sim.humans[idx].pos;
+    let pi = patch_index(sim, pos);
+    sim.check_for_pruning(ai);
+    let p = &mut sim.assemblies[ai].parts[part];
+    let bite = (0.5_f64.min(sim.humans[idx].gut_room_kg()) / p.total_kg().max(1e-9)).min(1.0);
+    let microbes = p.microbe_load;
+    let slice = p.take_fraction(bite);
+    let food: Vec<_> = slice.comp.into_iter().filter(|&(id, kg)| id != 0 && kg > 0.0).collect();
+    let meal = sim.eat_food(idx, pi, &food, slice.water_kg, slice.heat_j, microbes, table);
+    outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
+    outcome.pain_incurred += (meal.toxic_dose * 4.0).min(1.0) as f32;
 }
 
 fn drink(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outcome: &mut OutcomeVec) {

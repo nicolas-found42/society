@@ -53,6 +53,7 @@ pub struct IntendedAction {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DecisionContext {
     pub has_nearby_peers: bool,
+    pub company_desire: f32,
     pub has_records_nearby: bool,
     /// Holding something they have eaten before.
     pub holding_food: bool,
@@ -225,6 +226,9 @@ impl AgentMind {
         }
 
         // Social drives: reading what others left, teaching, sharing.
+        if ctx.company_desire > 0.0 && rng.next_f32() < 0.12 * ctx.company_desire {
+            return self.commit_intent(ActionOp::SeekCompany, ExperimentStrategy::SocialTransmission, None, 0.0);
+        }
         if ctx.has_records_nearby && rng.next_f32() < 0.14 {
             return self.commit_intent(ActionOp::ReadRecord, ExperimentStrategy::SocialTransmission, None, 0.0);
         }

@@ -83,6 +83,7 @@ pub fn execute_operator(
         | ActionOp::Rest
         | ActionOp::Flee
         | ActionOp::SeekComfort
+        | ActionOp::SeekCompany
         | ActionOp::PlantSeed
         | ActionOp::TendAnimal => survival::execute(sim, op, ctx, table, catalog, &mut outcome),
         ActionOp::Strike | ActionOp::Grind | ActionOp::Cut | ActionOp::Spin | ActionOp::Press | ActionOp::Bend => {
@@ -372,7 +373,7 @@ pub(crate) fn pick_up(sim: &mut Simulation, idx: usize, ai: usize) -> bool {
 }
 
 /// Held object indices of person `idx`, heaviest first (ties by assembly ID).
-pub(crate) fn held_by_mass(sim: &Simulation, idx: usize) -> Vec<usize> {
+pub(crate) fn held_by_mass(sim: &Simulation, idx: usize) -> smallvec::SmallVec<[usize; 16]> {
     let mut v = sim.held_indices(sim.humans[idx].id);
     v.sort_by(|&a, &b| {
         sim.assemblies[b]

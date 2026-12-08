@@ -256,6 +256,7 @@ fn main() -> ExitCode {
                 v1_events: [bool; 5],
                 simulated_days: f64,
                 living: u32,
+                births: u32,
                 m2: bool,
                 m3_cu: bool,
                 m3_fe: bool,
@@ -301,6 +302,7 @@ fn main() -> ExitCode {
                             v1_events: [false; 5],
                             simulated_days: sim.time.total_days(),
                             living: sim.living_count(),
+                            births: sim.births_cum,
                             m2: false,
                             m3_cu: false,
                             m3_fe: false,
@@ -325,6 +327,7 @@ fn main() -> ExitCode {
                         ],
                         simulated_days: sim.time.total_days(),
                         living: sim.living_count(),
+                        births: sim.births_cum,
                         m2: sim.ecology.cultivated_harvests > 0
                             && sim.ecology.tamed_births > 0
                             && c.first_fired_vessel_day.is_some(),
@@ -335,7 +338,10 @@ fn main() -> ExitCode {
                         m6: c.max_switching_freq_hz > 0.0,
                         m7: sim.settlements.iter().any(|s| s.symbols_received > 0),
                     };
-                    println!("Seed {}: {:?} after {:.2} days with {} alive, v1={:?}", result.seed, result.outcome, result.simulated_days, result.living, result.v1_events);
+                    println!(
+                        "Seed {}: {:?} after {:.2} days with {} alive and {} births, v1={:?}",
+                        result.seed, result.outcome, result.simulated_days, result.living, result.births, result.v1_events,
+                    );
                     result
                 })
                 .collect();

@@ -274,6 +274,19 @@ impl HumanAgent {
         self.age_days < 2.0 * 365.0
     }
 
+    /// A well-fed adult has more interest in seeking a partner.
+    pub fn reproductive_drive(&self) -> f32 {
+        let age_limit = match self.sex {
+            HumanSex::Female => 45.0 * 365.0,
+            HumanSex::Male => 70.0 * 365.0,
+        };
+        if !self.alive || !self.is_adult() || self.age_days >= age_limit || self.pregnant_days.is_some() {
+            return 0.0;
+        }
+        let reserve = ((self.tissue_ratio() - 0.82) / 0.18).clamp(0.0, 1.0) as f32;
+        reserve * self.health_0_1 * self.drives.survival_surplus
+    }
+
     pub fn nominal_kg(&self) -> (f64, f64) {
         nominal_body_kg(self.traits.stature, self.age_days)
     }

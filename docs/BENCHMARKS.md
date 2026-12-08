@@ -19,6 +19,8 @@ These measurements were taken while other verification jobs were active. The int
 | Resumed checkpoint | 32 × 32 | 365.01 | 12 → 3 | 47,241 | 211.749 s | 0.28 |
 | Intermediate build | 32 × 32 | 365.01 | 12 → 3 | 25,820 | 170.128 s | 0.35 |
 | Intermediate build | 64 × 64 | 365.03 | 12 → 4 | 38,951 | 263.730 s | 0.23 |
+| Draft revision `b7d3577` | 32 × 32 | 365.04 | 12 → 5 | 14,770 | 73.394 s | 0.82 |
+| Draft revision `b7d3577` | 64 × 64 | 365.03 | 12 → 3 | 49,628 | 167.463 s | 0.36 |
 
 Each run missed the 1.0 target from OQ-04.
 
@@ -34,7 +36,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ./target/release/twelve-humans-cli fuzz-tools --trials 5000 --seed 2026
 ```
 
-The viewer tests compare all nine overlays against tracked offscreen reference frames.
+The release suite passed 59 tests, including all nine tracked offscreen reference frames. The junction test matched all 16 cached outputs to the uncached model and verified that the cache only activates after repeated stable operation. The channel test checked antenna coupling and the receive-noise threshold. The seed-42 determinism audit for draft revision `b7d3577` produced `b1d43c37950bc397` across straight, save/reload, and eight-thread runs.
 
 ## Long-horizon milestone gates
 
@@ -45,5 +47,7 @@ The viewer tests compare all nine overlays against tracked offscreen reference f
 The v1 gate uses seeds 1–30 in the mild, bare-hands scenario with all 12 founders in full simulation. It requires zero invariant failures and 3–29 seeds reaching all five v1 milestones. The sweep reports the five individual events to identify which ones a run lacks. Extinction ends a seed early and counts as a completed trial.
 
 A separate sweep with `--with-distant-settlement` exercises the coarse settlement path. The M2–M7 indicators are signals for further verification against the [PRD exit criteria](plan/PRD.md#13-phased-engineering-roadmap--milestone-exit-criteria). For example, seeing a voltage peak and a mechanical power peak does not prove sustained power. Seeing a settlement receive symbols does not prove two-way exchange or growth in range and bitrate.
+
+The first-winter probe used six mild, bare-hands seeds over 430 days each. Four seeds produced seven births in total. All six reached the end with no invariant failures or extinctions. Five reached sustained fire and all six made a cutting edge and an enclosed shelter. None kept edible food through the lean season. This probe could not test adulthood for children born during the run.
 
 The earlier M0–M7 counts were measured on a different engine that included scripted milestone paths. The results in this report are limited to the revised engine and the commands above.

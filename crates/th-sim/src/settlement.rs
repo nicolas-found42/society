@@ -8,21 +8,16 @@
 //! is made while summarized; expanding the settlement puts everyone and everything back.
 
 use crate::body;
-use crate::engine::edible_energy_j;
-use crate::human::{DeathCause, HumanAgent};
+use crate::engine::{edible_energy_j, remove_depleted_parts};
+use crate::human::{DEHYDRATION_FLOOR, DeathCause, HumanAgent, STARVATION_FLOOR, TISSUE};
 use serde::{Deserialize, Serialize};
-use th_core::{CanonicalHasher, Inventory, SettlementId, WorldPos};
+use th_core::{AgentId, CanonicalHasher, Inventory, SettlementId, WorldPos};
 use th_materials::MaterialTable;
 use th_objects::AssemblyInstance;
 use th_world::{ReactionTerms, WorldPatch};
 
 /// Body physics step inside a summarized settlement (s).
 const SETTLEMENT_SUBSTEP_S: f64 = 600.0;
-/// Wall and roof insulation a settled group is assumed to sleep under is not assumed: they
-/// exchange heat with the air like anyone resting in the open, unless their goods include an
-/// enclosure.
-const NO_SHELTER_R: f64 = 0.0;
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SummarizedSettlement {
     pub id: SettlementId,
@@ -54,6 +49,12 @@ impl SummarizedSettlement {
         self.people.iter().filter(|h| h.alive).count() as u32
     }
 
+    pub(crate) fn is_valid(&self) -> bool {
+        self.pos.is_valid()
+            && self.people.iter().all(HumanAgent::is_valid)
+            && self.goods.iter().all(AssemblyInstance::is_valid)
+    }
+
     /// Distinct rules held by the living, by rule id and holder.
     pub fn rule_count(&self) -> usize {
         self.people.iter().filter(|h| h.alive).map(|h| h.mind.rule_bank.active_count()).sum()
@@ -76,16 +77,30 @@ impl SummarizedSettlement {
 
     /// Live `dt_s` on stored food and water. Returns the reactions the bodies ran, already
     /// applied to the stores, for the mass ledger.
-    pub fn step_macro(&mut self, dt_s: f64, patch: &mut WorldPatch, table: &MaterialTable) -> Vec<ReactionTerms> {
+    pub(crate) fn step_macro(
+        &mut self,
+        dt_s: f64,
+        tick: u64,
+        patch: &mut WorldPatch,
+        table: &MaterialTable,
+    ) -> (Vec<ReactionTerms>, Vec<(AgentId, DeathCause)>) {
         let mut reactions = Vec::new();
+        let mut deaths = Vec::new();
         if dt_s <= 0.0 {
-            return reactions;
+            return (reactions, deaths);
         }
-        let wind = f64::from(patch.air.wind_speed_m_s());
+        let shelter = self.goods.iter()
+            .filter(|a| a.holder.is_none())
+            .filter_map(|a| a.enclosure)
+            .filter(|e| e.can_shelter_person())
+            .max_by(|a, b| a.insulation_r.total_cmp(&b.insulation_r));
+        let wind = if shelter.is_some() { 0.0 } else { f64::from(patch.air.wind_speed_m_s()) };
+        let wet = patch.air.rain_mm_hr > 0.5 && shelter.is_none_or(|e| e.rain_shield_0_1 < 0.5);
+        let shelter_r = shelter.map_or(0.0, |e| f64::from(e.insulation_r) * 0.5);
         let n_sub = (dt_s / SETTLEMENT_SUBSTEP_S).ceil().max(1.0) as usize;
         let sdt = dt_s / n_sub as f64;
         for i in 0..self.people.len() {
-            if !self.people[i].alive || self.people[i].is_infant() {
+            if !self.people[i].alive {
                 continue;
             }
             for _ in 0..n_sub {
@@ -94,7 +109,7 @@ impl SummarizedSettlement {
                 let size = h.size_factor();
                 let basal_w = crate::human::BASAL_POWER_W * size.powf(0.75) * (1.0 + 0.3 * f64::from(h.illness_load_0_1));
                 let (shiver_w, sweat_kg_s) = body::thermoregulation(h);
-                let g = body::core_to_air_conductance_w_k(h, wind, false, 0.0, 0.0, NO_SHELTER_R);
+                let g = body::core_to_air_conductance_w_k(h, wind, wet, 0.0, 0.0, shelter_r);
                 let (r, _) = body::metabolize(h, patch, (basal_w + shiver_w) * sdt, table);
                 reactions.extend(r);
                 reactions.extend(body::digest(h, patch, sdt, table));
@@ -109,40 +124,40 @@ impl SummarizedSettlement {
                 body::excrete_water(h, patch, excess, table);
             }
             h.age_days += dt_s / 86_400.0;
-            if h.tissue_ratio() <= 0.05 {
-                h.alive = false;
-                h.death_cause = Some(DeathCause::Starvation);
-            } else if h.water_ratio() <= 0.8 {
-                h.alive = false;
-                h.death_cause = Some(DeathCause::Dehydration);
+            let cause = if h.tissue_ratio() <= STARVATION_FLOOR {
+                DeathCause::Starvation
+            } else if h.water_ratio() <= DEHYDRATION_FLOOR {
+                DeathCause::Dehydration
+            } else if h.body_temp_k <= 297.0 || h.body_temp_k >= 316.5 {
+                DeathCause::Thermal
+            } else {
+                continue;
+            };
+
+            // The coarse patch retains the remains as material deposits.
+            for (id, fraction) in TISSUE {
+                patch.ground.add_deposit(id, fraction * (h.tissue_kg + h.fetus_kg));
             }
+            for (id, kg) in h.gut.drain(..) {
+                patch.ground.add_deposit(id, kg);
+            }
+            patch.ground.soil_water_kg += h.water_kg;
+            patch.add_heat(h.heat_j);
+            h.tissue_kg = 0.0;
+            h.fetus_kg = 0.0;
+            h.water_kg = 0.0;
+            h.heat_j = 0.0;
+            h.alive = false;
+            h.pregnant_days = None;
+            h.death_cause = Some(cause);
+            h.death_tick = Some(tick);
+            for a in self.goods.iter_mut().filter(|a| a.holder == Some(h.id)) {
+                a.holder = None;
+            }
+            deaths.push((h.id, cause));
         }
-        // Emptied goods are gone: what little is left of them goes to the ground.
-        self.goods.retain_mut(|a| {
-            a.parts.retain(|p| {
-                if p.dry_kg() > 1e-9 {
-                    return true;
-                }
-                patch.ground.soil_water_kg += p.water_kg;
-                patch.add_heat(p.heat_j);
-                false
-            });
-            if a.parts.is_empty() {
-                for j in &a.joints {
-                    for s in 0..4 {
-                        if j.binding_mix.mat_ids[s] != 0 {
-                            patch
-                                .ground
-                                .add_deposit(j.binding_mix.mat_ids[s], f64::from(j.binding_mass_kg) * f64::from(j.binding_mix.mass_fracs[s]));
-                        }
-                    }
-                }
-                return false;
-            }
-            a.joints.retain(|j| (j.part_a_idx as usize) < a.parts.len() && (j.part_b_idx as usize) < a.parts.len());
-            true
-        });
-        reactions
+        self.goods.retain_mut(|a| !remove_depleted_parts(a, patch));
+        (reactions, deaths)
     }
 
     /// A hungry person eats a bite of the group's soft, sweet-tasting food; a thirsty one drinks

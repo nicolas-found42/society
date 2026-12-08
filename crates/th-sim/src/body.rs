@@ -262,6 +262,12 @@ pub fn core_to_air_conductance_w_k(h: &HumanAgent, wind_m_s: f64, wet: bool, cov
     g_bare * (1.0 - f) + g_cov * f
 }
 
+/// Approximate the reduced exposure to outside air while sitting close to others.
+pub(crate) fn huddle_resistance(pos: th_core::WorldPos, others: impl Iterator<Item = th_core::WorldPos>) -> f64 {
+    let touching = others.filter(|other| other.layer == pos.layer && other.distance_2d_m(pos) <= 0.8).take(2).count();
+    0.04 * touching as f64
+}
+
 /// Exchange heat between the body and the patch through conductance `g`.
 pub fn exchange_with_patch(h: &mut HumanAgent, patch: &mut WorldPatch, g_w_k: f64, dt_s: f64, table: &MaterialTable) {
     let c_b = h.heat_capacity_j_k(table);
