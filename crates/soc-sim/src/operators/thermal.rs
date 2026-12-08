@@ -96,7 +96,7 @@ fn insulate(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, o
         let enclosure_id = sim.assemblies[enc].instance_id;
         let epos = sim.assemblies[enc].pos;
         let capacity = sim.assemblies[enc].enclosure.unwrap().interior_vol_m3;
-        let occupied: f32 = sim.nearby_assemblies(epos, 0.0)
+        let occupied: f32 = sim.nearby_loose_assemblies(epos, 0.0)
             .into_iter()
             .map(|i| &sim.assemblies[i])
             .filter(|a| a.storage.is_some_and(|s| s.enclosure_id == enclosure_id))

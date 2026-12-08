@@ -53,9 +53,9 @@ impl OperatorContext {
         }
     }
 
-    /// Seconds of this step the action occupies (one action is at most ten minutes of work).
+    /// Seconds of this step the action occupies (scales cleanly with macro LIQSS horizons).
     pub fn busy_s(&self) -> f64 {
-        self.dt_s.clamp(1.0, 600.0)
+        self.dt_s.clamp(1.0, 3600.0)
     }
 }
 

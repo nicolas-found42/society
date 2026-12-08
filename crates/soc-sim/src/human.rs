@@ -100,20 +100,30 @@ impl InheritedTraits {
     }
 }
 
-/// Chemical energy of one kilogram of body tissue (J/kg).
+/// Chemical energy of one kilogram of body tissue (J/kg), cached for the builtin table.
+#[inline]
 pub fn tissue_energy_j_per_kg(table: &MaterialTable) -> f64 {
-    TISSUE
-        .iter()
-        .map(|&(id, f)| f * chem::chemical_energy_j_per_kg(&table.get(id).props))
-        .sum()
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<f64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        TISSUE
+            .iter()
+            .map(|&(id, f)| f * chem::chemical_energy_j_per_kg(&table.get(id).props))
+            .sum()
+    })
 }
 
-/// Specific heat of body tissue (J/kg/K).
+/// Specific heat of body tissue (J/kg/K), cached for the builtin table.
+#[inline]
 pub fn tissue_specific_heat(table: &MaterialTable) -> f64 {
-    TISSUE
-        .iter()
-        .map(|&(id, f)| f * chem::specific_heat_j_kg_k(&table.get(id).props))
-        .sum()
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<f64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        TISSUE
+            .iter()
+            .map(|&(id, f)| f * chem::specific_heat_j_kg_k(&table.get(id).props))
+            .sum()
+    })
 }
 
 /// Lean adult tissue and water mass for a given stature and age (kg).

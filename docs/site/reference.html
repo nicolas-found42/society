@@ -39,6 +39,7 @@
         <li><a href="#ref-cli-run">run</a></li>
         <li><a href="#ref-cli-sweep">sweep</a></li>
         <li><a href="#ref-cli-determinism-audit">determinism-audit</a></li>
+        <li><a href="#ref-cli-physics-lab">physics-lab</a></li>
         <li><a href="#ref-cli-fuzz-tools">fuzz-tools</a></li>
         <li><a href="#ref-cli-fork-replay">fork-replay</a></li>
         <li><a href="#ref-cli-benchmark">benchmark</a></li>
@@ -133,7 +134,15 @@
           <h3>society-cli determinism-audit</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
-        <p>Runs one seed straight through (1 thread), again with a halfway save/reload, and again with N threads, asserting bit-identical BLAKE3 state hashes (<a href="#ref-inv-04"><code>INV-04</code></a>). Flags: <code>--seed</code> (default <code>42</code>), <code>--steps</code> (default <code>120</code>), <code>--threads</code> (default <code>8</code>).</p>
+        <p>Runs one seed straight through (1T CPU SIMD), verifies incremental Merkle BLAKE3 parity, halfway save/reload, N-thread CPU SIMD, <code>wgpu</code> Metal 4 compute parity, <code>SummarizedSettlement</code> summarize/expand round-trip, and zero exact <code>i128</code> mass/energy drift (<a href="#ref-inv-04"><code>INV-04</code></a>). Flags: <code>--seed</code> (default <code>42</code>), <code>--steps</code> (default <code>120</code>), <code>--threads</code> (default <code>18</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-cli-physics-lab">
+        <div class="ref-entry-header">
+          <h3>society-cli physics-lab</h3>
+          <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
+        </div>
+        <p>Deterministic Primitive Physics Lab verifying physical, chemical, thermal, hydraulic, biological, and electromagnetic mechanisms (flaking, cutting monotonicity, combustion, pyrolysis, sintering/boiling sterilization, carbothermic smelting, enclosure sheltering, galvanic cells, p-n junctions, CPU vs. <code>wgpu</code> parity, and exact <code>i128</code> ledgers) without domain verbs.</p>
       </article>
 
       <article class="ref-entry" id="ref-cli-fuzz-tools">
@@ -157,7 +166,7 @@
           <h3>society-cli benchmark</h3>
           <a class="ref-concept-link" href="learn.html#learn-determinism">Concept: Determinism &amp; Cadence</a>
         </div>
-        <p>Measures wall time, sim-years per real minute, step/patch/person latency, and save/load latency on host hardware. Flags: <code>--days</code> (default <code>365.0</code>), <code>--grid-size</code> (default <code>32</code>).</p>
+        <p>Measures wall time, sim-years per real second, step/patch/person latency, and save/load latency on host hardware across <code>12</code>, <code>64</code>, and <code>500</code> founders on a <code>64×64</code> grid, asserting <code>&gt;= 1.0</code> simulated year per real second. Flags: <code>--days</code> (default <code>365.0</code>), <code>--grid-size</code> (default <code>64</code>), <code>--founders</code> (optional single override), <code>--threads</code> (default hardware parallelism).</p>
       </article>
 
       <article class="ref-entry" id="ref-cli-validate-materials">

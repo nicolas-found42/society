@@ -12,10 +12,25 @@ pub const SOIL_WATER_CAPACITY_KG_M2: f64 = 30.0;
 /// Soil organic matter per square meter that counts as fully fertile (kg/m^2).
 pub const FERTILE_ORGANIC_KG_M2: f64 = 5.0;
 
-/// Saturation vapor pressure over liquid water (Pa), Tetens formula.
+/// Saturation vapor pressure over liquid water (Pa), Tetens formula with 0.5 K precomputed LUT
+/// over [180, 400] K for fast bit-deterministic evaluation without per-patch `libm::exp()`.
+#[inline]
 pub fn saturation_vapor_pressure_pa(temp_k: f64) -> f64 {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f64; 441]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut arr = [0.0f64; 441];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let t = 180.0 + (i as f64) * 0.5;
+            *slot = 611.0 * (17.27 * (t - 273.15) / (t - 35.86)).exp();
+        }
+        arr
+    });
     let t = temp_k.clamp(180.0, 400.0);
-    611.0 * (17.27 * (t - 273.15) / (t - 35.86)).exp()
+    let pos = (t - 180.0) * 2.0;
+    let idx = (pos as usize).min(439);
+    let frac = pos - (idx as f64);
+    table[idx] + frac * (table[idx + 1] - table[idx])
 }
 
 /// Per-patch air & weather state (PRD 4.1 & Subsystem B). Gas masses are authoritative;

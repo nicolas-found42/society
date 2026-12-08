@@ -37,6 +37,7 @@ reference.html#ref-cli-benchmark
 reference.html#ref-cli-determinism-audit
 reference.html#ref-cli-fork-replay
 reference.html#ref-cli-fuzz-tools
+reference.html#ref-cli-physics-lab
 reference.html#ref-cli-query-evidence
 reference.html#ref-cli-run
 reference.html#ref-cli-sweep

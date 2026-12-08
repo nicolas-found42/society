@@ -118,6 +118,13 @@ pub struct SpeciesCatalog {
 }
 
 impl SpeciesCatalog {
+    /// Cached static reference to the built-in species catalog (zero heap allocation per tick).
+    pub fn builtin_ref() -> &'static Self {
+        use std::sync::OnceLock;
+        static CACHED: OnceLock<SpeciesCatalog> = OnceLock::new();
+        CACHED.get_or_init(Self::builtin)
+    }
+
     pub fn builtin() -> Self {
         let plants = vec![
             PlantSpecies {

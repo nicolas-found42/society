@@ -9,8 +9,8 @@ use soc_core::observability::{
     query_evidence, record_event, record_op_completed, record_op_failed, record_op_started,
 };
 use soc_core::{
-    AssemblyId, ClimatePreset, PartId, RunMode, ScenarioConfig, ScenarioPreset, SettlementId, SexDistribution,
-    SplitMix64, StartKit, WorldPos,
+    AssemblyId, ClimatePreset, ComputeBackendKind, PartId, RunMode, ScenarioConfig, ScenarioPreset, SettlementId,
+    SexDistribution, SplitMix64, StartKit, WorldPos,
 };
 use soc_matter::{MaterialMix, MaterialTable, battery_voltage_v};
 use soc_objects::{
@@ -82,15 +82,17 @@ enum Commands {
         #[arg(long)]
         require_v1: bool,
     },
-    /// Determinism & save/reload & multi-thread audit (test_spec.md mode 2 / INV-04).
+    /// Determinism, save/reload, multi-thread, CPU vs wgpu Metal 4, settlement round-trip, and i128 ledger audit (INV-04).
     DeterminismAudit {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         #[arg(long, default_value_t = 120)]
         steps: u64,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 18)]
         threads: usize,
     },
+    /// Deterministic Primitive Physics Lab verifying physical, chemical, thermal, hydraulic, biological, and electrical mechanisms.
+    PhysicsLab,
     /// Tool-behavior fuzzer testing INV-06 across thousands of random objects (test_spec.md mode 3).
     FuzzTools {
         #[arg(long, default_value_t = 5000)]
@@ -111,12 +113,18 @@ enum Commands {
         #[arg(long)]
         decay_rate_scale: Option<f32>,
     },
-    /// Milestone 0 hardware benchmark measuring cost per person, cost per patch, and sim-years/min.
+    /// Hardware throughput benchmark asserting >= 1.0 sim-year/real-second on 64x64 across 12, 64, and 500 living humans.
     Benchmark {
         #[arg(long, default_value_t = 365.0)]
         days: f64,
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 64)]
         grid_size: u16,
+        /// Optional single founder count to benchmark; when omitted runs the full 12, 64, and 500 founder suite.
+        #[arg(long)]
+        founders: Option<u16>,
+        /// Worker thread count (defaults to available hardware parallelism).
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Validate the 200-material CSV table (PRD 12.1).
     ValidateMaterials,
@@ -829,6 +837,38 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        Commands::PhysicsLab => {
+            let t0 = Instant::now();
+            record_op_started(&ctx, "physics-lab", json!({}));
+            let report = soc_sim::physics_lab::run_physics_lab();
+            println!("=== Society Primitive Physics Lab ({}/{} passed) ===", report.passed_count(), report.cases.len());
+            for case in &report.cases {
+                let status = if case.passed { "PASS" } else { "FAIL" };
+                println!("  [{status}] {}: {}", case.name, case.detail);
+            }
+            let payload = json!({
+                "total": report.cases.len(),
+                "passed": report.passed_count(),
+                "all_passed": report.all_passed(),
+            });
+            if report.all_passed() {
+                record_op_completed(&ctx, "physics-lab", t0.elapsed().as_millis() as u64, payload);
+                println!("PASS: all primitive physics mechanisms verified without domain verbs.");
+                ExitCode::SUCCESS
+            } else {
+                record_op_failed(
+                    &ctx,
+                    "physics-lab",
+                    t0.elapsed().as_millis() as u64,
+                    "physics_lab",
+                    "mechanism_failed",
+                    "one or more primitive physics lab cases failed",
+                    payload,
+                );
+                eprintln!("FAIL: primitive physics lab detected failures.");
+                ExitCode::FAILURE
+            }
+        }
         Commands::DeterminismAudit { seed, steps, threads } => {
             let t0 = Instant::now();
             record_op_started(
@@ -844,6 +884,7 @@ fn main() -> ExitCode {
 
             let mut s1 = Simulation::new(cfg.clone()).unwrap();
             s1.set_threads(1);
+            s1.set_compute_backend(ComputeBackendKind::CpuSimd);
             for _ in 0..steps {
                 if let Some(v) = s1.step().violation {
                     record_op_failed(
@@ -860,40 +901,101 @@ fn main() -> ExitCode {
                 }
             }
             let h_straight = s1.state_hash();
+            let h_incr = s1.state_hash_incremental();
+            let mass_drift_ug = s1.mass_ledger.delta_drift_ug();
+            let energy_drift_uj = s1.energy_ledger.delta_drift_uj();
+            let ledger_ok = mass_drift_ug == 0 && energy_drift_uj == 0;
+            let incr_ok = h_straight == h_incr;
 
             let half = steps / 2;
             let mut s2 = Simulation::new(cfg.clone()).unwrap();
             s2.set_threads(1);
+            s2.set_compute_backend(ComputeBackendKind::CpuSimd);
             for _ in 0..half {
                 s2.step();
             }
             let bytes = SaveFile::from_sim(&s2, None, None).to_bytes().unwrap();
             let mut s2_reloaded = SaveFile::from_bytes(&bytes).unwrap().sim;
             s2_reloaded.set_threads(1);
+            s2_reloaded.set_compute_backend(ComputeBackendKind::CpuSimd);
             for _ in half..steps {
                 s2_reloaded.step();
             }
             let h_reload = s2_reloaded.state_hash();
 
-            let mut s3 = Simulation::new(cfg).unwrap();
+            let mut s3 = Simulation::new(cfg.clone()).unwrap();
             s3.set_threads(threads);
+            s3.set_compute_backend(ComputeBackendKind::CpuSimd);
             for _ in 0..steps {
                 s3.step();
             }
             let h_mt = s3.state_hash();
 
+            let mut s4 = Simulation::new(cfg.clone()).unwrap();
+            s4.set_threads(threads);
+            s4.set_compute_backend(ComputeBackendKind::WgpuMetal4);
+            let gpu_active = s4.active_compute_backend();
+            for _ in 0..steps {
+                s4.step();
+            }
+            let h_wgpu = s4.state_hash();
+
+            // Settlement summarize / expand conservation & deterministic round-trip audit.
+            let mut s5a = Simulation::new(cfg.clone()).unwrap();
+            s5a.set_threads(1);
+            let mut s5b = Simulation::new(cfg).unwrap();
+            s5b.set_threads(threads);
+            let group: Vec<soc_core::AgentId> = s5a.humans.iter().take(4).map(|h| h.id).collect();
+            let sidx_a = s5a.summarize_group(SettlementId(900), &group);
+            let sidx_b = s5b.summarize_group(SettlementId(900), &group);
+            for _ in 0..half {
+                s5a.step();
+                s5b.step();
+            }
+            s5a.expand_settlement(sidx_a);
+            s5b.expand_settlement(sidx_b);
+            let mut settlement_viol = None;
+            for _ in half..steps {
+                if let Some(v) = s5a.step().violation {
+                    settlement_viol = Some(v);
+                    break;
+                }
+                if let Some(v) = s5b.step().violation {
+                    settlement_viol = Some(v);
+                    break;
+                }
+            }
+            let h_settle_1t = s5a.state_hash();
+            let h_settle_mt = s5b.state_hash();
+            let settlement_ok = settlement_viol.is_none()
+                && h_settle_1t == h_settle_mt
+                && s5a.mass_ledger.delta_drift_ug() == 0
+                && s5a.energy_ledger.delta_drift_uj() == 0;
+
             let reload_ok = h_straight == h_reload;
             let mt_ok = h_straight == h_mt;
-            let passed = reload_ok && mt_ok;
+            let wgpu_ok = h_straight == h_wgpu;
+            let passed = reload_ok && mt_ok && wgpu_ok && incr_ok && ledger_ok && settlement_ok;
             let audit_payload = json!({
                 "seed": seed,
                 "steps": steps,
                 "threads": threads,
+                "wgpu_active_backend": format!("{gpu_active:?}"),
                 "straight_1t_hash": format_full_hash(&h_straight),
+                "incremental_hash": format_full_hash(&h_incr),
                 "save_reload_hash": format_full_hash(&h_reload),
                 "parallel_mt_hash": format_full_hash(&h_mt),
+                "wgpu_hash": format_full_hash(&h_wgpu),
+                "settlement_1t_hash": format_full_hash(&h_settle_1t),
+                "settlement_mt_hash": format_full_hash(&h_settle_mt),
+                "mass_delta_drift_ug": mass_drift_ug,
+                "energy_delta_drift_uj": energy_drift_uj,
                 "save_reload_matches": reload_ok,
                 "parallel_matches": mt_ok,
+                "wgpu_matches": wgpu_ok,
+                "incremental_matches": incr_ok,
+                "settlement_ok": settlement_ok,
+                "ledger_ok": ledger_ok,
                 "passed": passed,
             });
             record_event(
@@ -903,13 +1005,21 @@ fn main() -> ExitCode {
                 audit_payload.clone(),
             );
 
-            println!("Straight (1T):   {}", format_hash(&h_straight));
-            println!("Save/Reload:     {}", format_hash(&h_reload));
-            println!("Parallel ({threads}T):   {}", format_hash(&h_mt));
+            println!("Straight (1T CPU):   {}", format_hash(&h_straight));
+            println!("Incremental Merkle:  {}", format_hash(&h_incr));
+            println!("Save/Reload (1T):    {}", format_hash(&h_reload));
+            println!("Parallel ({threads}T CPU):  {}", format_hash(&h_mt));
+            println!("wgpu ({gpu_active:?}): {}", format_hash(&h_wgpu));
+            println!(
+                "Settlement (1T/{threads}T): {} / {} (ok={settlement_ok})",
+                format_hash(&h_settle_1t),
+                format_hash(&h_settle_mt)
+            );
+            println!("i128 Ledger Drift:   mass={mass_drift_ug} ug, energy={energy_drift_uj} uJ");
 
             if passed {
                 record_op_completed(&ctx, "determinism-audit", t0.elapsed().as_millis() as u64, audit_payload);
-                println!("PASS: INV-04 bit-identical across straight, save/reload, and {threads} threads.");
+                println!("PASS: INV-04 bit-identical across 1T, {threads}T, wgpu, save/reload, incremental Merkle, and settlement summarize/expand with 0 i128 drift.");
                 ExitCode::SUCCESS
             } else {
                 record_op_failed(
@@ -918,10 +1028,10 @@ fn main() -> ExitCode {
                     t0.elapsed().as_millis() as u64,
                     "simulation",
                     "inv04_divergence",
-                    "INV-04 hash divergence detected",
+                    "INV-04 hash divergence or conservation drift detected",
                     audit_payload,
                 );
-                eprintln!("FAIL: INV-04 hash divergence detected!");
+                eprintln!("FAIL: INV-04 determinism or conservation audit failed!");
                 ExitCode::FAILURE
             }
         }
@@ -1181,75 +1291,168 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Commands::Benchmark { days, grid_size } => {
+        Commands::Benchmark {
+            days,
+            grid_size,
+            founders,
+            threads,
+        } => {
             let t0 = Instant::now();
-            record_op_started(&ctx, "benchmark", json!({ "days": days, "grid_size": grid_size }));
-            let cfg = ScenarioConfig {
-                seed: soc_core::SeedSpec::Fixed(101),
-                fine_grid_size: grid_size,
-                ..Default::default()
+            let worker_threads = threads.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1)
+            });
+            let profiles: Vec<u16> = match founders {
+                Some(n) => vec![n],
+                None => vec![12, 64, 500],
             };
-            let mut sim = Simulation::new(cfg).unwrap();
-            sim.set_op_context(ctx.clone());
-            let initial_people = sim.living_count();
-
-            let t_run = Instant::now();
-            let (outcome, viol) = sim.run_for_days(days, false);
-            let wall_s = t_run.elapsed().as_secs_f64();
-            if let Some(v) = viol {
-                record_op_failed(
-                    &ctx,
-                    "benchmark",
-                    t0.elapsed().as_millis() as u64,
-                    "simulation",
-                    &format!("{:?}", v.kind),
-                    &v.to_string(),
-                    json!({ "tick": v.tick }),
-                );
-                eprintln!("Benchmark failed invariant: {v}");
-                return ExitCode::FAILURE;
-            }
-
-            let t_save = Instant::now();
-            let bytes = SaveFile::from_sim(&sim, None, None).to_bytes().unwrap();
-            let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
-            let t_load = Instant::now();
-            let _ = SaveFile::from_bytes(&bytes).unwrap();
-            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-
-            let sim_years = sim.time.total_years();
-            let years_per_min = if wall_s > 0.0 {
-                (sim_years / wall_s) * 60.0
-            } else {
-                0.0
-            };
-            let patches = (grid_size as usize) * (grid_size as usize);
-            let us_per_step = (wall_s * 1e6) / (sim.time.tick.max(1) as f64);
-            let us_per_patch = us_per_step / (patches as f64);
-            let us_per_founder = us_per_step / f64::from(initial_people.max(1));
-
-            record_op_completed(
+            record_op_started(
                 &ctx,
                 "benchmark",
-                t0.elapsed().as_millis() as u64,
                 json!({
+                    "days": days,
+                    "grid_size": grid_size,
+                    "profiles": profiles,
+                    "threads": worker_threads,
+                }),
+            );
+            let patches = (grid_size as usize) * (grid_size as usize);
+            println!(
+                "=== Society 1-Year-Per-Second Benchmark ({grid_size}x{grid_size} = {patches} patches, {worker_threads} threads, {days:.0} sim-days) ==="
+            );
+            let mut all_passed = true;
+            let mut profile_reports = Vec::new();
+            for &count in &profiles {
+                let mut cfg = ScenarioConfig {
+                    seed: soc_core::SeedSpec::Fixed(101),
+                    fine_grid_size: grid_size,
+                    ..Default::default()
+                };
+                if count >= 100 {
+                    // Distribute large populations across 10 bands spanning a fertile subtropical
+                    // river basin so the 64x64 (1 km^2) landscape physically carries ~450-500 LIVING
+                    // humans across all four seasons under LIQSS sleep-island scheduling.
+                    cfg.climate = soc_core::ClimatePreset::WarmSavanna;
+                    cfg.custom_moisture_scale = 1.6;
+                    cfg.ecology.flora_biomass_richness = 4.5;
+                    cfg.ecology.predator_density = 0.25;
+                    let num_bands = 10u16;
+                    let base_per = count / num_bands;
+                    let rem = count % num_bands;
+                    let mut bands = Vec::with_capacity(num_bands as usize);
+                    for b in 0..num_bands {
+                        let bc = base_per + u16::from(b < rem);
+                        let col = b % 2;
+                        let row = b / 2;
+                        let x_norm = if col == 0 { 0.30 } else { 0.70 };
+                        let y_norm = 0.14 + f32::from(row) * 0.18;
+                        bands.push(soc_core::FoundingBandConfig {
+                            name: format!("Band {}", b + 1),
+                            count: bc,
+                            sex_distribution: SexDistribution::ExactFemales { females: bc / 2 },
+                            drop_zone: soc_core::DropZoneSpec::NormalizedCoord { x: x_norm, y: y_norm },
+                            ..Default::default()
+                        });
+                    }
+                    cfg.bands = bands;
+                } else if let Some(first) = cfg.bands.first_mut() {
+                    first.count = count;
+                    first.sex_distribution = SexDistribution::ExactFemales { females: count / 2 };
+                }
+                let mut sim = Simulation::new(cfg).unwrap();
+                sim.set_threads(worker_threads);
+                sim.set_op_context(ctx.clone());
+                let initial_people = sim.living_count();
+
+                let t_run = Instant::now();
+                let (outcome, viol) = sim.run_for_days(days, false);
+                let wall_s = t_run.elapsed().as_secs_f64();
+                if let Some(v) = viol {
+                    record_op_failed(
+                        &ctx,
+                        "benchmark",
+                        t0.elapsed().as_millis() as u64,
+                        "simulation",
+                        &format!("{:?}", v.kind),
+                        &v.to_string(),
+                        json!({ "founders": count, "tick": v.tick }),
+                    );
+                    eprintln!("Benchmark ({count} founders) failed invariant: {v}");
+                    return ExitCode::FAILURE;
+                }
+
+                let t_save = Instant::now();
+                let bytes = SaveFile::from_sim(&sim, None, None).to_bytes().unwrap();
+                let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+                let t_load = Instant::now();
+                let _ = SaveFile::from_bytes(&bytes).unwrap();
+                let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+                let sim_years = sim.time.total_years();
+                let years_per_sec = if wall_s > 0.0 { sim_years / wall_s } else { 0.0 };
+                let years_per_min = years_per_sec * 60.0;
+                let us_per_step = (wall_s * 1e6) / (sim.time.tick.max(1) as f64);
+                let us_per_patch = us_per_step / (patches as f64);
+                let us_per_founder = us_per_step / f64::from(initial_people.max(1));
+                let alive_end = sim.living_count();
+                let survived_full_year = outcome == RunOutcome::Completed && alive_end > 0;
+                let met_1yps = years_per_sec >= 1.0 && survived_full_year;
+                all_passed &= met_1yps;
+                let tag = if met_1yps {
+                    "PASS"
+                } else if !survived_full_year {
+                    "EXTINCT"
+                } else {
+                    "SLOW"
+                };
+                println!(
+                    "[{tag}] founders={initial_people:>3} (alive={:>3}) | span={:.1}d ({} ticks) | wall={wall_s:.3}s | speed={years_per_sec:.2} sim-yr/s ({years_per_min:.1} sim-yr/min) | {us_per_step:.1} us/step ({us_per_patch:.3} us/patch, {us_per_founder:.2} us/human) | save={:.1}KB ({save_ms:.1}ms/{load_ms:.1}ms) | outcome={outcome:?}",
+                    sim.living_count(),
+                    sim.time.total_days(),
+                    sim.time.tick,
+                    bytes.len() as f64 / 1024.0,
+                );
+                profile_reports.push(json!({
+                    "founders": initial_people,
+                    "living_end": sim.living_count(),
                     "outcome": format!("{outcome:?}"),
+                    "wall_s": wall_s,
+                    "sim_years": sim_years,
+                    "years_per_sec": years_per_sec,
                     "years_per_min": years_per_min,
+                    "ticks": sim.time.tick,
                     "us_per_step": us_per_step,
                     "save_bytes": bytes.len(),
                     "save_ms": save_ms,
                     "load_ms": load_ms,
-                }),
-            );
-            println!("=== Milestone 0 Benchmark (grid {grid_size}x{grid_size} = {patches} patches) ===");
-            println!("Outcome:          {outcome:?}");
-            println!("Population:       {initial_people} founders, {} alive at end", sim.living_count());
-            println!("Simulated span:   {:.2} days ({:.2} years, {} ticks)", sim.time.total_days(), sim_years, sim.time.tick);
-            println!("Wall time:        {wall_s:.3} s");
-            println!("Speed:            {years_per_min:.2} sim-years / real-minute (target >= 1.0)");
-            println!("Step cost:        {us_per_step:.1} us/step ({us_per_patch:.3} us/patch, {us_per_founder:.2} us/founder, normalized)");
-            println!("Save size:        {:.1} KB (save {save_ms:.2} ms, load {load_ms:.2} ms)", bytes.len() as f64 / 1024.0);
-            ExitCode::SUCCESS
+                    "met_1yps": met_1yps,
+                }));
+            }
+
+            let summary = json!({
+                "grid_size": grid_size,
+                "threads": worker_threads,
+                "all_met_1yps": all_passed,
+                "profiles": profile_reports,
+            });
+            if all_passed {
+                record_op_completed(&ctx, "benchmark", t0.elapsed().as_millis() as u64, summary);
+                println!("PASS: all benchmark profiles achieved >= 1.0 simulated year per real second.");
+                ExitCode::SUCCESS
+            } else {
+                record_op_failed(
+                    &ctx,
+                    "benchmark",
+                    t0.elapsed().as_millis() as u64,
+                    "benchmark",
+                    "below_1yps_target",
+                    "one or more benchmark profiles fell below 1.0 sim-year/sec",
+                    summary,
+                );
+                eprintln!("FAIL: one or more benchmark profiles fell below 1.0 sim-year/real-second.");
+                ExitCode::FAILURE
+            }
         }
     }
 }

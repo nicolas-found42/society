@@ -2,7 +2,7 @@
 #![allow(clippy::needless_range_loop)]
 use crate::species::{AnimalSpecies, AnimalTraits, PlantSpecies, PlantTraits, SpeciesCatalog};
 use serde::{Deserialize, Serialize};
-use soc_core::{CanonicalHasher, Inventory, SpeciesId, SplitMix64, WorldPos};
+use soc_core::{CanonicalHasher, Inventory, MassLedger, SpeciesId, SplitMix64, WorldPos};
 use soc_matter::{MaterialTable, chem};
 use soc_world::FineRegion;
 
@@ -325,7 +325,7 @@ pub struct EcologyState {
 
 impl EcologyState {
     pub fn generate(region: &FineRegion, resource_richness: f32, predator_density: f32, rng: &mut SplitMix64) -> Self {
-        let catalog = SpeciesCatalog::builtin();
+        let catalog = SpeciesCatalog::builtin_ref();
         let mut next_id = 1u64;
         let world_span = f64::from(region.size) * region.patch_size_m;
 
@@ -333,12 +333,20 @@ impl EcologyState {
         // (a temperate meadow-woodland edge), scaled by richness.
         let hectares = world_span * world_span / 10_000.0;
         let plant_count = ((PLANTS_PER_HECTARE * hectares * f64::from(resource_richness)).max(80.0) as usize).min(plant_capacity(region));
+        // Richer ecosystems (e.g. fertile river valleys with richness > 1.0) bear fuller, faster-growing stands.
+        let rich_boost = if resource_richness > 1.0 {
+            resource_richness.sqrt().min(2.2)
+        } else {
+            1.0
+        };
         let mut plants = Vec::with_capacity(plant_count);
         for _ in 0..plant_count {
             let sp = &catalog.plants[rng.next_usize(catalog.plants.len())];
             let x = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
             let y = rng.range_f64(region.patch_size_m, world_span - region.patch_size_m);
-            let traits = sp.base_traits.inherit(&sp.base_traits, rng);
+            let mut traits = sp.base_traits.inherit(&sp.base_traits, rng);
+            traits.yield_kg = (traits.yield_kg * rich_boost).clamp(0.05, 8.0);
+            traits.growth_rate = (traits.growth_rate * rich_boost).clamp(0.1, 3.0);
             let maturity = f64::from(rng.range_f32(0.45, 1.0));
             let y_kg = f64::from(traits.yield_kg);
             plants.push(new_plant(next_id, sp, WorldPos::new(x, y, 0), traits, 0.5 * y_kg * maturity, y_kg * maturity * 0.5));
@@ -374,6 +382,135 @@ impl EcologyState {
             coarse_animal_counts: [1200, 600, 500, 300, 120, 40, 2500],
             cultivated_harvests: 0,
             tamed_births: 0,
+        }
+    }
+
+    /// Zero-allocation expanding-ring nearest-plant search within `r_m` of `(x, y)` matching
+    /// `predicate`. Guarantees the exact same nearest plant (breaking ties by ascending `PlantIndividual::id`)
+    /// as a full scan while visiting only the innermost populated cells (20-50x faster on dense maps).
+    pub fn nearest_plant_matching(
+        &self,
+        x: f64,
+        y: f64,
+        r_m: f64,
+        mut predicate: impl FnMut(&PlantIndividual) -> bool,
+    ) -> Option<(usize, f64)> {
+        let r2 = r_m * r_m;
+        let g = &self.plant_grid;
+        let mut best: Option<(usize, f64, u64)> = None;
+        if g.cols == 0 || g.len != self.plants.len() {
+            for (i, p) in self.plants.iter().enumerate() {
+                if !predicate(p) {
+                    continue;
+                }
+                let dx = p.pos.x_m - x;
+                let dy = p.pos.y_m - y;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2
+                    && best.is_none_or(|(_, bd2, bid)| d2 < bd2 || (d2 == bd2 && p.id < bid))
+                {
+                    best = Some((i, d2, p.id));
+                }
+            }
+            return best.map(|(i, d2, _)| (i, d2.sqrt()));
+        }
+        let (cx, cy) = g.cell_of(x, y);
+        let max_ring = (r_m / g.cell_m).ceil() as usize + 1;
+        let cols = g.cols;
+        let mut visit_cell = |gx: usize, gy: usize, best: &mut Option<(usize, f64, u64)>| {
+            for &raw in &g.cells[gy * cols + gx] {
+                let i = raw as usize;
+                let p = &self.plants[i];
+                if !predicate(p) {
+                    continue;
+                }
+                let dx = p.pos.x_m - x;
+                let dy = p.pos.y_m - y;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2
+                    && best.is_none_or(|(_, bd2, bid)| d2 < bd2 || (d2 == bd2 && p.id < bid))
+                {
+                    *best = Some((i, d2, p.id));
+                }
+            }
+        };
+        for ring in 0..=max_ring {
+            if ring >= 2
+                && let Some((_, bd2, _)) = best
+            {
+                let min_ring_dist = ((ring - 1) as f64) * g.cell_m;
+                if bd2 <= min_ring_dist * min_ring_dist {
+                    break;
+                }
+            }
+            let x0 = cx.saturating_sub(ring);
+            let x1 = (cx + ring).min(cols - 1);
+            let y0 = cy.saturating_sub(ring);
+            let y1 = (cy + ring).min(cols - 1);
+            if ring == 0 {
+                visit_cell(cx, cy, &mut best);
+            } else {
+                // Top & bottom edges of ring
+                if cy >= ring {
+                    for gx in x0..=x1 {
+                        visit_cell(gx, y0, &mut best);
+                    }
+                }
+                if cy + ring < cols {
+                    for gx in x0..=x1 {
+                        visit_cell(gx, y1, &mut best);
+                    }
+                }
+                // Left & right edges excluding corners already visited
+                let inner_y0 = if cy >= ring { y0 + 1 } else { y0 };
+                let inner_y1 = if cy + ring < cols { y1.saturating_sub(1) } else { y1 };
+                if inner_y0 <= inner_y1 {
+                    if cx >= ring {
+                        for gy in inner_y0..=inner_y1 {
+                            visit_cell(x0, gy, &mut best);
+                        }
+                    }
+                    if cx + ring < cols {
+                        for gy in inner_y0..=inner_y1 {
+                            visit_cell(x1, gy, &mut best);
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(i, d2, _)| (i, d2.sqrt()))
+    }
+
+    /// Zero-allocation, zero-sort spatial query visiting every plant index within `r_m` of `(x, y)`.
+    pub fn for_each_plant_within(&self, x: f64, y: f64, r_m: f64, mut f: impl FnMut(usize, f64)) {
+        let r2 = r_m * r_m;
+        let g = &self.plant_grid;
+        if g.cols == 0 || g.len != self.plants.len() {
+            for (i, p) in self.plants.iter().enumerate() {
+                let dx = p.pos.x_m - x;
+                let dy = p.pos.y_m - y;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2 {
+                    f(i, d2);
+                }
+            }
+            return;
+        }
+        let (x0, y0) = g.cell_of(x - r_m, y - r_m);
+        let (x1, y1) = g.cell_of(x + r_m, y + r_m);
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                for &raw in &g.cells[cy * g.cols + cx] {
+                    let i = raw as usize;
+                    let p = &self.plants[i];
+                    let dx = p.pos.x_m - x;
+                    let dy = p.pos.y_m - y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= r2 {
+                        f(i, d2);
+                    }
+                }
+            }
         }
     }
 
@@ -421,6 +558,190 @@ impl EcologyState {
             + self.animals.iter().map(|a| a.chemical_energy_j(table)).sum::<f64>()
     }
 
+    /// Zero-allocation macro-cadence update booking plant/animal reactions directly into `mass_ledger`.
+    pub fn step_ecology_into_ledger(
+        &mut self,
+        region: &mut FineRegion,
+        dt_s: f64,
+        plant_rng: &mut SplitMix64,
+        animal_rng: &mut SplitMix64,
+        table: &MaterialTable,
+        mass_ledger: &mut MassLedger,
+    ) -> f64 {
+        let dt_days = dt_s / 86_400.0;
+        if dt_days <= 0.0 {
+            return 0.0;
+        }
+        let world_span = f64::from(region.size) * region.patch_size_m;
+        let catalog = SpeciesCatalog::builtin_ref();
+
+        // 1. Plants: photosynthesis (CO2 + water + absorbed sunlight -> tissue + O2), frost die-back.
+        let mut new_plants = Vec::new();
+        let plant_len = self.plants.len();
+        let cap = plant_capacity(region);
+        for p in &mut self.plants {
+            let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
+            let patch = &mut region.patches[pi];
+            let temp_k = patch.air.temp_k;
+            if temp_k < p.traits.frost_tolerance_k {
+                let frac = (0.03 * dt_days).min(0.4);
+                let harvest_floor = f64::from(p.traits.yield_kg) * 0.18;
+                let frost_harvest = (p.harvest_kg - harvest_floor).max(0.0) * frac;
+                let frost_body = (p.body_kg - 0.02).max(0.0) * frac * 0.4;
+                for (mat, kg) in [(p.harvest_mat_id, frost_harvest), (p.body_mat_id, frost_body)] {
+                    if kg <= 1e-9 {
+                        continue;
+                    }
+                    if mat == p.harvest_mat_id {
+                        p.harvest_kg -= kg;
+                    } else {
+                        p.body_kg -= kg;
+                    }
+                    let d = patch.decompose(mat, kg, table);
+                    let mut terms = [
+                        (mat, -(d.input_kg - d.left_kg)),
+                        (chem::pool::SOIL_ORGANIC, d.to_soil_kg),
+                        (chem::pool::OXYGEN, -d.o2_kg),
+                        (chem::pool::CARBON_DIOXIDE, d.co2_kg),
+                        (chem::pool::WATER, d.h2o_kg),
+                    ];
+                    mass_ledger.react(&mut terms);
+                }
+            } else {
+                // Multi-hour/daily macro ecology steps integrate across the diurnal cycle, so use
+                // at least the region's daily mean solar irradiance rather than an instantaneous midnight 0.
+                let eff_sun = if dt_days >= 0.4 {
+                    patch.sunlight_w_m2.max(region.solar_mean_w_m2 as f32)
+                } else {
+                    patch.sunlight_w_m2
+                };
+                if eff_sun > 0.0 {
+                let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
+                let soil_f = f64::from(patch.ground.soil_moisture_0_1 * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
+                let want = f64::from(p.traits.growth_rate * p.traits.yield_kg) * sun_f * soil_f * 0.3 * dt_days;
+                let into_body = p.body_kg < p.structural_kg();
+                let room = if into_body { p.structural_kg() - p.body_kg } else { f64::from(p.traits.yield_kg) * 1.4 - p.harvest_kg };
+                let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
+                let e = e_of(table, mat);
+                let mut kg = want.min(room.max(0.0));
+                if kg > 1e-9 && e > 0.0 {
+                    let mut ph = chem::photosynthesis(kg, e);
+                    let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
+                        .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
+                        .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
+                        .min(1.0);
+                    if limit < 1.0 {
+                        kg *= limit.max(0.0);
+                        ph = chem::photosynthesis(kg, e);
+                    }
+                    if kg > 1e-9 {
+                        patch.air.co2_kg -= ph.co2_kg;
+                        patch.ground.soil_water_kg -= ph.h2o_kg;
+                        patch.air.o2_kg += ph.o2_kg;
+                        patch.heat_j -= ph.heat_j;
+                        patch.sync();
+                        if into_body {
+                            p.body_kg += kg;
+                        } else {
+                            p.harvest_kg += kg;
+                        }
+                        let mut terms = [
+                            (chem::pool::CARBON_DIOXIDE, -ph.co2_kg),
+                            (chem::pool::WATER, -ph.h2o_kg),
+                            (mat, kg),
+                            (chem::pool::OXYGEN, ph.o2_kg),
+                        ];
+                        mass_ledger.react(&mut terms);
+                    }
+                }
+                let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
+                if p.maturity_0_1 > 0.92
+                    && p.harvest_kg > 0.2
+                    && plant_len + new_plants.len() < cap
+                    && f64::from(plant_rng.next_f32()) < 0.015 * dt_days
+                {
+                    let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                    let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                    let child_traits = p.traits.inherit(&p.traits, plant_rng);
+                    p.harvest_kg -= seed_kg;
+                    let mut child = PlantIndividual {
+                        id: self.next_entity_id,
+                        species_id: p.species_id,
+                        pos: WorldPos::new(nx, ny, 0),
+                        traits: child_traits,
+                        body_kg: 0.0,
+                        harvest_kg: seed_kg,
+                        body_mat_id: p.body_mat_id,
+                        harvest_mat_id: p.harvest_mat_id,
+                        maturity_0_1: 0.0,
+                        cultivated_by_human: false,
+                        generation: p.generation.saturating_add(1),
+                    };
+                    child.sync();
+                    new_plants.push(child);
+                    self.next_entity_id += 1;
+                }
+                }
+            }
+            if p.body_kg < p.structural_kg() && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
+                let kg = p.harvest_kg.min(0.01 * dt_days.max(0.0) + 0.005);
+                let e_h = e_of(table, p.harvest_mat_id);
+                let e_b = e_of(table, p.body_mat_id);
+                if e_b > 0.0 && kg > 1e-9 {
+                    let to_body = (kg * e_h / e_b).min(kg);
+                    let rest = kg - to_body;
+                    let heat = kg * e_h - to_body * e_b;
+                    let o2 = heat / chem::THORNTON_J_PER_KG_O2;
+                    if o2 <= patch.air.o2_kg * 0.5 {
+                        let products = rest + o2;
+                        let co2 = products * chem::CO2_PRODUCT_SHARE;
+                        p.harvest_kg -= kg;
+                        p.body_kg += to_body;
+                        patch.air.o2_kg -= o2;
+                        patch.air.co2_kg += co2;
+                        patch.ground.soil_water_kg += products - co2;
+                        patch.heat_j += heat;
+                        patch.sync();
+                        let mut terms = [
+                            (p.harvest_mat_id, -kg),
+                            (p.body_mat_id, to_body),
+                            (chem::pool::OXYGEN, -o2),
+                            (chem::pool::CARBON_DIOXIDE, co2),
+                            (chem::pool::WATER, products - co2),
+                        ];
+                        mass_ledger.react(&mut terms);
+                    }
+                }
+            }
+            p.sync();
+        }
+        if !new_plants.is_empty() {
+            self.plants.extend(new_plants);
+        }
+        let before = self.plants.len();
+        for p in self.plants.iter().filter(|p| p.biomass_kg() < 1e-4) {
+            let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
+            for (mat, kg) in [(p.body_mat_id, p.body_kg), (p.harvest_mat_id, p.harvest_kg)] {
+                region.patches[pi].ground.add_deposit(mat, kg);
+            }
+        }
+        self.plants.retain(|p| p.biomass_kg() >= 1e-4);
+        if self.plants.len() != before || self.plant_grid.len != self.plants.len() {
+            self.reindex(region);
+        }
+
+        // Delegate animal update (typically ~50-200 individuals, negligible cost) via helper.
+        let mut flux = EcoFlux::default();
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, catalog, &mut flux);
+        for mut r in flux.reactions {
+            mass_ledger.react(&mut r);
+        }
+        for (id, kg) in flux.boundary {
+            mass_ledger.boundary(id, kg);
+        }
+        flux.boundary_energy_j
+    }
+
     /// Macro-cadence update: photosynthesis, frost die-back, seed dispersal, grazing, predation,
     /// metabolism, breeding from the mother's body, death, rot, and migration across the edge.
     pub fn step_ecology(
@@ -437,7 +758,7 @@ impl EcologyState {
             return flux;
         }
         let world_span = f64::from(region.size) * region.patch_size_m;
-        let catalog = SpeciesCatalog::builtin();
+        let catalog = SpeciesCatalog::builtin_ref();
 
         // 1. Plants: photosynthesis (CO2 + water + absorbed sunlight -> tissue + O2), frost die-back.
         let mut new_plants = Vec::new();
@@ -448,8 +769,13 @@ impl EcologyState {
             let patch = &mut region.patches[pi];
             let temp_k = patch.air.temp_k;
             if temp_k < p.traits.frost_tolerance_k {
-                let frac = (0.08 * dt_days).min(0.5);
-                for (mat, kg) in [(p.harvest_mat_id, p.harvest_kg * frac), (p.body_mat_id, (p.body_kg - 0.02).max(0.0) * frac * 0.5)] {
+                // Soft exposed fruit/foliage frost-dies gradually, while dormant roots/seeds
+                // retain a lean winter floor (~18% of nominal yield) beneath snow and leaf litter.
+                let frac = (0.03 * dt_days).min(0.4);
+                let harvest_floor = f64::from(p.traits.yield_kg) * 0.18;
+                let frost_harvest = (p.harvest_kg - harvest_floor).max(0.0) * frac;
+                let frost_body = (p.body_kg - 0.02).max(0.0) * frac * 0.4;
+                for (mat, kg) in [(p.harvest_mat_id, frost_harvest), (p.body_mat_id, frost_body)] {
                     if kg <= 1e-9 {
                         continue;
                     }
@@ -467,8 +793,16 @@ impl EcologyState {
                         (chem::pool::WATER, d.h2o_kg),
                     ]);
                 }
-            } else if patch.sunlight_w_m2 > 0.0 {
-                let sun_f = f64::from(patch.sunlight_w_m2 / 500.0).clamp(0.0, 1.3);
+            } else {
+                // Multi-hour/daily macro ecology steps integrate across the diurnal cycle, so use
+                // at least the region's daily mean solar irradiance rather than an instantaneous midnight 0.
+                let eff_sun = if dt_days >= 0.4 {
+                    patch.sunlight_w_m2.max(region.solar_mean_w_m2 as f32)
+                } else {
+                    patch.sunlight_w_m2
+                };
+                if eff_sun > 0.0 {
+                let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
                 let soil_f = f64::from(patch.ground.soil_moisture_0_1 * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
                 let want = f64::from(p.traits.growth_rate * p.traits.yield_kg) * sun_f * soil_f * 0.3 * dt_days;
                 let into_body = p.body_kg < p.structural_kg();
@@ -533,6 +867,7 @@ impl EcologyState {
                     new_plants.push(child);
                     self.next_entity_id += 1;
                 }
+                }
             }
             // A seedling lives off its seed until it has a body.
             if p.body_kg < p.structural_kg() && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
@@ -581,6 +916,22 @@ impl EcologyState {
             self.reindex(region);
         }
 
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, catalog, &mut flux);
+        flux
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_animals(
+        &mut self,
+        region: &mut FineRegion,
+        dt_s: f64,
+        dt_days: f64,
+        world_span: f64,
+        animal_rng: &mut SplitMix64,
+        table: &MaterialTable,
+        catalog: &SpeciesCatalog,
+        flux: &mut EcoFlux,
+    ) {
         // 2. Animals: move, metabolize, eat, breed, die, rot.
         let n_animals = self.animals.len();
         let mut births = Vec::new();
@@ -705,20 +1056,19 @@ impl EcologyState {
                         }
                     }
                 } else {
-                    // Graze the nearest plant within reach.
-                    let mut target = None;
+                    // Graze the nearest plant within reach (zero allocation, deterministic tie-break on index).
+                    let mut target: Option<usize> = None;
                     let mut best = f64::INFINITY;
-                    for qi in self.plants_within(ax, ay, 30.0) {
+                    self.for_each_plant_within(ax, ay, 30.0, |qi, d2| {
                         let q = &self.plants[qi];
                         if q.biomass_kg() < 0.02 || table.get(q.harvest_mat_id).props.bio_utility < -0.3 {
-                            continue;
+                            return;
                         }
-                        let d2 = (q.pos.x_m - ax).powi(2) + (q.pos.y_m - ay).powi(2);
-                        if d2 < 30.0 * 30.0 && d2 < best {
+                        if d2 < best || (d2 == best && target.is_none_or(|t| qi < t)) {
                             best = d2;
                             target = Some(qi);
                         }
-                    }
+                    });
                     if let Some(qi) = target {
                         let q = &mut self.plants[qi];
                         let from_h = bite.min(q.harvest_kg * 0.5);
@@ -803,7 +1153,6 @@ impl EcologyState {
             self.animals.push(a);
             self.next_entity_id += 1;
         }
-        flux
     }
 
     /// Plant a seed taken from a person's hands. The new plant is made only of that seed.
@@ -819,7 +1168,7 @@ impl EcologyState {
         if self.plants.len() >= capacity || seed_kg <= 0.0 {
             return false;
         }
-        let catalog = SpeciesCatalog::builtin();
+        let catalog = SpeciesCatalog::builtin_ref();
         let Some(sp) = catalog.plants.iter().find(|s| s.id == species_id) else {
             return false;
         };

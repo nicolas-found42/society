@@ -33,7 +33,10 @@ pub fn metabolize(h: &mut HumanAgent, patch: &mut WorldPatch, energy_j: f64, tab
     patch.air.co2_kg += ox.co2_kg;
     patch.sync();
     h.sync(table);
-    let mut terms: ReactionTerms = TISSUE.iter().map(|&(id, f)| (id, -kg * f)).collect();
+    let mut terms: ReactionTerms = Vec::with_capacity(TISSUE.len() + 3);
+    for &(id, f) in &TISSUE {
+        terms.push((id, -kg * f));
+    }
     terms.push((chem::pool::OXYGEN, -ox.o2_kg));
     terms.push((chem::pool::CARBON_DIOXIDE, ox.co2_kg));
     terms.push((chem::pool::WATER, ox.h2o_kg));
@@ -53,6 +56,23 @@ pub fn exert(h: &mut HumanAgent, patch: &mut WorldPatch, work_j: f64, table: &Ma
     let work = (released * MUSCLE_EFFICIENCY * strength.min(1.0)).min(h.heat_j);
     h.heat_j -= work;
     h.sync(table);
+    // During sustained muscle work, the body sheds excess waste heat above 311.0 K to ambient air
+    // and via evaporative sweat (conserving every joule into `patch`).
+    if h.body_temp_k > 311.0 {
+        let c_b = h.heat_capacity_j_k(table);
+        let excess_j = (f64::from(h.body_temp_k) - 310.8) * c_b;
+        let air_k = patch.temp_k();
+        if air_k < 310.8 {
+            let shed = (excess_j * 0.85).min(h.heat_j);
+            h.heat_j -= shed;
+            patch.heat_j += shed;
+            patch.sync();
+            h.sync(table);
+        } else {
+            let sweat_kg = (excess_j / chem::WATER_LATENT_J_PER_KG).min(h.water_kg * 0.05);
+            evaporate(h, patch, sweat_kg, table);
+        }
+    }
     h.last_work_j += work as f32;
     h.fatigue_0_1 = (h.fatigue_0_1 + (work / 400_000.0) as f32).min(1.0);
     (terms, work)
@@ -94,10 +114,23 @@ pub struct Meal {
 /// gut (up to its room) to be absorbed over hours by [`digest`]; the indigestible share and
 /// anything that does not fit pass through as waste.
 pub fn eat(h: &mut HumanAgent, food: &[(u16, f64)], water_kg: f64, heat_j: f64, table: &MaterialTable) -> Meal {
+    eat_with_room(h, food, water_kg, heat_j, h.gut_room_kg(), table)
+}
+
+/// Like [`eat`], using an explicit intake room `room_kg` (e.g. for continuous feeding distributed
+/// over a multi-day analytical LIQSS sleep interval where digestion drains the gut simultaneously).
+pub fn eat_with_room(
+    h: &mut HumanAgent,
+    food: &[(u16, f64)],
+    water_kg: f64,
+    heat_j: f64,
+    room_kg: f64,
+    table: &MaterialTable,
+) -> Meal {
     let mut meal = Meal::default();
     h.water_kg += water_kg.max(0.0);
     h.heat_j += heat_j.max(0.0);
-    let mut room = h.gut_room_kg();
+    let mut room = room_kg.max(0.0);
     for &(id, kg) in food {
         if kg <= 0.0 || id == 0 {
             continue;
@@ -173,7 +206,10 @@ pub fn digest(h: &mut HumanAgent, patch: &mut WorldPatch, dt_s: f64, table: &Mat
     patch.air.co2_kg += co2;
     patch.sync();
     h.sync(table);
-    let mut terms: ReactionTerms = digest.iter().map(|&(id, kg)| (id, -kg)).collect();
+    let mut terms: ReactionTerms = Vec::with_capacity(digest.len() + TISSUE.len() + 3);
+    for &(id, kg) in &digest {
+        terms.push((id, -kg));
+    }
     for (id, f) in TISSUE {
         terms.push((id, m_t * f));
     }
@@ -308,6 +344,292 @@ pub fn thermoregulation(h: &HumanAgent) -> (f64, f64) {
         0.0
     };
     (shiver_w, sweat_kg_s)
+}
+
+/// Zero-allocation version of [`step_thermal_coupled`] that books metabolic and digestive
+/// reactions directly into `mass_ledger` from stack buffers (zero heap `malloc`/`free` per human).
+#[allow(clippy::too_many_arguments)]
+pub fn step_thermal_coupled_into_ledger(
+    h: &mut HumanAgent,
+    patch: &mut WorldPatch,
+    mass_ledger: &mut soc_core::MassLedger,
+    wind_m_s: f64,
+    wet: bool,
+    cover_r: f64,
+    cover_frac: f64,
+    shelter_r: f64,
+    basal_w: f64,
+    insensible_kg_s: f64,
+    dt_s: f64,
+    table: &MaterialTable,
+) {
+    let air_temp_k = patch.temp_k();
+    let t0 = f64::from(h.body_temp_k);
+
+    // 1. Zero-alloc digestion directly booked into `mass_ledger`.
+    if !h.gut.is_empty() && dt_s > 0.0 {
+        let frac = 1.0 - (-dt_s / DIGESTION_TAU_S).exp();
+        let mut stack_dig = [(0u16, 0.0f64); 12];
+        let mut n_dig = 0usize;
+        let mut m_f = 0.0f64;
+        let mut e_food = 0.0f64;
+        for &(id, kg) in &h.gut {
+            let take = if kg < 1e-6 { kg } else { kg * frac };
+            if take > 0.0 && n_dig < stack_dig.len() {
+                stack_dig[n_dig] = (id, take);
+                n_dig += 1;
+                m_f += take;
+                e_food += take * chem::chemical_energy_j_per_kg(&table.get(id).props);
+            }
+        }
+        if m_f > 0.0 {
+            let e_t = tissue_energy_j_per_kg(table).max(1.0);
+            let room = (h.nominal_kg().0 * 1.35 - h.tissue_kg).max(0.0);
+            let m_t = (ASSIMILATION * e_food / e_t).min(m_f).min(room);
+            let heat = (e_food - m_t * e_t).max(0.0);
+            let o2 = chem::oxygen_for_heat_kg(heat);
+            if o2 <= patch.air.o2_kg * 0.5 {
+                for &(id, take) in &stack_dig[..n_dig] {
+                    if let Some(g) = h.gut.iter_mut().find(|g| g.0 == id) {
+                        g.1 = (g.1 - take).max(0.0);
+                    }
+                }
+                h.gut.retain(|g| g.1 > 0.0);
+                let products = m_f - m_t + o2;
+                let co2 = products * chem::CO2_PRODUCT_SHARE;
+                let h2o = products - co2;
+                h.tissue_kg += m_t;
+                h.water_kg += h2o;
+                h.heat_j += heat;
+                patch.air.o2_kg -= o2;
+                patch.air.co2_kg += co2;
+                let mut terms = [(0u16, 0.0f64); 17];
+                let mut nt = 0usize;
+                for &(id, take) in &stack_dig[..n_dig] {
+                    terms[nt] = (id, -take);
+                    nt += 1;
+                }
+                for (id, f) in TISSUE {
+                    terms[nt] = (id, m_t * f);
+                    nt += 1;
+                }
+                terms[nt] = (chem::pool::OXYGEN, -o2);
+                nt += 1;
+                terms[nt] = (chem::pool::CARBON_DIOXIDE, co2);
+                nt += 1;
+                terms[nt] = (chem::pool::WATER, h2o);
+                nt += 1;
+                mass_ledger.react(&mut terms[..nt]);
+            }
+        }
+    }
+
+    let c_after_dig = h.heat_capacity_j_k(table).max(1.0);
+    let dig_heat_w = ((h.heat_j - t0 * c_after_dig) / dt_s.max(1.0)).max(0.0);
+
+    let (shiver_w, sweat_kg_s, g) = thermoregulation_closed_form(
+        h,
+        air_temp_k,
+        wind_m_s,
+        wet,
+        cover_r,
+        cover_frac,
+        shelter_r,
+        basal_w + dig_heat_w,
+        insensible_kg_s,
+        dt_s,
+        table,
+    );
+
+    // 2. Zero-alloc metabolism directly booked into `mass_ledger`.
+    let energy_j = (basal_w + shiver_w) * dt_s;
+    if energy_j > 0.0 && h.tissue_kg > 0.0 {
+        let e_t = tissue_energy_j_per_kg(table).max(1.0);
+        let mut kg = (energy_j / e_t).min(h.tissue_kg);
+        let o2_cap = patch.air.o2_kg * 0.5;
+        let mut ox = chem::oxidize(kg, e_t);
+        if ox.o2_kg > o2_cap {
+            kg *= o2_cap / ox.o2_kg;
+            ox = chem::oxidize(kg, e_t);
+        }
+        if kg > 0.0 {
+            h.tissue_kg -= kg;
+            h.water_kg += ox.h2o_kg;
+            h.heat_j += ox.heat_j;
+            patch.air.o2_kg -= ox.o2_kg;
+            patch.air.co2_kg += ox.co2_kg;
+            let mut terms = [(0u16, 0.0f64); 8];
+            let mut nt = 0usize;
+            for &(id, f) in &TISSUE {
+                terms[nt] = (id, -kg * f);
+                nt += 1;
+            }
+            terms[nt] = (chem::pool::OXYGEN, -ox.o2_kg);
+            nt += 1;
+            terms[nt] = (chem::pool::CARBON_DIOXIDE, ox.co2_kg);
+            nt += 1;
+            terms[nt] = (chem::pool::WATER, ox.h2o_kg);
+            nt += 1;
+            mass_ledger.react(&mut terms[..nt]);
+        }
+    }
+
+    // 3. Evaporation.
+    evaporate(h, patch, (insensible_kg_s + sweat_kg_s) * dt_s, table);
+
+    // 4. Coupled exact closed-form air-exchange heat transfer.
+    let c_b = h.heat_capacity_j_k(table).max(1.0);
+    let c_p = patch.heat_capacity_j_k().max(1.0);
+    let d_heat_temp = h.heat_j - t0 * c_b;
+    let p_net_w = d_heat_temp / dt_s.max(1.0);
+    let g_eff = g.max(1e-6);
+    let t_eq = air_temp_k + p_net_w / g_eff;
+    let decay = (-g_eff * dt_s * (1.0 / c_b + 1.0 / c_p)).exp();
+    let t_final = (t_eq + (t0 - t_eq) * decay).max(3.0);
+    let target_heat_j = t_final * c_b;
+    let q_to_air = (h.heat_j - target_heat_j).clamp(-patch.heat_j.max(0.0), h.heat_j.max(0.0));
+    h.heat_j -= q_to_air;
+    patch.heat_j += q_to_air;
+    patch.sync();
+    h.sync(table);
+}
+
+/// Exact coupled closed-form thermal + metabolic + evaporative step over an arbitrary macro step
+/// `dt_s`. Solves the linear ODE `C dT/dt = P_met - P_evap - g (T - T_air)` analytically so
+/// sequential operator splitting can never create artificial hyperthermia or hypothermia spikes at
+/// multi-hour `dt_s`, while conserving every microgram of matter and every microjoule of heat.
+#[allow(clippy::too_many_arguments)]
+pub fn step_thermal_coupled(
+    h: &mut HumanAgent,
+    patch: &mut WorldPatch,
+    wind_m_s: f64,
+    wet: bool,
+    cover_r: f64,
+    cover_frac: f64,
+    shelter_r: f64,
+    basal_w: f64,
+    insensible_kg_s: f64,
+    dt_s: f64,
+    table: &MaterialTable,
+) -> (Option<ReactionTerms>, Option<ReactionTerms>) {
+    let air_temp_k = patch.temp_k();
+    let t0 = f64::from(h.body_temp_k);
+
+    // 1. Run digestion FIRST so thermoregulation accounts for the thermic effect of food
+    //    (prevents shivering + digestion heat stacking into artificial hyperthermia at large dt_s).
+    let r_dig = digest(h, patch, dt_s, table);
+    let c_after_dig = h.heat_capacity_j_k(table).max(1.0);
+    let dig_heat_w = ((h.heat_j - t0 * c_after_dig) / dt_s.max(1.0)).max(0.0);
+
+    let (shiver_w, sweat_kg_s, g) = thermoregulation_closed_form(
+        h,
+        air_temp_k,
+        wind_m_s,
+        wet,
+        cover_r,
+        cover_frac,
+        shelter_r,
+        basal_w + dig_heat_w,
+        insensible_kg_s,
+        dt_s,
+        table,
+    );
+
+    // 2. Exact conserving metabolism + evaporation.
+    let (r_met, _) = metabolize(h, patch, (basal_w + shiver_w) * dt_s, table);
+    evaporate(h, patch, (insensible_kg_s + sweat_kg_s) * dt_s, table);
+
+    // 3. Compute exact coupled air-exchange heat `q_to_air` using the net temperature-changing
+    //    internal heating power `p_net = (h.heat_j - t0 * c_b) / dt_s` (automatically excluding
+    //    sensible heat carried away with mass changes) over `C dT/dt = p_net - g (T - T_air)`.
+    let c_b = h.heat_capacity_j_k(table).max(1.0);
+    let c_p = patch.heat_capacity_j_k().max(1.0);
+    let d_heat_temp = h.heat_j - t0 * c_b;
+    let p_net_w = d_heat_temp / dt_s.max(1.0);
+    let g_eff = g.max(1e-6);
+    let t_eq = air_temp_k + p_net_w / g_eff;
+    let decay = (-g_eff * dt_s * (1.0 / c_b + 1.0 / c_p)).exp();
+    let t_final = (t_eq + (t0 - t_eq) * decay).max(3.0);
+    // Exact heat transferred from body to patch so body lands at `t_final` (conserving sum strictly!).
+    let target_heat_j = t_final * c_b;
+    let q_to_air = (h.heat_j - target_heat_j).clamp(-patch.heat_j.max(0.0), h.heat_j.max(0.0));
+    h.heat_j -= q_to_air;
+    patch.heat_j += q_to_air;
+    patch.sync();
+    h.sync(table);
+    (r_met, r_dig)
+}
+
+/// Closed-form overshoot-free thermoregulation over an arbitrary macro step `dt_s`:
+/// accounts for cutaneous vasoconstriction/vasodilation and solves the steady-state heat balance
+/// so a single macro step never overshoots into artificial hypothermia or hyperthermia while still
+/// cooling/heating realistically whenever ambient stress exceeds physiological capacity.
+#[allow(clippy::too_many_arguments)]
+pub fn thermoregulation_closed_form(
+    h: &HumanAgent,
+    air_temp_k: f64,
+    wind_m_s: f64,
+    wet: bool,
+    cover_r: f64,
+    cover_frac: f64,
+    shelter_r: f64,
+    basal_w: f64,
+    insensible_kg_s: f64,
+    dt_s: f64,
+    table: &MaterialTable,
+) -> (f64, f64, f64) {
+    let area = h.surface_area_m2();
+    let size = h.size_factor();
+    let c_b = h.heat_capacity_j_k(table).max(1.0);
+    let t0 = f64::from(h.body_temp_k);
+    let h_film = (9.0 + 4.5 * wind_m_s.max(0.0)) * if wet { 1.8 } else { 1.0 };
+    let r_film = 1.0 / h_film;
+    let f = cover_frac.clamp(0.0, 1.0);
+    let conductance_for_tissue = |r_tissue: f64| {
+        let r_bare = r_tissue + r_film + shelter_r;
+        let r_cov = r_bare + cover_r;
+        (area / r_bare) * (1.0 - f) + (area / r_cov) * f
+    };
+    let g_cold = conductance_for_tissue(0.13);
+    let g_warm = conductance_for_tissue(0.04);
+    let insensible_w = insensible_kg_s * chem::WATER_LATENT_J_PER_KG;
+
+    let t_cold_set = CORE_SET_POINT_K - 0.3;
+    let t_hot_set = CORE_SET_POINT_K + 0.4;
+    let dt = dt_s.max(60.0);
+
+    // Exact end-of-step temperatures under unassisted vasodilation (g_warm) vs vasoconstriction (g_cold).
+    let p_base = basal_w - insensible_w;
+    let decay_warm = (-g_warm * dt / c_b).exp();
+    let t_eq_warm = air_temp_k + p_base / g_warm.max(1e-6);
+    let t_end_warm = t_eq_warm + (t0 - t_eq_warm) * decay_warm;
+
+    let decay_cold = (-g_cold * dt / c_b).exp();
+    let t_eq_cold = air_temp_k + p_base / g_cold.max(1e-6);
+    let t_end_cold = t_eq_cold + (t0 - t_eq_cold) * decay_cold;
+
+    if t_end_warm > t_hot_set {
+        // Even with wide-open skin vessels, core would end above 310.55 K -> sweat exact excess.
+        let one_minus = (1.0 - decay_warm).max(1e-6);
+        let target_eq = (t_hot_set - t0 * decay_warm) / one_minus;
+        let max_p_net = (target_eq - air_temp_k) * g_warm;
+        let sweat_w = (p_base - max_p_net).max(0.0);
+        let sweat_kg_s = (sweat_w / chem::WATER_LATENT_J_PER_KG).clamp(0.0, 4.0e-4 * size);
+        (0.0, sweat_kg_s, g_warm)
+    } else if t_end_cold < t_cold_set {
+        // Even with constricted vessels, core would end below 309.85 K -> shiver exact deficit.
+        let one_minus = (1.0 - decay_cold).max(1e-6);
+        let target_eq = (t_cold_set - t0 * decay_cold) / one_minus;
+        let need_p_net = (target_eq - air_temp_k) * g_cold;
+        let shiver_w = (need_p_net - p_base).clamp(0.0, 380.0 * size);
+        (shiver_w, 0.0, g_cold)
+    } else {
+        // Thermoneutral over the entire step: smoothly interpolate g between g_cold and g_warm.
+        let span = (t_end_cold - t_end_warm).max(1e-6);
+        let frac = ((t_end_cold - CORE_SET_POINT_K) / span).clamp(0.0, 1.0);
+        let g_mid = g_cold + frac * (g_warm - g_cold);
+        (0.0, 0.0, g_mid)
+    }
 }
 
 #[cfg(test)]

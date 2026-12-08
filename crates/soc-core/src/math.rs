@@ -58,62 +58,98 @@ pub fn is_valid_f64(v: f64) -> bool {
 }
 
 /// Canonical little-endian BLAKE3 state hasher for bit-identical checkpoints (INV-04).
+/// Buffers small scalar writes into 1024-byte blocks before feeding `blake3::Hasher`, producing
+/// bit-for-bit identical digests while eliminating per-field `ChunkState::update` call overhead.
 pub struct CanonicalHasher {
     inner: blake3::Hasher,
+    buf: [u8; 1024],
+    pos: usize,
 }
 
 impl CanonicalHasher {
     pub fn new() -> Self {
         Self {
             inner: blake3::Hasher::new(),
+            buf: [0u8; 1024],
+            pos: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if self.pos + len <= self.buf.len() {
+            self.buf[self.pos..self.pos + len].copy_from_slice(bytes);
+            self.pos += len;
+        } else {
+            self.flush();
+            if len <= self.buf.len() {
+                self.buf[..len].copy_from_slice(bytes);
+                self.pos = len;
+            } else {
+                self.inner.update(bytes);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn flush(&mut self) {
+        if self.pos > 0 {
+            self.inner.update(&self.buf[..self.pos]);
+            self.pos = 0;
         }
     }
 
     #[inline]
     pub fn write_u8(&mut self, v: u8) {
-        self.inner.update(&[v]);
+        if self.pos >= self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.pos] = v;
+        self.pos += 1;
     }
 
     #[inline]
     pub fn write_i8(&mut self, v: i8) {
-        self.inner.update(&v.to_le_bytes());
+        self.write_u8(v as u8);
     }
 
     #[inline]
     pub fn write_u16(&mut self, v: u16) {
-        self.inner.update(&v.to_le_bytes());
+        self.push_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_u32(&mut self, v: u32) {
-        self.inner.update(&v.to_le_bytes());
+        self.push_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_u64(&mut self, v: u64) {
-        self.inner.update(&v.to_le_bytes());
+        self.push_slice(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_f32(&mut self, v: f32) {
         // Canonicalize -0.0 to +0.0 so signed zero never causes spurious hash divergence.
         let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
-        self.inner.update(&bits.to_le_bytes());
+        self.push_slice(&bits.to_le_bytes());
     }
 
     #[inline]
     pub fn write_f64(&mut self, v: f64) {
         let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
-        self.inner.update(&bits.to_le_bytes());
+        self.push_slice(&bits.to_le_bytes());
     }
 
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         self.write_u64(bytes.len() as u64);
-        self.inner.update(bytes);
+        self.push_slice(bytes);
     }
 
-    pub fn finalize(self) -> [u8; 32] {
+    pub fn finalize(mut self) -> [u8; 32] {
+        self.flush();
         *self.inner.finalize().as_bytes()
     }
 }

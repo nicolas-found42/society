@@ -338,17 +338,25 @@ impl CausalRule {
     }
 
     /// Physical fingerprint for deduplicating rules across population telemetry (no material IDs).
+    /// Fast deterministic 64-bit SplitMix/FNV mixer (avoids full BLAKE3 setup in inner loops).
+    #[inline]
     pub fn fingerprint(&self) -> u64 {
-        let mut h = CanonicalHasher::new();
-        h.write_u8(self.action as u8);
+        let mut x = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(self.action as u8);
+        x = x.wrapping_mul(0x0000_0100_0000_01b3);
         for p in &self.pre_a {
-            h.write_u8(u8::from(p.active));
+            x ^= u64::from(p.active);
+            x = x.wrapping_mul(0x0000_0100_0000_01b3);
             if p.active {
-                h.write_u32((p.midpoint() * 10.0).round() as i32 as u32);
+                let q = (p.midpoint() * 10.0).round() as i32 as u32;
+                x ^= u64::from(q);
+                x = x.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
-        let b = h.finalize();
-        u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]))
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
     }
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
@@ -438,7 +446,7 @@ pub struct RuleBank {
 impl Default for RuleBank {
     fn default() -> Self {
         Self {
-            rules: vec![CausalRule::default(); MAX_RULES],
+            rules: Vec::new(),
             trials: vec![TrialRecord::default(); TRIAL_RING_LEN],
             trial_head: 0,
             next_rule_id: 1,
@@ -593,7 +601,7 @@ impl RuleBank {
         tick: u32,
         senses: &SenseProfile,
     ) {
-        let slot = self.find_or_evict_slot();
+        let slot = self.find_or_evict_slot(tick);
         let mut pre_a = [PropInterval::inactive(); 10];
         for (i, slot) in pre_a.iter_mut().enumerate() {
             if senses.precision[i] > 0.0 {
@@ -609,7 +617,7 @@ impl RuleBank {
         }
         let id = self.next_rule_id;
         self.next_rule_id = self.next_rule_id.wrapping_add(1).max(1);
-        self.rules[slot] = CausalRule {
+        let new_rule = CausalRule {
             id,
             occupied: true,
             pre_a,
@@ -627,6 +635,11 @@ impl RuleBank {
             stagnant_trials: 0,
             recorded_externally: false,
         };
+        if slot == self.rules.len() {
+            self.rules.push(new_rule);
+        } else {
+            self.rules[slot] = new_rule;
+        }
     }
 
     /// Copy a witnessed or read rule at sample count 1, respecting sensory mask (INV-05).
@@ -647,18 +660,22 @@ impl RuleBank {
         if !senses.can_observe_axis(4) {
             src.delta_pred.voltage_gain_v = 0.0;
         }
-        // Avoid duplicating an identical fingerprint.
+        // Avoid duplicating an identical fingerprint (short-circuit on action first!).
         let fp = src.fingerprint();
-        if self.rules.iter().any(|r| r.occupied && r.fingerprint() == fp) {
+        if self.rules.iter().any(|r| r.occupied && r.action == src.action && r.fingerprint() == fp) {
             return;
         }
-        let slot = self.find_or_evict_slot();
+        let slot = self.find_or_evict_slot(tick);
         src.id = self.next_rule_id;
         self.next_rule_id = self.next_rule_id.wrapping_add(1).max(1);
         src.occupied = true;
         src.samples = 1;
         src.last_used_tick = tick;
-        self.rules[slot] = src;
+        if slot == self.rules.len() {
+            self.rules.push(src);
+        } else {
+            self.rules[slot] = src;
+        }
     }
 
     /// Record that a multi-step plan reached its goal; after 5 successes it collapses into one
@@ -702,9 +719,22 @@ impl RuleBank {
         })
     }
 
-    fn find_or_evict_slot(&self) -> usize {
+    fn find_or_evict_slot(&self, tick: u32) -> usize {
         if let Some(empty) = self.rules.iter().position(|r| !r.occupied) {
             return empty;
+        }
+        // Keep the rule bank tight and high-signal: above 24 rules, recycle stale unconfirmed or
+        // zero-utility noise rules before expanding further toward MAX_RULES (256).
+        if self.rules.len() >= 24
+            && let Some(stale) = self.rules.iter().position(|r| {
+                (r.samples <= 1 && tick.saturating_sub(r.last_used_tick) >= 8)
+                    || (r.delta_pred.utility_magnitude() < 0.01 && tick.saturating_sub(r.last_used_tick) >= 12)
+            })
+        {
+            return stale;
+        }
+        if self.rules.len() < MAX_RULES {
+            return self.rules.len();
         }
         // Evict least-recently-used, lowest-value rule (enables emergent specialization!).
         let mut worst_idx = 0;
@@ -743,14 +773,24 @@ impl RuleBank {
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
         hasher.write_u16(self.next_rule_id);
         hasher.write_u32(self.trial_head as u32);
-        for r in &self.rules {
-            r.hash_into(hasher);
+        let occupied_rules = self.rules.iter().filter(|r| r.occupied).count() as u16;
+        hasher.write_u16(occupied_rules);
+        for (slot, r) in self.rules.iter().enumerate() {
+            if r.occupied {
+                hasher.write_u16(slot as u16);
+                r.hash_into(hasher);
+            }
         }
         for t in &self.trials {
-            t.hash_into(hasher);
+            if t.tick != 0 {
+                t.hash_into(hasher);
+            }
         }
-        for s in &self.skills {
-            s.hash_into(hasher);
+        for (idx, s) in self.skills.iter().enumerate() {
+            if s.step_count > 0 {
+                hasher.write_u8(idx as u8);
+                s.hash_into(hasher);
+            }
         }
     }
 }

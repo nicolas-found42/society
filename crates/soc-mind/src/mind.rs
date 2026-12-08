@@ -341,22 +341,44 @@ impl AgentMind {
         if depth >= 4 || plan.len() >= 4 {
             return false;
         }
-        let mut candidates: Vec<(f32, usize)> = self
-            .rule_bank
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.occupied && r.action != ActionOp::BundledSkill)
-            .map(|(i, r)| {
-                let gain = r.delta_pred.component(goal);
-                let confidence = (f32::from(r.samples) / 3.0).min(1.0);
-                let pain = 1.0 - r.delta_pred.pain_incurred.clamp(0.0, 0.9);
-                (gain * confidence * r.risk_discount * pain, i)
-            })
-            .filter(|&(v, _)| v > MIN_GAIN)
-            .collect();
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for &(_, i) in candidates.iter().take(4) {
+        // Maintain top-4 candidate rules on the stack (zero heap Vec allocation, zero full sort).
+        let mut top: [(f32, usize); 4] = [(0.0, usize::MAX); 4];
+        let mut top_len = 0usize;
+        for (i, r) in self.rule_bank.rules.iter().enumerate() {
+            if !r.occupied || r.action == ActionOp::BundledSkill {
+                continue;
+            }
+            let gain = r.delta_pred.component(goal);
+            if gain <= MIN_GAIN {
+                continue;
+            }
+            let confidence = (f32::from(r.samples) / 3.0).min(1.0);
+            let pain = 1.0 - r.delta_pred.pain_incurred.clamp(0.0, 0.9);
+            let score = gain * confidence * r.risk_discount * pain;
+            if score <= MIN_GAIN {
+                continue;
+            }
+            // Insert into sorted descending top-4 (tie-break by smaller index i).
+            let mut pos = top_len;
+            while pos > 0 {
+                let (ps, pi) = top[pos - 1];
+                if score > ps || (score == ps && i < pi) {
+                    if pos < 4 {
+                        top[pos] = top[pos - 1];
+                    }
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < 4 {
+                top[pos] = (score, i);
+                if top_len < 4 {
+                    top_len += 1;
+                }
+            }
+        }
+        for &(_, i) in &top[..top_len] {
             let r = &self.rule_bank.rules[i];
             if plan.contains(&r.action) {
                 continue;

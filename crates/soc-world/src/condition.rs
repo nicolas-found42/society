@@ -75,23 +75,45 @@ pub fn update_part_condition(
     let primary = table.get(part.mix.primary_id());
     let rates = primary.condition_rates;
     let enclosure_r = if in_enclosure { 1.0 + f64::from(patch.enclosure_insulation_r) } else { 0.0 };
-    let o2_fraction = patch.air.o2_fraction();
+    let patch_t0 = patch.temp_k();
+    let raining = (patch.air.rain_mm_hr > 0.0 || patch.air.snow_mm_hr > 0.0) && !in_enclosure;
 
-    // 1. Heat exchange with the surrounding air and ground (exact pairwise relaxation).
-    let g = surface_conductance_w_k(part, patch.temp_k(), f64::from(patch.air.wind_speed_m_s()), enclosure_r);
-    let q = pair_exchange_j(part.heat_j, part.heat_capacity_j_k(), patch.heat_j, patch.heat_capacity_j_k(), g, dt_s);
-    part.heat_j += q;
-    patch.heat_j -= q;
-    part.sync();
-    patch.sync();
-
-    // 2. Water: absorb from rain, standing water or humid air; dry by evaporation (latent heat).
+    // Fast LIQSS quiescence path: inert mineral/metal parts at ambient temperature with no active
+    // decay, corrosion, rain, or thermal transformation require O(0) work.
     let dry = part.dry_kg();
     let hyg = f64::from(rates.hygroscopic_rate_per_day);
     let absorb_cap = dry * (0.02 + 0.28 * hyg.min(1.0));
     let boiling = f64::from(patch.air.water_boiling_point_k());
+    let t_part0 = f64::from(part.temp_k);
+    let target = if t_part0 >= boiling {
+        0.0
+    } else if raining {
+        absorb_cap
+    } else {
+        absorb_cap * f64::from(patch.air.humidity_0_1) * if in_enclosure { 0.65 } else { 1.0 }
+    };
+    if part.temp_k < rates.thermal_change_onset_k
+        && rates.decay_rate_per_day == 0.0
+        && rates.corrosion_rate_per_day == 0.0
+        && (t_part0 - patch_t0).abs() < 0.25
+        && (part.water_kg - target).abs() < 1e-5
+    {
+        return out;
+    }
+
+    let o2_fraction = patch.air.o2_fraction();
+
+    // 1. Heat exchange with the surrounding air and ground (exact pairwise relaxation).
+    let g = surface_conductance_w_k(part, patch_t0, f64::from(patch.air.wind_speed_m_s()), enclosure_r);
+    let q = pair_exchange_j(part.heat_j, part.heat_capacity_j_k(), patch.heat_j, patch.heat_capacity_j_k(), g, dt_s);
+    if q != 0.0 {
+        part.heat_j += q;
+        patch.heat_j -= q;
+        part.sync();
+    }
+
+    // 2. Water: absorb from rain, standing water or humid air; dry by evaporation (latent heat).
     let t_part = f64::from(part.temp_k);
-    let raining = (patch.air.rain_mm_hr > 0.0 || patch.air.snow_mm_hr > 0.0) && !in_enclosure;
     let target = if t_part >= boiling {
         0.0
     } else if raining {
@@ -102,6 +124,7 @@ pub fn update_part_condition(
     let rate = if t_part >= boiling { 1.0 } else { ((hyg.max(0.05)) * dt_days * if t_part > 340.0 { 6.0 } else { 1.0 }).min(0.5) };
     let latent = chem::WATER_LATENT_J_PER_KG;
     let c_w = chem::WATER_SPECIFIC_HEAT;
+    let mut water_moved = false;
     if part.water_kg > target {
         // Only matter above freezing can supply the heat of evaporation.
         let spare_heat = (part.heat_capacity_j_k() * (t_part - 273.15)).max(0.0) * 0.5;
@@ -111,13 +134,17 @@ pub fn update_part_condition(
             part.water_kg -= evap;
             part.heat_j = (part.heat_j - sensible - evap * latent).max(0.0);
             patch.add_vapor(evap, sensible);
+            water_moved = true;
         }
     } else if part.water_kg < target {
         let want = (target - part.water_kg) * rate;
         if raining {
             let (got, heat) = patch.take_surface_water(want);
-            part.water_kg += got;
-            part.heat_j += heat;
+            if got > 0.0 {
+                part.water_kg += got;
+                part.heat_j += heat;
+                water_moved = true;
+            }
         } else {
             let got = want.min(patch.air.water_vapor_kg * 0.01);
             if got > 0.0 {
@@ -126,11 +153,13 @@ pub fn update_part_condition(
                 patch.heat_j -= sensible;
                 part.water_kg += got;
                 part.heat_j += sensible + got * latent;
+                water_moved = true;
             }
         }
     }
-    part.sync();
-    patch.sync();
+    if water_moved {
+        part.sync();
+    }
 
     // 3. Thermal chemical change (cooking, firing): history accumulates above the onset.
     let t_part = part.temp_k;

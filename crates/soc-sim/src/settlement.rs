@@ -16,8 +16,6 @@ use soc_matter::MaterialTable;
 use soc_objects::AssemblyInstance;
 use soc_world::{ReactionTerms, WorldPatch};
 
-/// Body physics step inside a summarized settlement (s).
-const SETTLEMENT_SUBSTEP_S: f64 = 600.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SummarizedSettlement {
     pub id: SettlementId,
@@ -97,26 +95,30 @@ impl SummarizedSettlement {
         let wind = if shelter.is_some() { 0.0 } else { f64::from(patch.air.wind_speed_m_s()) };
         let wet = patch.air.rain_mm_hr > 0.5 && shelter.is_none_or(|e| e.rain_shield_0_1 < 0.5);
         let shelter_r = shelter.map_or(0.0, |e| f64::from(e.insulation_r) * 0.5);
-        let n_sub = (dt_s / SETTLEMENT_SUBSTEP_S).ceil().max(1.0) as usize;
-        let sdt = dt_s / n_sub as f64;
         for i in 0..self.people.len() {
             if !self.people[i].alive {
                 continue;
             }
-            for _ in 0..n_sub {
-                self.eat_and_drink(i, patch, table);
-                let h = &mut self.people[i];
-                let size = h.size_factor();
-                let basal_w = crate::human::BASAL_POWER_W * size.powf(0.75) * (1.0 + 0.3 * f64::from(h.illness_load_0_1));
-                let (shiver_w, sweat_kg_s) = body::thermoregulation(h);
-                let g = body::core_to_air_conductance_w_k(h, wind, wet, 0.0, 0.0, shelter_r);
-                let (r, _) = body::metabolize(h, patch, (basal_w + shiver_w) * sdt, table);
-                reactions.extend(r);
-                reactions.extend(body::digest(h, patch, sdt, table));
-                let insensible = 0.9 / 86_400.0 * size * sdt;
-                body::evaporate(h, patch, insensible + sweat_kg_s * sdt, table);
-                body::exchange_with_patch(h, patch, g, sdt, table);
-            }
+            self.eat_and_drink(i, patch, table);
+            let h = &mut self.people[i];
+            let size = h.size_factor();
+            let basal_w = crate::human::BASAL_POWER_W * size.powf(0.75) * (1.0 + 0.3 * f64::from(h.illness_load_0_1));
+            let insensible = 0.9 / 86_400.0 * size;
+            let (r_met, r_dig) = body::step_thermal_coupled(
+                h,
+                patch,
+                wind,
+                wet,
+                0.0,
+                0.0,
+                shelter_r,
+                basal_w,
+                insensible,
+                dt_s,
+                table,
+            );
+            reactions.extend(r_met);
+            reactions.extend(r_dig);
             let h = &mut self.people[i];
             let (_, nw) = h.nominal_kg();
             if h.water_kg > nw {

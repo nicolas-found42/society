@@ -90,13 +90,40 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
     let h = &sim.humans[ctx.idx];
     let pos = h.pos;
     let cold = h.drives.cold >= h.drives.heat;
+    let step = sim.region.patch_size_m;
+
+    // Pre-collect up to 16 nearby living peers ONCE via FlatSpatialGrid (eliminates O(N^3) scan).
+    let mut nearby_peer_positions: smallvec::SmallVec<[WorldPos; 16]> = smallvec::SmallVec::new();
+    if cold {
+        if let Some(indices) = sim.nearby_human_indices(pos, 2.0 * step) {
+            for i in indices {
+                let other = &sim.humans[i];
+                if other.alive && other.id != h.id {
+                    nearby_peer_positions.push(other.pos);
+                    if nearby_peer_positions.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for other in &sim.humans {
+                if other.alive && other.id != h.id && pos.distance_2d_m(other.pos) <= 2.0 * step {
+                    nearby_peer_positions.push(other.pos);
+                    if nearby_peer_positions.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let score = |at: WorldPos| {
         let patch = sim.region.patch_at_pos(at.x_m, at.y_m);
         let shelter = sim.enclosure_at(at);
         let wind = if shelter.is_some() { 0.0 } else { f64::from(patch.air.wind_speed_m_s()) };
         let wet = patch.air.rain_mm_hr > 0.5 && shelter.is_none_or(|e| e.1 < 0.5);
-        let huddle = if cold {
-            body::huddle_resistance(at, sim.humans.iter().filter(|other| other.alive && other.id != h.id).map(|other| other.pos))
+        let huddle = if cold && !nearby_peer_positions.is_empty() {
+            body::huddle_resistance(at, nearby_peer_positions.iter().copied())
         } else {
             0.0
         };
@@ -110,18 +137,17 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
     let mut best_score = score(pos);
     let (x, y) = sim.region.world_to_grid(pos.x_m, pos.y_m);
     let limit = sim.region.size - 1;
-    let step = sim.region.patch_size_m;
     let open_air = (y.saturating_sub(1)..=(y + 1).min(limit))
         .flat_map(|gy| (x.saturating_sub(1)..=(x + 1).min(limit)).map(move |gx| (gx, gy)))
         .map(|(gx, gy)| WorldPos::new((f64::from(gx) + 0.5) * step, (f64::from(gy) + 0.5) * step, pos.layer));
-    let cover = sim.nearby_assemblies(pos, 2.0 * step)
+    let cover = sim
+        .nearby_loose_assemblies(pos, 2.0 * step)
         .into_iter()
         .map(|i| &sim.assemblies[i])
         .filter(|a| a.holder.is_none() && a.enclosure.is_some_and(|e| e.can_shelter_person()))
-        .map(|a| a.pos);
-    let company = sim.humans.iter()
-        .filter(|other| cold && other.alive && !other.is_infant() && other.id != h.id && pos.distance_2d_m(other.pos) <= 2.0 * step)
-        .map(|other| other.pos);
+        .map(|a| a.pos)
+        .take(6);
+    let company = nearby_peer_positions.iter().copied().take(6);
     for at in open_air.chain(cover).chain(company) {
         let value = score(at);
         if value > best_score {
@@ -137,29 +163,46 @@ fn seek_comfort(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTabl
 fn seek_company(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable) {
     let h = &sim.humans[ctx.idx];
     let want_partner = f64::from(h.reproductive_drive());
-    let target = sim.humans.iter()
-        .filter(|other| other.alive && !other.is_infant() && other.id != h.id)
-        .filter_map(|other| {
-            let distance = h.pos.distance_2d_m(other.pos);
-            if distance > COMPANY_SIGHT_M {
-                return None;
-            }
-            let relation = h.mind.social.get(other.id);
-            let familiarity = relation.map_or(0.0, |r| f64::from(r.familiarity));
-            let kinship = relation.map_or(0.0, |r| r.kinship);
-            let attraction = if h.sex != other.sex && kinship < 0.25 {
-                want_partner * f64::from(other.reproductive_drive())
-            } else {
-                0.0
-            };
-            let score = (1.0 + familiarity + 2.0 * attraction) / (1.0 + distance / 24.0);
-            Some((score, distance, other))
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.2.id.cmp(&a.2.id)));
-    if let Some((_, distance, peer)) = target
+    let mut best: Option<(f64, f64, soc_core::AgentId, WorldPos)> = None;
+    let mut consider = |other: &crate::human::HumanAgent| {
+        if !other.alive || other.is_infant() || other.id == h.id {
+            return;
+        }
+        let distance = h.pos.distance_2d_m(other.pos);
+        if distance > COMPANY_SIGHT_M {
+            return;
+        }
+        let relation = h.mind.social.get(other.id);
+        let familiarity = relation.map_or(0.0, |r| f64::from(r.familiarity));
+        let kinship = relation.map_or(0.0, |r| r.kinship);
+        let attraction = if h.sex != other.sex && kinship < 0.25 {
+            want_partner * f64::from(other.reproductive_drive())
+        } else {
+            0.0
+        };
+        let score = (1.0 + familiarity + 2.0 * attraction) / (1.0 + distance / 24.0);
+        let better = match best {
+            None => true,
+            Some((bs, _, bid, _)) => score > bs || (score == bs && other.id < bid),
+        };
+        if better {
+            best = Some((score, distance, other.id, other.pos));
+        }
+    };
+    let nearby = sim.nearby_human_indices(h.pos, COMPANY_SIGHT_M);
+    if let Some(indices) = nearby {
+        for i in indices {
+            consider(&sim.humans[i]);
+        }
+    } else {
+        for other in &sim.humans {
+            consider(other);
+        }
+    }
+    if let Some((_, distance, _, peer_pos)) = best
         && distance > 2.0
     {
-        walk_toward(sim, ctx.idx, peer.pos, ctx.world_span, ctx.busy_s(), table);
+        walk_toward(sim, ctx.idx, peer_pos, ctx.world_span, ctx.busy_s(), table);
     }
 }
 
@@ -177,7 +220,7 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
         } else if let Some(part) = sim.assemblies[ai].parts.iter().position(|p| edible_morsel(p, table)) {
             // Hold what fits in the person's load before biting. If it is too heavy, eat in place.
             pick_up(sim, idx, ai);
-            taste_bite(sim, idx, ai, part, table, outcome);
+            taste_bite(sim, idx, ai, part, ctx.dt_s, table, outcome);
         }
         return;
     }
@@ -185,60 +228,146 @@ fn forage(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, out
         let b = table.get(mat).props.bio_utility;
         b > 0.1
     };
-    let plants = &sim.ecology.plants;
-    let target = sim
-        .ecology
-        .plants_within(pos.x_m, pos.y_m, SIGHT_M)
-        .into_iter()
-        .map(|i| (i, &plants[i]))
-        .filter(|(_, p)| p.harvest_kg > 0.02 && (!hungry || smells_edible(p.harvest_mat_id)))
-        .min_by(|(_, a), (_, b)| a.pos.distance_2d_m(pos).total_cmp(&b.pos.distance_2d_m(pos)).then(a.id.cmp(&b.id)))
-        .map(|(i, p)| (i, p.pos));
-    let Some((pli, ppos)) = target else {
-        // Nothing bearing in sight: range out in a random direction to look.
-        let h = &mut sim.humans[idx];
-        let ang = h.rng.range_f64(0.0, std::f64::consts::TAU);
-        let goal = WorldPos::new(pos.x_m + ang.cos() * 200.0, pos.y_m + ang.sin() * 200.0, pos.layer);
-        walk_toward(sim, idx, goal, ctx.world_span, ctx.busy_s(), table);
-        return;
-    };
-    if ppos.distance_2d_m(pos) > REACH_M {
-        walk_toward(sim, idx, ppos, ctx.world_span, ctx.busy_s(), table);
-        return;
-    }
-    let mut kg = (PICK_KG_S * ctx.busy_s() * ctx.effort()).min(sim.ecology.plants[pli].harvest_kg);
-    // Someone about to eat what they pick does not need a free hand for it: what they cannot carry
-    // is eaten on the spot or left lying by the plant.
-    let harvest_props = table.get(sim.ecology.plants[pli].harvest_mat_id).props;
-    let will_eat = hunger(sim, idx, table) > 0.03 && crate::body::chewable(&harvest_props);
-    while !will_eat && kg > 1e-3 && !can_carry(sim, idx, kg) {
-        kg *= 0.5;
-    }
-    if kg <= 1e-3 {
-        return;
-    }
-    let need = PICK_J_PER_KG * kg * f64::from(sim.config.constants.foraging_cost_scale);
-    let got = exert_into_patch(sim, idx, need, table);
-    kg *= (got / need).clamp(0.0, 1.0);
-    if kg <= 1e-4 {
-        return;
-    }
-    let plant = &mut sim.ecology.plants[pli];
-    plant.harvest_kg -= kg;
-    let mat = plant.harvest_mat_id;
-    if plant.cultivated_by_human {
-        sim.ecology.cultivated_harvests += 1;
-    }
-    let pi = patch_index(sim, pos);
-    let Some(part) = make_part(sim, pi, &[(mat, kg)], 0.0, (1.0, 1.0, 1.0), 2000.0, table) else { return };
-    let soft = crate::body::chewable(&part.effective_props(table));
-    // What comes into hand is judged by smell: food-smelling matter counts as a little gain.
-    outcome.food_or_water_gain = smells_like_food_mj(&part, table);
-    let ai = place_new(sim, idx, part);
+    let mut rem_busy_s = ctx.dt_s.clamp(60.0, 10_800.0);
+    let mut visited = 0usize;
+    while rem_busy_s >= 180.0 && visited < 4 {
+        let pos = sim.humans[idx].pos;
+        let hungry_now = hunger(sim, idx, table) > 0.03;
+        let target = sim
+            .ecology
+            .nearest_plant_matching(pos.x_m, pos.y_m, SIGHT_M, |p| {
+                p.harvest_kg > 0.02 && (!hungry_now || smells_edible(p.harvest_mat_id))
+            })
+            .map(|(i, _)| (i, sim.ecology.plants[i].pos));
+        let Some((pli, ppos)) = target else {
+            if visited == 0 {
+                // Nothing bearing in sight: range out in a random direction to look.
+                let h = &mut sim.humans[idx];
+                let ang = h.rng.range_f64(0.0, std::f64::consts::TAU);
+                let goal = WorldPos::new(pos.x_m + ang.cos() * 200.0, pos.y_m + ang.sin() * 200.0, pos.layer);
+                walk_toward(sim, idx, goal, ctx.world_span, rem_busy_s.min(3600.0), table);
+            }
+            return;
+        };
+        let dist_to_plant = ppos.distance_2d_m(pos);
+        if dist_to_plant > REACH_M {
+            let walk_time_s = ((dist_to_plant - REACH_M) / crate::operators::WALK_M_S).max(1.0);
+            walk_toward(sim, idx, ppos, ctx.world_span, rem_busy_s, table);
+            if sim.humans[idx].pos.distance_2d_m(ppos) > REACH_M {
+                return;
+            }
+            rem_busy_s = (rem_busy_s - walk_time_s).max(60.0);
+        }
+        visited += 1;
+        let pos = sim.humans[idx].pos;
+        let mut kg = (PICK_KG_S * rem_busy_s * ctx.effort()).min(sim.ecology.plants[pli].harvest_kg);
+        let harvest_props = table.get(sim.ecology.plants[pli].harvest_mat_id).props;
+        let will_eat = hunger(sim, idx, table) > 0.03 && crate::body::chewable(&harvest_props);
+        while !will_eat && kg > 1e-3 && !can_carry(sim, idx, kg) {
+            kg *= 0.5;
+        }
+        if kg <= 1e-3 {
+            break;
+        }
+        let need = PICK_J_PER_KG * kg * f64::from(sim.config.constants.foraging_cost_scale);
+        let got = exert_into_patch(sim, idx, need, table);
+        kg *= (got / need).clamp(0.0, 1.0);
+        if kg <= 1e-4 {
+            break;
+        }
+        rem_busy_s = (rem_busy_s - kg / PICK_KG_S).max(0.0);
+        let plant = &mut sim.ecology.plants[pli];
+        plant.harvest_kg -= kg;
+        let mat = plant.harvest_mat_id;
+        if plant.cultivated_by_human {
+            sim.ecology.cultivated_harvests += 1;
+        }
+        let pi = patch_index(sim, pos);
+        let Some(mut part) = make_part(sim, pi, &[(mat, kg)], 0.0, (1.0, 1.0, 1.0), 2000.0, table) else {
+            break;
+        };
+        let soft = crate::body::chewable(&part.effective_props(table));
+        // What comes into hand is judged by smell: food-smelling matter counts as a little gain.
+        outcome.food_or_water_gain += smells_like_food_mj(&part, table);
 
-    // A hungry person bites into what they just picked if it is soft enough to chew.
-    if hunger(sim, idx, table) > 0.03 && soft {
-        taste_bite(sim, idx, ai, 0, table, outcome);
+        // A hungry person eats directly from freshly picked soft, non-bitter food before pocketing leftovers
+        // (avoids spawning thousands of tiny leftover food-scrap assemblies on the ground).
+        if will_eat && soft && !crate::body::tastes_bitter(&part, table) {
+            let meal_cap = (1.2 * (ctx.dt_s / 3600.0).max(1.0)).min(4.0);
+            let room = sim.humans[idx].gut_room_kg();
+            let bite_kg = meal_cap.min(room);
+            let frac = (bite_kg / part.total_kg().max(1e-9)).min(1.0);
+            if frac > 0.0 {
+                let microbes = part.microbe_load;
+                let slice = part.take_fraction(frac);
+                let food: smallvec::SmallVec<[(u16, f64); 4]> =
+                    slice.comp.into_iter().filter(|&(id, m)| id != 0 && m > 0.0).collect();
+                let meal = sim.eat_food(idx, pi, &food, slice.water_kg, slice.heat_j, microbes, table);
+                outcome.food_or_water_gain += (meal.food_energy_j / 1.0e6) as f32;
+                outcome.pain_incurred += (meal.toxic_dose * 4.0).min(1.0) as f32;
+            }
+            if part.dry_kg() < 0.05 {
+                // Return tiny remaining crumbs to patch ground (exact mass + heat conservation).
+                for s in 0..4 {
+                    if part.mix.mat_ids[s] != 0 && part.comp_kg[s] > 0.0 {
+                        sim.region.patches[pi].ground.add_deposit(part.mix.mat_ids[s], part.comp_kg[s]);
+                    }
+                }
+                sim.region.patches[pi].ground.soil_water_kg += part.water_kg;
+                sim.region.patches[pi].add_heat(part.heat_j);
+                part.comp_kg = [0.0; 4];
+                part.water_kg = 0.0;
+                part.heat_j = 0.0;
+            }
+        }
+        // Pocket remaining harvested matter: merge into an existing pure held bundle of the same
+        // edible material when possible (conserves exact mass & heat and prevents scrap proliferation).
+        if part.dry_kg() > 1e-9 {
+            let mut merged = false;
+            if soft && can_carry(sim, idx, part.total_kg()) {
+                let held_list = sim.held_indices(ctx.agent_id);
+                for ai in held_list {
+                    if sim.assemblies[ai].parts.len() == 1 {
+                        let dst = &mut sim.assemblies[ai].parts[0];
+                        if dst.mix.mat_ids[0] == mat && dst.mix.mat_ids[1] == 0 && dst.total_kg() + part.total_kg() <= 9.0 {
+                            dst.comp_kg[0] += part.comp_kg[0];
+                            dst.water_kg += part.water_kg;
+                            dst.heat_j += part.heat_j;
+                            dst.microbe_load = dst.microbe_load.max(part.microbe_load);
+                            dst.sync();
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !merged {
+                let ai = place_new(sim, idx, part);
+                if hunger(sim, idx, table) > 0.03 && soft && !will_eat {
+                    taste_bite(sim, idx, ai, 0, ctx.dt_s, table, outcome);
+                }
+            }
+        }
+
+        // Keep foraging nearby plants in the same multi-hour bout until gut is satisfied AND
+        // a carried food buffer proportional to wake horizon is gathered, or time runs out.
+        let held_edible_kg: f64 = sim
+            .held_indices(ctx.agent_id)
+            .into_iter()
+            .map(|ai| {
+                sim.assemblies[ai]
+                    .parts
+                    .iter()
+                    .filter(|p| body::chewable(&p.effective_props(table)) && !body::tastes_bitter(p, table))
+                    .map(soc_objects::PhysicalPart::dry_kg)
+                    .sum::<f64>()
+            })
+            .sum();
+        let target_buffer_kg = if ctx.dt_s >= 86_400.0 { 3.2 } else { 1.8 };
+        let still_hungry = hunger(sim, idx, table) > 0.05 && sim.humans[idx].gut_room_kg() > 0.25;
+        if !still_hungry && held_edible_kg >= target_buffer_kg {
+            break;
+        }
     }
 }
 
@@ -248,7 +377,7 @@ fn edible_morsel(part: &soc_objects::PhysicalPart, table: &MaterialTable) -> boo
         && !body::tastes_bitter(part, table)
 }
 
-fn taste_bite(sim: &mut Simulation, idx: usize, ai: usize, part: usize, table: &MaterialTable, outcome: &mut OutcomeVec) {
+fn taste_bite(sim: &mut Simulation, idx: usize, ai: usize, part: usize, dt_s: f64, table: &MaterialTable, outcome: &mut OutcomeVec) {
     if body::tastes_bitter(&sim.assemblies[ai].parts[part], table) {
         sim.set_holder(ai, None);
         outcome.pain_incurred += 0.3;
@@ -258,7 +387,8 @@ fn taste_bite(sim: &mut Simulation, idx: usize, ai: usize, part: usize, table: &
     let pi = patch_index(sim, pos);
     sim.check_for_pruning(ai);
     let p = &mut sim.assemblies[ai].parts[part];
-    let bite = (0.5_f64.min(sim.humans[idx].gut_room_kg()) / p.total_kg().max(1e-9)).min(1.0);
+    let meal_cap = (0.5 * (dt_s / 3600.0).max(1.0)).min(1.5);
+    let bite = (meal_cap.min(sim.humans[idx].gut_room_kg()) / p.total_kg().max(1e-9)).min(1.0);
     let microbes = p.microbe_load;
     let slice = p.take_fraction(bite);
     let food: Vec<_> = slice.comp.into_iter().filter(|&(id, kg)| id != 0 && kg > 0.0).collect();
@@ -272,7 +402,8 @@ fn drink(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outc
     let pos = sim.humans[idx].pos;
     let pi = patch_index(sim, pos);
     let (nominal_w, have_w) = (sim.humans[idx].nominal_kg().1, sim.humans[idx].water_kg);
-    let want = (nominal_w - have_w).max(0.0).min(DRINK_KG_S * ctx.busy_s());
+    let drink_budget = (DRINK_KG_S * ctx.dt_s.clamp(60.0, 10_800.0)).min(12.0);
+    let want = (nominal_w - have_w).max(0.0).min(drink_budget);
     let surface = {
         let g = &sim.region.patches[pi].ground;
         g.standing_water_kg + g.flowing_water_kg
@@ -322,16 +453,40 @@ fn drink(sim: &mut Simulation, ctx: OperatorContext, table: &MaterialTable, outc
         return;
     }
     let ps = sim.region.patch_size_m;
-    let goal = sim
-        .region
-        .patches
-        .iter()
-        .filter(|p| p.ground.standing_water_kg + p.ground.flowing_water_kg > 10.0)
-        .map(|p| WorldPos::new((f64::from(p.gx) + 0.5) * ps, (f64::from(p.gy) + 0.5) * ps, pos.layer))
-        .filter(|w| w.distance_2d_m(pos) <= SIGHT_M + ps)
-        .min_by(|a, b| a.distance_2d_m(pos).total_cmp(&b.distance_2d_m(pos)));
-    if let Some(g) = goal {
+    let search_r = SIGHT_M + ps;
+    let (left, top) = sim.region.world_to_grid(pos.x_m - search_r, pos.y_m - search_r);
+    let (right, bottom) = sim.region.world_to_grid(pos.x_m + search_r, pos.y_m + search_r);
+    let mut best_goal: Option<(f64, WorldPos)> = None;
+    for gy in top..=bottom {
+        for gx in left..=right {
+            let p = &sim.region.patches[sim.region.patch_index(gx, gy)];
+            if p.ground.standing_water_kg + p.ground.flowing_water_kg <= 10.0 {
+                continue;
+            }
+            let w = WorldPos::new((f64::from(gx) + 0.5) * ps, (f64::from(gy) + 0.5) * ps, pos.layer);
+            let d = w.distance_2d_m(pos);
+            if d <= search_r && best_goal.is_none_or(|(bd, _)| d < bd) {
+                best_goal = Some((d, w));
+            }
+        }
+    }
+    if let Some((_, g)) = best_goal {
         walk_toward(sim, idx, g, ctx.world_span, ctx.busy_s(), table);
+        // If the walk reached water within this macro block, drink immediately.
+        let new_pos = sim.humans[idx].pos;
+        let new_pi = patch_index(sim, new_pos);
+        let new_surf = {
+            let gnd = &sim.region.patches[new_pi].ground;
+            gnd.standing_water_kg + gnd.flowing_water_kg
+        };
+        if new_surf > 1.0 {
+            let drank = body::drink_from_patch(&mut sim.humans[idx], &mut sim.region.patches[new_pi], want, table);
+            outcome.water_gain = drank as f32;
+            let foul = sim.region.patches[new_pi].ground.water_foulness_0_1;
+            if drank > 0.0 && foul > 0.25 && sim.humans[idx].rng.next_f32() < foul {
+                sim.infect(idx, 0);
+            }
+        }
     }
 }
 

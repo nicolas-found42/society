@@ -34,18 +34,10 @@ impl SocialRelation {
     }
 }
 
-/// Fixed 64-slot social memory (OQ-11): zero heap allocation in the thinking loop.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Compact social memory (grows on demand up to 64 slots, zero wasted empty slots).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SocialMemory {
     pub relations: Vec<SocialRelation>,
-}
-
-impl Default for SocialMemory {
-    fn default() -> Self {
-        Self {
-            relations: vec![SocialRelation::default(); MAX_SOCIAL_RELATIONS],
-        }
-    }
 }
 
 impl SocialMemory {
@@ -77,22 +69,7 @@ impl SocialMemory {
             rel.last_seen_tick = tick;
             return;
         }
-        let slot = if let Some(empty) = self.relations.iter().position(|r| !r.occupied) {
-            empty
-        } else {
-            // Evict lowest-kinship, lowest-salience oldest relation.
-            let mut worst_idx = 0;
-            let mut worst_score = f32::INFINITY;
-            for (i, r) in self.relations.iter().enumerate() {
-                let score = r.kinship * 10.0 + r.familiarity + r.grievance + (r.last_seen_tick as f32) * 1e-7;
-                if score < worst_score {
-                    worst_score = score;
-                    worst_idx = i;
-                }
-            }
-            worst_idx
-        };
-        self.relations[slot] = SocialRelation {
+        let new_rel = SocialRelation {
             occupied: true,
             target_id,
             kinship: kinship_delta.clamp(0.0, 1.0),
@@ -102,11 +79,35 @@ impl SocialMemory {
             grievance: grievance_delta.clamp(0.0, 10.0),
             last_seen_tick: tick,
         };
+        if let Some(empty) = self.relations.iter().position(|r| !r.occupied) {
+            self.relations[empty] = new_rel;
+            return;
+        }
+        if self.relations.len() < MAX_SOCIAL_RELATIONS {
+            self.relations.push(new_rel);
+            return;
+        }
+        // Evict lowest-kinship, lowest-salience oldest relation.
+        let mut worst_idx = 0;
+        let mut worst_score = f32::INFINITY;
+        for (i, r) in self.relations.iter().enumerate() {
+            let score = r.kinship * 10.0 + r.familiarity + r.grievance + (r.last_seen_tick as f32) * 1e-7;
+            if score < worst_score {
+                worst_score = score;
+                worst_idx = i;
+            }
+        }
+        self.relations[worst_idx] = new_rel;
     }
 
     pub fn hash_into(&self, hasher: &mut CanonicalHasher) {
-        for r in &self.relations {
-            r.hash_into(hasher);
+        let count = self.relations.iter().filter(|r| r.occupied).count() as u16;
+        hasher.write_u16(count);
+        for (slot, r) in self.relations.iter().enumerate() {
+            if r.occupied {
+                hasher.write_u16(slot as u16);
+                r.hash_into(hasher);
+            }
         }
     }
 }
