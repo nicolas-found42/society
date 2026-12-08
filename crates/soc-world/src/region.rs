@@ -15,7 +15,7 @@ use soc_core::{
 };
 use soc_matter::{
     FRACS_CARBON, FRACS_CO2, FRACS_O2, FRACS_WATER, MaterialTable, MicrobeGenome,
-    MicrobePopulation, chem,
+    MicrobePopulation, archetype_elem_sparse, chem,
 };
 
 /// Coarse planetary cell (`64 x 32` covering the whole planet).
@@ -108,7 +108,10 @@ impl CoarsePlanet {
     }
 }
 
-/// Water, energy, and gas exchanged with the world outside the fine region during one step.
+/// Material archetype ID for meteoritic wrought iron infall (`99.8% Fe, 0.2% C`).
+pub const METEORITE_IRON_MAT_ID: u16 = 86;
+
+/// Water, energy, gas, and rare meteorite matter exchanged with the outside world during one step.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EnvFlux {
     pub solar_in_j: f64,
@@ -118,15 +121,17 @@ pub struct EnvFlux {
     pub o2_kg: f64,
     pub co2_kg: f64,
     pub soot_kg: f64,
+    pub meteorite_iron_kg: f64,
 }
 
 impl EnvFlux {
-    pub fn mass_terms(&self) -> [(u16, f64); 4] {
+    pub fn mass_terms(&self) -> [(u16, f64); 5] {
         [
             (chem::pool::WATER, self.water_kg),
             (chem::pool::OXYGEN, self.o2_kg),
             (chem::pool::CARBON_DIOXIDE, self.co2_kg),
             (chem::pool::SOOT, self.soot_kg),
+            (METEORITE_IRON_MAT_ID, self.meteorite_iron_kg),
         ]
     }
 
@@ -136,6 +141,13 @@ impl EnvFlux {
         ledger.boundary_elements(&FRACS_O2, self.o2_kg);
         ledger.boundary_elements(&FRACS_CO2, self.co2_kg);
         ledger.boundary_elements(&FRACS_CARBON, self.soot_kg);
+        if self.meteorite_iron_kg != 0.0 {
+            let mut fracs = [0.0f64; 24];
+            for &(ei, f) in archetype_elem_sparse(METEORITE_IRON_MAT_ID) {
+                fracs[ei] = f;
+            }
+            ledger.boundary_elements(&fracs, self.meteorite_iron_kg);
+        }
         for (id, kg) in self.mass_terms() {
             ledger.boundary(id, kg);
         }
@@ -779,6 +791,22 @@ impl FineRegion {
 
         // 4d. Atmospheric smog buildup/washout, soil acidification, and toxic fallout decay.
         step_smog_and_fallout(&mut self.patches, n, dt_s);
+
+        // 4e. Rare conserved meteoritic iron infall during peak astronomical meteor showers.
+        if sky.meteor_shower_0_1 > 0.72 {
+            let p_fall = (0.008 * f64::from(sky.meteor_shower_0_1) * (dt_s / 3600.0)).clamp(0.0, 0.08);
+            if f64::from(weather_rng.next_f32()) < p_fall {
+                let idx = weather_rng.next_usize(total_cells);
+                let kg = 1.5 + 3.0 * f64::from(weather_rng.next_f32());
+                let table = MaterialTable::builtin().expect("builtin material table");
+                let chem_e = kg * chem::chemical_energy_j_per_kg(&table.get(METEORITE_IRON_MAT_ID).props);
+                let impact_heat_j = kg * 18_000.0;
+                self.patches[idx].ground.add_deposit(METEORITE_IRON_MAT_ID, kg);
+                self.patches[idx].heat_j += impact_heat_j;
+                flux.meteorite_iron_kg += kg;
+                flux.boundary_energy_j += chem_e + impact_heat_j;
+            }
+        }
 
         // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);

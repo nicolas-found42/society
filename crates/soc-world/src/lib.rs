@@ -24,6 +24,8 @@ pub use patch::{
     GROUND_HEAT_CAPACITY_J_K_M2, GroundState, SOIL_WATER_CAPACITY_KG_M2, WorldPatch,
     saturation_vapor_pressure_pa,
 };
-pub use region::{CoarseCell, CoarsePlanet, EnvFlux, FineRegion, WorldPreviewData};
-pub use sky::{SkyState, compute_sky, compute_sky_with_planet};
+pub use region::{
+    CoarseCell, CoarsePlanet, EnvFlux, FineRegion, METEORITE_IRON_MAT_ID, WorldPreviewData,
+};
+pub use sky::{SkyEventKind, SkyState, compute_sky, compute_sky_with_planet};
 pub use waves::{AcousticPacket, EmWavePacket, WaveField};
