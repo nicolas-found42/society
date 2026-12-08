@@ -125,6 +125,15 @@ pub struct AnimalIndividual {
     pub generation: u16,
     /// A carcass: no longer moves, eats or breeds; it rots or is eaten.
     pub dead: bool,
+    /// Persistent movement heading (rad) for directed scavenging, herding, flocking, and pack pursuit.
+    #[serde(default)]
+    pub heading_rad: f32,
+    /// Days elapsed since death (carcass aging / microbial decomposition tracking).
+    #[serde(default)]
+    pub carcass_age_days: f32,
+    /// Cumulative carcass biomass (kg) consumed by scavengers.
+    #[serde(default)]
+    pub scavenged_kg: f64,
 }
 
 impl AnimalIndividual {
@@ -178,6 +187,9 @@ impl AnimalIndividual {
         hasher.write_f32(self.age_days);
         hasher.write_u16(self.generation);
         hasher.write_u8(u8::from(self.dead));
+        hasher.write_f32(self.heading_rad);
+        hasher.write_f32(self.carcass_age_days);
+        hasher.write_f64(self.scavenged_kg);
     }
 }
 
@@ -223,6 +235,9 @@ fn new_animal(
         age_days,
         generation,
         dead: false,
+        heading_rad: 0.0,
+        carcass_age_days: 0.0,
+        scavenged_kg: 0.0,
     };
     a.sync();
     a
@@ -1014,6 +1029,7 @@ impl EcologyState {
             if self.animals[ai].dead {
                 let patch = &mut region.patches[pi];
                 let a = &mut self.animals[ai];
+                a.carcass_age_days += dt_days as f32;
                 let warm = f64::from(((patch.air.temp_k - 273.0) / 30.0).clamp(0.0, 1.5));
                 let kg = a.body_kg * (0.08 * warm * dt_days).min(0.5);
                 if kg > 1e-9 {
@@ -1030,6 +1046,24 @@ impl EcologyState {
                 }
                 continue;
             }
+            // Scavenger attraction: living carnivores, omnivores, and small carrion birds detect
+            // nearby carcasses within 85 m and steer directly toward them to feed.
+            let scavenge_target: Option<(usize, f64, f64, f64)> = if self.animals[ai].genome.is_scavenger() {
+                let (ax, ay) = (self.animals[ai].pos.x_m, self.animals[ai].pos.y_m);
+                let mut best: Option<(usize, f64, f64, f64)> = None;
+                for (bi, b) in self.animals.iter().enumerate() {
+                    if bi == ai || !b.dead || b.body_kg < 0.05 {
+                        continue;
+                    }
+                    let d2 = (b.pos.x_m - ax).powi(2) + (b.pos.y_m - ay).powi(2);
+                    if d2 <= 85.0 * 85.0 && best.is_none_or(|(_, bd2, _, _)| d2 < bd2) {
+                        best = Some((bi, d2, b.pos.x_m, b.pos.y_m));
+                    }
+                }
+                best
+            } else {
+                None
+            };
             {
                 let a = &mut self.animals[ai];
                 a.age_days += dt_days as f32;
@@ -1037,10 +1071,24 @@ impl EcologyState {
                 // Emergent grazing restraint from continuous sensorimotor neural reflex calm!
                 let calm = a.reflex.calm_trust_0_1();
                 let roam_scale = if calm > 0.5 { 0.14 } else { 1.0 - 0.35 * f64::from(calm) };
-                let dx = animal_rng.range_f64(-step_m, step_m) * roam_scale;
-                let dy = animal_rng.range_f64(-step_m, step_m) * roam_scale;
-                a.pos.x_m = (a.pos.x_m + dx).clamp(4.0, world_span - 4.0);
-                a.pos.y_m = (a.pos.y_m + dy).clamp(4.0, world_span - 4.0);
+                if let Some((_, d2, cx, cy)) = scavenge_target
+                    && d2 > 4.0 * 4.0
+                {
+                    let dist = d2.sqrt();
+                    let dir = (cy - a.pos.y_m).atan2(cx - a.pos.x_m);
+                    a.heading_rad = dir as f32;
+                    let move_m = (step_m * 1.15).min(dist - 2.0).max(0.0);
+                    a.pos.x_m = (a.pos.x_m + dir.cos() * move_m).clamp(4.0, world_span - 4.0);
+                    a.pos.y_m = (a.pos.y_m + dir.sin() * move_m).clamp(4.0, world_span - 4.0);
+                } else {
+                    let dx = animal_rng.range_f64(-step_m, step_m) * roam_scale;
+                    let dy = animal_rng.range_f64(-step_m, step_m) * roam_scale;
+                    if dx.abs() + dy.abs() > 1e-4 {
+                        a.heading_rad = dy.atan2(dx) as f32;
+                    }
+                    a.pos.x_m = (a.pos.x_m + dx).clamp(4.0, world_span - 4.0);
+                    a.pos.y_m = (a.pos.y_m + dy).clamp(4.0, world_span - 4.0);
+                }
             }
 
             // Metabolism: Kleiber's law burns body tissue with the patch's oxygen.
@@ -1073,6 +1121,33 @@ impl EcologyState {
                 if a.health_0_1 <= 0.0 || a.age_days > 3650.0 || a.body_kg < 0.05 {
                     a.dead = true;
                     continue;
+                }
+            }
+
+            // Opportunistic carcass feeding by non-predator scavengers (carrion birds / omnivores) within 8 m.
+            if !self.animals[ai].is_predator
+                && let Some((ci, d2, _, _)) = scavenge_target
+                && d2 <= 8.0 * 8.0
+                && self.animals[ci].dead
+                && self.animals[ci].body_kg > 0.05
+            {
+                let adult = f64::from(self.animals[ai].genome.adult_mass_kg());
+                let bite = (0.12 * adult * dt_days.max(0.05)).min(self.animals[ci].body_kg);
+                if bite > 1e-6 {
+                    let food: Vec<(u16, f64)> =
+                        self.animals[ci].take_body(bite).into_iter().map(|(id, m)| (id, -m)).collect();
+                    let mut a = self.animals[ai].clone();
+                    match digest(&mut a, &food, &mut region.patches[pi], table) {
+                        Some(t) => {
+                            flux.reactions.push(t);
+                            self.animals[ai] = a;
+                            self.animals[ci].scavenged_kg += bite;
+                        }
+                        None => {
+                            self.animals[ci].body_kg += bite;
+                            self.animals[ci].sync();
+                        }
+                    }
                 }
             }
 
@@ -1117,6 +1192,7 @@ impl EcologyState {
                                 Some(t) => {
                                     flux.reactions.push(t);
                                     self.animals[ai] = a;
+                                    self.animals[bi].scavenged_kg += take;
                                 }
                                 None => {
                                     self.animals[bi].body_kg += take;
@@ -1181,6 +1257,8 @@ impl EcologyState {
                 child.health_0_1 = 1.0;
                 child.age_days = 0.0;
                 child.generation = a.generation.saturating_add(1);
+                child.carcass_age_days = 0.0;
+                child.scavenged_kg = 0.0;
                 child.sync();
                 births.push(child);
                 self.next_entity_id += 1;
@@ -1317,5 +1395,61 @@ mod tests {
         assert!((e1 - (e0 + ext)).abs() < 1e-9 * e0, "energy drift {}", e1 - (e0 + ext));
         assert!(eco.animals.iter().any(|a| !a.dead));
         assert!(eco.plants.iter().map(PlantIndividual::biomass_kg).sum::<f64>() > 0.0);
+    }
+
+    #[test]
+    fn carcasses_attract_scavengers_and_decompose_into_soil_conserving_mass() {
+        let table = MaterialTable::builtin().unwrap();
+        let mut rng = SplitMix64::new(14);
+        let mut region = FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let mut eco = EcologyState::generate(&region, 1.0, 1.0, &mut rng);
+        eco.animals.clear();
+
+        // Place a dead 40 kg carcass at (60, 60) and a small carrion scavenger at (30, 60).
+        let mut prey_g = FaunaGenome::default();
+        prey_g.genes[0] = 0.6;
+        let mut carcass = new_animal(1, WorldPos::new(60.0, 60.0, 0), prey_g, FaunaNeuralReflex::from_genome(&prey_g), 40.0, 200.0, 0);
+        carcass.dead = true;
+        carcass.health_0_1 = 0.0;
+
+        let mut bird_g = FaunaGenome::default();
+        bird_g.genes[0] = 0.02; // small ~2 kg carrion bird
+        bird_g.genes[1] = 0.85; // fast
+        bird_g.genes[2] = 0.35; // omnivore scavenger
+        let bird = new_animal(2, WorldPos::new(30.0, 60.0, 0), bird_g, FaunaNeuralReflex::from_genome(&bird_g), 1.6, 100.0, 0);
+
+        eco.animals.push(carcass);
+        eco.animals.push(bird);
+
+        let pi = region.patch_index_at_pos(60.0, 60.0);
+        let soil_org_before = region.patches[pi].ground.soil_organic_kg;
+        let mut inv0 = Inventory::new();
+        region.add_to_inventory(&mut inv0);
+        eco.add_to_inventory(&mut inv0);
+        let mut ledger = MassLedger::from_start(&inv0);
+
+        let mut prng = SplitMix64::new(1);
+        let mut arng = SplitMix64::new(2);
+        for _ in 0..8 {
+            let ef = eco.step_ecology(&mut region, 3600.0 * 4.0, &mut prng, &mut arng, table);
+            for mut r in ef.reactions {
+                chem::book_reaction(&mut ledger, &mut r);
+            }
+            for (id, kg) in ef.boundary {
+                ledger.boundary_elements(&soc_matter::archetype_elem_fracs(id), kg);
+                ledger.boundary(id, kg);
+            }
+        }
+        let mut inv1 = Inventory::new();
+        region.add_to_inventory(&mut inv1);
+        eco.add_to_inventory(&mut inv1);
+        assert!(ledger.check(&inv1, 1e-4).is_none(), "{:?}", ledger.check(&inv1, 1e-4));
+        assert!(eco.animals[1].pos.x_m > 42.0, "scavenger must steer toward carcass (x={:.1})", eco.animals[1].pos.x_m);
+        assert!(eco.animals[0].carcass_age_days > 1.0, "carcass ages");
+        assert!(eco.animals[0].scavenged_kg > 0.0, "scavenger fed on carcass ({:.3} kg)", eco.animals[0].scavenged_kg);
+        assert!(
+            region.patches[pi].ground.soil_organic_kg > soil_org_before,
+            "microbial carcass decay enriches soil organic humus"
+        );
     }
 }

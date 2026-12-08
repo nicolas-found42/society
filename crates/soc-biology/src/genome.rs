@@ -516,6 +516,15 @@ impl FaunaGenome {
     pub fn horn_bone_alloc(&self) -> f32 {
         self.genes[15]
     }
+    #[inline]
+    pub fn aquatic_tolerance_0_1(&self) -> f32 {
+        self.genes[27]
+    }
+    /// True for omnivores, carnivores, and small opportunistic carrion-picking fauna.
+    #[inline]
+    pub fn is_scavenger(&self) -> bool {
+        self.genes[2] >= 0.25 || self.adult_mass_kg() < 6.0
+    }
 
     /// Sample a wild continuous heterotroph genome (herbivores, small game, herd ungulates, predators).
     pub fn sample_wild(predator_density: f32, rng: &mut SplitMix64) -> Self {
