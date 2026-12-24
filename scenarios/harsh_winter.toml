@@ -1,14 +1,51 @@
-schema_version = 1
+schema_version = 2
 seed = 13
+run_mode = "canonical_observer"
 climate = "harsh_winter"
+custom_temp_offset_k = 0.0
+custom_moisture_scale = 1.0
 start_day_of_year = 140
-start_kit = "nothing"
-starting_females = 6
 fine_grid_size = 64
 patch_size_m = 16.0
 
-[harshness]
+[[bands]]
+name = "Northern Founders"
+count = 12
+trait_variance_scale = 1.0
+
+[bands.sex_distribution]
+kind = "exact_females"
+females = 6
+
+[bands.age_profile]
+kind = "young_adults"
+
+[bands.start_kit]
+kind = "nothing"
+
+[bands.drop_zone]
+kind = "auto_habitable_valley"
+
+[planet]
+gravity_m_s2 = 9.80665
+day_length_s = 86400.0
+year_days = 365
+axial_tilt_deg = 23.44
+solar_constant_w_m2 = 1361.0
+surface_pressure_pa = 101325.0
+o2_mass_fraction = 0.2314
+co2_mass_fraction = 0.0006
+tectonic_activity = 1.1
+mineral_richness = 0.9
+
+[ecology]
+flora_biomass_richness = 0.85
 predator_density = 1.3
-disease_strength = 1.1
-resource_richness = 0.85
+pathogen_diversity = 1.0
+pathogen_virulence = 1.1
 inbreeding_harm = true
+
+[hazards]
+volcanic_ash_events = false
+climate_drift_enabled = true
+novel_pathogen_mutation_rate = 1.0

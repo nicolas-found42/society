@@ -1,0 +1,21 @@
+[package]
+name = "soc-sim"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bincode.workspace = true
+rayon.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+serde_json.workspace = true
+soc-core = { path = "../soc-core" }
+soc-biology = { path = "../soc-biology" }
+soc-matter = { path = "../soc-matter" }
+soc-mind = { path = "../soc-mind" }
+soc-objects = { path = "../soc-objects" }
+soc-world = { path = "../soc-world" }
+thiserror.workspace = true

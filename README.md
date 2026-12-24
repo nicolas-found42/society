@@ -1,47 +1,50 @@
-# Twelve Humans — Deep Emergent Civilization Simulator
+# Society — First-Principles Emergent World & Civilization Simulator
 
-> Drop 12 adult humans with zero knowledge into a world as deep as ours, never intervene, and see how far they get on the road from bare hands to the internet.
+> Drop 1 to 500+ zero-knowledge humans across configurable founding bands into a deterministic, conserving physical world, never intervene in Canonical Observer mode, and watch technology, culture, and society emerge from primitives.
 
 **Documentation:** https://nicolas-found42.github.io/society/
 
-Built in Rust for Apple silicon following the specifications in [`docs/plan/`](docs/plan/PRD.md).
+Built in Rust 2024 for Apple Silicon (`unsafe_code = "deny"`, all compiler and Clippy warnings denied).
 
 ## Core Architecture
 
-[Explore the eight system architecture diagrams](docs/architecture/README.md) for the master tick, physical stores, agent learning, settlements, replay and crate dependencies.
+[Explore the system architecture diagrams](docs/architecture/README.md) for the master tick, physical stores, agent learning, settlements, replay, and crate dependencies.
 
 Strict Model-View separation across 9 workspace crates:
 
-- `th-core` — Isolated SplitMix64 PRNG streams, strict IEEE-754 `f64`/`f32` total ordering, canonical BLAKE3 state hashing, versioned TOML scenario schema (`deny_unknown_fields`), variable time-stepping tiers.
-- `th-materials` — All 200 materials from `docs/plan/materials_basis_v1.csv` with 13 continuous properties, raw/made classification, condition rates, `MaterialMix` blending, and first-principles Rx rules (battery, etching/refining, diode junction, NbTi superconductor).
-- `th-objects` — `PartGeometry`, `PhysicalPart` (with moisture/temp_history/microbe_load/chem_change), `PhysicalJoint`, `AssemblyInstance`, tool-use physics (cut pressure, crush waste, control cost, brittle conchoidal fracture, grinding, enclosures), `BehaviorCache` (continuous map, lookup table, channel model), and `PhysicalMark` records.
-- `th-world` — Deterministic sky/seasons/tides, conservative air/heat/weather/fire/water simulation, coarse 64×32 planet + fine 2D+5-layer region, and unified condition & decay law.
-- `th-ecology` — 8 plant species, 7 animal species, and 5 germ species with heritable traits, mutation, seasonal frost die-back, emergent cultivation, and multi-generation habituation/taming.
-- `th-mind` — Masked 10-channel `ObsVec` (6 bare + 4 hidden channels starting at 0.0), 256-slot `CausalRule` memory, 64-trial ring, survival-gated curiosity ($W = W_{\max}\cdot\text{surplus}^2$), learning-progress sweeps, surprise rule-splitting, backward chaining, skill bundling, emergent non-English `Lexicon`, and 64-slot `SocialMemory`.
-- `th-sim` — Strict 7-stage Master Tick DAG, human bodies & immunity, 21 physical operators, parallel deterministic thinking (Rayon per-index buffers merged in ID order), `SummarizedSettlement`s, INV-01..07 watchdogs, 4,096-event `FlightRecorder`, `WorldEnvelopeSample` telemetry, `StallDetector`, and versioned save/load/fork.
-- `th-cli` (`twelve-humans-cli`) — Headless runner (`run`, `sweep`, `determinism-audit`, `fuzz-tools`, `fork-replay`, `benchmark`, `validate-materials`).
-- `th-viewer` (`twelve-humans-viewer`) — Zero-intervention 2D multi-layer desktop observer (`eframe`/`egui`) with 9 data overlays, Person/Object/Patch inspectors, Cause Tracer, "How far did they get" report, and offscreen PNG rendering.
+- `soc-core` — Isolated SplitMix64 PRNG streams, strict IEEE-754 `f64`/`f32` total ordering, canonical BLAKE3 state hashing, versioned `ScenarioConfig` v2 TOML schema (`deny_unknown_fields`, multi-band `1..=500+` founders, planetary physics/ecology/hazard dials, `CanonicalObserver` vs. `PhysicsSandbox`), structured observability (`$SOC_LOG_DIR`), and variable time-stepping tiers.
+- `soc-matter` — Continuous matter properties, raw/made classification, condition rates, and thermodynamic/chemical interaction laws.
+- `soc-objects` — Composable `PhysicalPart` geometry, `PhysicalJoint`s, `AssemblyInstance`s, tool-use mechanics, enclosures, behavior caches, and surface marks.
+- `soc-world` — Deterministic planetary sky/seasons/tides (`compute_sky_with_planet`), `CoarsePlanet` (64×32), `FineRegion` (`WorldPatch` grid), `< 30 ms` `WorldPreviewData` generator, and unified condition/decay laws.
+- `soc-biology` — Heritable flora, fauna, and microbial ecology with mutation, seasonal frost die-back, and multi-generational adaptation.
+- `soc-mind` — Masked sensory perception (`ObsVec`), bounded numeric cognition, survival-gated curiosity, emergent non-English speech tokens, and social memory.
+- `soc-sim` — Strict 7-stage Master Tick DAG, multi-band human spawning, human physiology & immunity, parallel deterministic execution, `SummarizedSettlement`s, `INV-01`..`INV-07` watchdogs, `FlightRecorder`, `WorldEnvelopeSample` telemetry, `StallDetector`, and `SaveFile` v3 checkpoints/forks.
+- `soc-cli` (`society-cli`) — Headless runner (`run`, `sweep`, `determinism-audit`, `fuzz-tools`, `fork-replay`, `benchmark`, `validate-materials`, `query-evidence`).
+- `soc-viewer` (`society-viewer`) — Interactive **World Setup Screen** (`1..=500` founders, `1..N` bands, clickable `< 30 ms` live 2D preview map, planetary/ecology/hazard dials, Canonical Observer vs. watermarked Physics Sandbox mode) plus multi-layer 2D observer (`eframe`/`egui`) and deterministic offscreen PNG rendering.
 
 ## Quick Start
 
 ```bash
 # Build & test everything (warnings denied)
-cargo test --workspace
+cargo test --release --workspace
 cargo clippy --workspace --all-targets
 cargo build --release --workspace
 
-# Validate 200-material table, determinism (INV-04), and tool fuzzer (INV-06)
-./target/release/twelve-humans-cli validate-materials
-./target/release/twelve-humans-cli determinism-audit --seed 42 --steps 200 --threads 8
-./target/release/twelve-humans-cli fuzz-tools --trials 5000 --seed 2026
+# Run core verification gates
+./target/release/society-cli validate-materials
+./target/release/society-cli determinism-audit --seed 42 --steps 200 --threads 8
+./target/release/society-cli fuzz-tools --trials 5000 --seed 2026
 
-# Run a scenario or 30-seed long-horizon sweep
-./target/release/twelve-humans-cli run --scenario scenarios/default_mild_bare_hands.toml --days 365
-./target/release/twelve-humans-cli sweep --seeds 30 --days 8030 --grid-size 32 --require-v1
+# Run a scenario, preset, or multi-seed sweep
+./target/release/society-cli run --scenario scenarios/default_mild_bare_hands.toml --days 365
+./target/release/society-cli run --preset two_bands --seed 42 --days 365
+./target/release/society-cli sweep --seeds 30 --days 8030 --grid-size 32 --require-v1
 
-# Launch the 2D observer viewer (or render offscreen PNG)
-./target/release/twelve-humans-viewer --scenario scenarios/default_mild_bare_hands.toml
-./target/release/twelve-humans-viewer --seed 42 --render-offscreen preview.png --offscreen-days 15
+# Launch the interactive World Setup Screen (or jump directly into a scenario / offscreen PNG)
+./target/release/society-viewer
+./target/release/society-viewer --scenario scenarios/two_bands.toml
+./target/release/society-viewer --seed 42 --render-setup-preview setup_preview.png
+./target/release/society-viewer --seed 42 --render-offscreen frame.png --offscreen-days 15
 ```
 
-See [`docs/ADRs.md`](docs/ADRs.md) for resolved design decisions (OQ-01..OQ-19) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured M5 Pro performance and milestone verification status.
+See [`docs/ADRs.md`](docs/ADRs.md) for resolved architecture decisions, [`GLOSSARY.md`](GLOSSARY.md) for canonical vocabulary, and [`docs/DEBUG_RUNBOOK.md`](docs/DEBUG_RUNBOOK.md) for structured evidence diagnostics.

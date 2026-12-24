@@ -1,27 +1,32 @@
-# Glossary — Twelve Humans
+# Glossary — Society
 
 Canonical vocabulary used across the engine, viewer, CLI, and documentation. Every term below has one exact sense.
 
 - **AssemblyInstance**: One or more `PhysicalPart`s joined by `PhysicalJoint`s. Every tool, vessel, shelter, kiln, machine, and circuit is an `AssemblyInstance`.
-- **BehaviorCache**: A recorded input-to-output map (`ContinuousMap`, `LookupTable`, or `ChannelModel`) attached to a stable `AssemblyInstance` and invalidated immediately on physical disturbance.
-- **CadenceTier**: One of four state-driven simulation step intervals (`Fast`, `Thinking`, `Body`, `Macro`). Chosen strictly from world state, never from the wall clock.
-- **CausalRule**: One entry in a villager's 256-slot rule bank mapping perceived property intervals (`pre_a`, `pre_b`), control axes (`env`), and an `ActionOp` to a predicted `OutcomeVec`.
-- **ConditionRates**: Per-material rates for moisture uptake, biological decay, chemical corrosion, and thermal transformation used by Subsystem E.
-- **FineRegion**: An active `N × N` grid of `WorldPatch`es simulated at full detail around living humans, paired with a 64×32 `CoarsePlanet`.
-- **FlightRecorder**: A fixed 4,096-event ring buffer capturing physical firsts, births, deaths, word coinages, assembly failures, invariant warnings, and stall detections.
-- **LexiconEntry**: An invented non-English phonetic token (`[u8; 8]`) paired with perceived property intervals, geometry intervals, affordances, and `shared_agreement`.
-- **MaterialMix**: A normalized blend of up to 4 material IDs from the 200-material basis whose mass fractions sum to 1.0 within `1e-5`.
-- **MaterialProps**: The 13 continuous physical properties of a substance or blend (`density_g_cm3`, `hardness_mohs`, `brittleness_0_1`, `tensile_mpa`, `thermal_ceiling_k`, `combustion_mj_kg`, `thermal_cond_w_mk`, `log10_elec_cond_s_m`, `bandgap_ev`, `optical_clarity_0_1`, `magnetic_index_0_9`, `rx_polarity`, `bio_utility`).
-- **ObsVec**: A 10-channel masked sensory observation vector (6 bare senses plus 4 hidden channels starting at precision `0.0`). Never exposes material IDs or English names.
-- **ObserverCommand**: A read-only control command (`SetPaused`, `SetSpeed`, `StepOnce`, `RunDays`, `Save`, `Load`, `ForkCuriosity`, `SetAutoPause`, `Shutdown`) sent from the viewer UI thread to `SimController`.
-- **PhysicalMark**: A lasting physical record (`Incised`, `Pigment`, or `MagneticOrSolidState`) inscribed onto an `AssemblyInstance` carrying serialized rule payload.
-- **PhysicalPart**: A single solid or fluid body with a `MaterialMix`, `PartGeometry`, mass, temperature, processing state (`crystallinity`, `work_hardening`, `fatigue_damage`, `dopant_rx`), and condition state (`moisture`, `temp_history`, `microbe_load`, `chem_change`).
-- **SaveFile**: A versioned binary snapshot (`SaveHeader` + full `Simulation` state + canonical BLAKE3 `state_hash`) supporting exact replay and labeled "What-If" forks.
-- **ScenarioConfig**: A versioned TOML configuration (`schema_version = 1`, `deny_unknown_fields`) setting seed, climate, drop season, start kit, sex ratio, harshness, grid size, and universal `SimulationConstants`.
-- **SimController**: The background-thread simulation owner in `th-viewer` that executes `ObserverCommand`s and publishes immutable `Arc<Simulation>` `SnapshotFrame`s.
-- **SocialMemory**: A fixed 64-slot per-person table of remembered individuals tracking `kinship`, `familiarity`, `trust`, `favors_owed`, and `grievance`.
-- **StallDetector**: A log-scale frontier velocity tracker over `WorldEnvelopeSample` history that diagnoses stalled runs into one of 6 named `StallSignature` causes.
-- **SummarizedSettlement**: A group of people and their goods stepped at a coarse cadence with the same body laws as the full simulation (metabolism, digestion, water, heat exchange). Created by `Simulation::summarize_group` and undone by `expand_settlement`; people, goods, mass, energy and learned rules are conserved across both moves.
-- **ACTION_SLOT_S**: The longest single action (600 s) before a person decides again; stages 3–5 of the tick repeat once per slot.
+- **BehaviorCache**: A solver-internal input-to-output memoization attached to a stable `AssemblyInstance` and invalidated immediately on physical disturbance.
+- **CadenceTier**: A state-driven simulation step interval (`Fast`, `Thinking`, `Body`, `Macro`). Chosen strictly from world state, never from the wall clock.
+- **CoarsePlanet**: A 64×32 planetary grid encoding elevation, mean temperature, humidity, and mineral provinces for world setup previews and regional boundary conditions.
+- **CpcCodec**: Per-agent Decentralized Collective Predictive Coding encoder/decoder aligning private acoustic formant vectors (`EmitAcoustic`) and visual `16×16` glyph decoders (`AlterSurface`) with latent world-model states strictly through local contrastive updates (never copying internal structs).
+- **FastHabitNet**: Sub-microsecond per-agent quantized sensorimotor reflex network (`int8 × int8 -> int32` exact integer dot products + `i16` Hebbian eligibility traces) executing continuous `MotorPrimitive`s and compiled multi-step `MotorHabit`s.
+- **FineRegion**: An active `N × N` grid of 6-strata `WorldPatch`es (`Bedrock`, `DeepVeinAndAquifer`, `Subsoil`, `Topsoil`, `SurfaceWaterAndSnow`, `AirColumn`) simulated at full detail around living humans, paired with a `CoarsePlanet`.
+- **FlightRecorder**: A fixed 4,096-event ring buffer capturing physical firsts, births, deaths, vocalizations, assembly failures, invariant warnings, and stall detections.
+- **FoundingBandConfig**: A founding human group entry inside `ScenarioConfig` specifying band name, population count, sex distribution, age profile, genetic trait variance, starting kit, and map drop zone.
+- **HumanAnatomy**: 8-compartment functional human body (`HeadSenses`, `TorsoOrgans`, `Gut`, `CirculatoryImmune`, `LeftManipulator`, `RightManipulator`, `LegsLocomotion`, and 5 `SkinZones`) with conserved tissue pools, localized trauma scaling, wearable garment protection, and 32-bit adaptive epitope immunity.
+- **Interoception**: Raw 8-channel physiological drive error vector (`energy_deficit`, `hydration_deficit`, `thermal_cold_error`, `thermal_heat_error`, `nociceptive_pain`, `fatigue`, `oxygen_stress`, `social_affiliation_drive`) driving Homeostatic Active Inference.
+- **LatentWorldModel**: Event-driven Active-Inference transition predictor `P(z_{t+1}, intero_{t+1} | z_t, motor_t)` minimizing Expected Free Energy (pragmatic homeostatic restoration + epistemic information gain) under strict `INV-05` sensory masking.
+- **MotorPrimitive**: One of the 10 irreducible embodied actuator commands (`Locomote`, `Orient`, `GraspRelease`, `ApplyImpulse`, `ApplySustainedForce`, `TransferMatter`, `AttachDetachBody`, `IngestExhale`, `EmitAcoustic`, `AlterSurface`).
+- **ObserverCommand**: A command sent from the `society-viewer` UI thread to `SimController` (`SetPaused`, `SetSpeed`, `StepOnce`, `RunDays`, `Save`, `Load`, `ForkCuriosity`, `SetAutoPause`, `Shutdown`, plus sandbox-only testbench commands rejected in `CanonicalObserver` mode).
+- **ObsVec**: A masked sensory observation vector exposing only noisy physical channels (never material IDs or developer names).
+- **PhysicalPart**: A single composable 3D solid/cavity body with 24-element `MatterSample`, geometry, mass, temperature, moisture, `MicrobePopulation`, and electromagnetic/rotational port state.
+- **SurfaceMarkGrid**: A compact `16×16` physical micro-groove (`grooves_i8`) and mineral/charcoal pigment (`pigment_u8`) surface array on an `AssemblyInstance` created by `AlterSurface` strokes and weathered by rain/abrasion (zero serialized brain structs).
+- **PlanetPhysicsConfig**: Planetary and atmospheric parameters inside `ScenarioConfig` (gravity, day length, year length, axial tilt, solar constant, surface pressure, O₂/CO₂ mass fractions, tectonic activity, mineral richness).
+- **RunMode**: Explicit distinction between `CanonicalObserver` (strictly zero-intervention) and `PhysicsSandbox` (watermarked non-canonical testbench persisted in `SaveHeader` and telemetry).
+- **SaveFile**: A versioned binary snapshot (`SaveHeader` v6 with `RunMode` + full `Simulation` state + canonical BLAKE3 `state_hash`) supporting exact replay and labeled "What-If" forks.
+- **ScenarioConfig**: A versioned TOML configuration (`schema_version = 2`, `deny_unknown_fields`) defining seed, `RunMode`, climate, founding bands (`1..=500+`), `PlanetPhysicsConfig`, `EcologyDialConfig`, `HazardConfig`, grid size, and universal `SimulationConstants`.
+- **SetupDraft**: The mutable World Setup Screen configuration state in `soc-viewer` paired with a live `< 30 ms` `WorldPreviewData` map before simulation tick 0.
+- **SimController**: The background-thread simulation owner in `soc-viewer` that executes `ObserverCommand`s and publishes immutable `Arc<Simulation>` `SnapshotFrame`s.
+- **StallDetector**: A log-scale frontier velocity tracker over `WorldEnvelopeSample` history that diagnoses stalled runs into named `StallSignature` causes.
+- **SummarizedSettlement**: A group of people and their goods stepped at a coarse cadence with the same conserving body laws as the full simulation. Created by `Simulation::summarize_group` and undone by `expand_settlement`; people, goods, mass, energy, and learned state are conserved across both moves.
 - **WorldEnvelopeSample**: A daily telemetry snapshot across all 6 capability axes (People, Survival & Free Time, Heat & Chemistry, Mechanics & Precision, Electricity & Light, Knowledge & Language).
-- **WorldPatch**: One tile of terrain, water, and atmosphere tracking 11 `AirState` variables, 10 `GroundState` variables, sunlight, tide, active fire, forced airflow, and enclosure insulation.
+- **WorldPatch**: One tile of terrain, water, and atmosphere tracking air columns, ground strata, sunlight, tide, active fire, forced airflow, and enclosure insulation.
+- **WorldPreviewData**: A fast procedural snapshot of `CoarsePlanet` and `FineRegion` generated in `< 30 ms` for the interactive World Setup Screen map.

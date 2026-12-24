@@ -3,7 +3,7 @@
 repro_*.bin
 *.repro.bin
 telemetry_out/
-.th-logs/
+.soc-logs/
 *.png
 !docs/**/*.png
-!/crates/th-viewer/reference/*.png
+!/crates/soc-viewer/reference/*.png

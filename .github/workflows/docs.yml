@@ -1,4 +1,4 @@
-name: Deploy Twelve Humans Docs to GitHub Pages
+name: Deploy Society Docs to GitHub Pages
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: twelve-humans-pages
+  group: society-pages
   cancel-in-progress: false
 
 permissions:

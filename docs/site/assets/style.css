@@ -1,5 +1,5 @@
 :root {
-  /* Styled directly to twelve-humans-viewer (egui dark slate + terrain/telemetry palette) */
+  /* Styled directly to society-viewer (egui dark slate + terrain/telemetry palette) */
   --bg-canvas: #14161b;
   --bg-panel: #1c1f26;
   --bg-surface: #242832;
@@ -11,7 +11,7 @@
   --text-secondary: #a4aec0;
   --text-muted: #788296;
 
-  /* Exact RGB accents from crates/th-viewer/src/render.rs */
+  /* Exact RGB accents from crates/soc-viewer/src/render.rs */
   --river-blue: #2e76ba;
   --river-glow: #4b9ae6;
   --meadow-green: #5da15a;
@@ -116,7 +116,7 @@ pre code {
   border-color: var(--river-glow);
 }
 
-/* Topbar styled like twelve-humans-viewer TopBottomPanel::top("controls") */
+/* Topbar styled like society-viewer TopBottomPanel::top("controls") */
 .topbar {
   position: sticky;
   top: 0;
@@ -393,7 +393,7 @@ details.aside[open] summary {
   margin-bottom: 0.55rem;
 }
 
-/* Interactive Viewer Screenshot Panel (mimics twelve-humans-viewer) */
+/* Interactive Viewer Screenshot Panel (mimics society-viewer) */
 .viewer-frame {
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
