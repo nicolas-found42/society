@@ -1,7 +1,9 @@
 mod controller;
+mod fauna_gen;
 mod render;
 mod schematics;
 mod setup;
+mod sprites;
 
 use clap::Parser;
 use controller::{ObserverCommand, SimController};
@@ -46,6 +48,9 @@ struct Args {
     /// Render the World Setup Screen's procedural 2D preview map to PNG and exit.
     #[arg(long)]
     render_setup_preview: Option<PathBuf>,
+    /// Export crisp nearest-neighbor Method B sprite & 5-animal generator showcase PNG plates to a directory and exit.
+    #[arg(long)]
+    export_method_b_plates: Option<PathBuf>,
     /// Launch the live GUI window, capture an exact framebuffer screenshot after rendering, save to PNG, and close.
     #[arg(long)]
     screenshot_and_exit: Option<PathBuf>,
@@ -829,6 +834,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             img.height(),
             preview_png.display()
         );
+        return Ok(());
+    }
+
+    // Export Method B showcase PNG plates (32 humanbox fauna + verbatim people + 5 generated animals)
+    if let Some(plates_dir) = args.export_method_b_plates {
+        sprites::export_method_b_deck_plates(&plates_dir)?;
+        println!("Exported Method B showcase plates to {}", plates_dir.display());
         return Ok(());
     }
 
