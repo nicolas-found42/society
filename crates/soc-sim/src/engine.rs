@@ -1112,7 +1112,7 @@ impl Simulation {
     /// Canonical Merkle BLAKE3 state hash (INV-04). Parallelized across logical chunks with NEON
     /// BLAKE3 and bit-identical to [`Self::state_hash_incremental`].
     pub fn state_hash(&self) -> [u8; 32] {
-        let leaves: Vec<[u8; 32]> = if self.threads > 1 && self.region.patches.len() >= soc_core::GPU_GRID_CROSSOVER {
+        let leaves: Vec<[u8; 32]> = if self.threads > 1 && self.region.patches.len() >= soc_core::PARALLEL_GRID_CROSSOVER {
             (0..HASH_TOTAL_CHUNKS)
                 .into_par_iter()
                 .map(|ci| {
@@ -3415,7 +3415,7 @@ impl Simulation {
     /// Visit each store for mass and energy together while preserving their summation order.
     fn conserved_stores(&self, table: &MaterialTable) -> (Inventory, f64) {
         let mut inventory = Inventory::new();
-        let region_energy: f64 = if self.threads > 1 && self.region.patches.len() >= soc_core::GPU_GRID_CROSSOVER {
+        let region_energy: f64 = if self.threads > 1 && self.region.patches.len() >= soc_core::PARALLEL_GRID_CROSSOVER {
             let partials: Vec<(Inventory, f64)> = self
                 .region
                 .patches
@@ -3721,6 +3721,26 @@ impl Simulation {
     /// Run headless until `target_days` elapsed, extinction, optional stall stop, or invariant failure.
     pub fn run_for_days(&mut self, target_days: f64, stop_on_stall: bool) -> (RunOutcome, Option<InvariantViolation>) {
         self.run_for_days_with(target_days, stop_on_stall, |_| {})
+    }
+
+    /// Run up to `max_steps` steps, reusing derived object lookups between them. `after_step` sees the
+    /// world after every step and returns `false` to end the batch early. Results are bit-identical
+    /// to calling [`Self::step`] in a loop.
+    pub fn step_batch(&mut self, max_steps: usize, mut after_step: impl FnMut(&Self, &StepResult) -> bool) {
+        self.action_objects = Some(ActionObjects::new(
+            &self.region,
+            &self.assemblies,
+            &self.humans,
+            self.next_agent_id,
+            self.next_assembly_id,
+        ));
+        for _ in 0..max_steps {
+            let res = self.step();
+            if !after_step(self, &res) {
+                break;
+            }
+        }
+        self.action_objects = None;
     }
 
     /// As [`Self::run_for_days`], calling `on_stall` once when a stall is first diagnosed (the
@@ -4346,6 +4366,38 @@ mod tests {
 
         assert_eq!(hash_straight, hash_reloaded, "save/reload hash mismatch!");
         assert_eq!(hash_straight, hash_mt, "1-thread vs 8-thread hash mismatch!");
+    }
+
+    /// Grids at or above `PARALLEL_GRID_CROSSOVER` split per-patch work across threads.
+    #[test]
+    fn inv04_parallel_grid_is_independent_of_thread_count() {
+        let mut big = cfg(7);
+        big.fine_grid_size = 128;
+        let start = Simulation::new(big).unwrap();
+        let hash_with = |threads: usize| {
+            let mut sim = start.clone();
+            sim.set_threads(threads);
+            for _ in 0..60 {
+                assert!(sim.step().violation.is_none());
+            }
+            sim.state_hash()
+        };
+        let one = hash_with(1);
+        assert_eq!(one, hash_with(2), "1-thread vs 2-thread hash mismatch!");
+        assert_eq!(one, hash_with(8), "1-thread vs 8-thread hash mismatch!");
+    }
+
+    #[test]
+    fn step_batch_matches_single_steps_and_stops_on_request() {
+        let mut single = Simulation::new(cfg(42)).unwrap();
+        let mut batched = single.clone();
+        for _ in 0..25 {
+            single.step();
+        }
+        batched.step_batch(100, |sim, _| sim.time.tick < 25);
+        assert_eq!(batched.time.tick, 25);
+        assert_eq!(single.state_hash(), batched.state_hash());
+        assert!(batched.action_objects.is_none());
     }
 
     #[test]
