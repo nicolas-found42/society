@@ -11,7 +11,7 @@ pub mod soa;
 pub mod time;
 
 pub use compute::{
-    ComputeBackend, ComputeBackendKind, CpuSimdBackend, GPU_ENTITY_CROSSOVER, GPU_GRID_CROSSOVER,
+    ComputeBackend, ComputeBackendKind, CpuSimdBackend, GPU_ENTITY_CROSSOVER, GPU_GRID_CROSSOVER, PARALLEL_GRID_CROSSOVER,
     HybridComputeDispatcher, STANDALONE_ANE_EXCLUDED_POLICY, WgpuBackend,
 };
 pub use hash::{DirtyChunkHasher, merkle_root_from_leaves};

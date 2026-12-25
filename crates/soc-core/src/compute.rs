@@ -8,7 +8,7 @@
 //! - Static MIL weight compilation (`260–320 ms`) breaks online per-agent lifetime learning.
 //!
 //! Instead, simulation compute runs on zero-dispatch CPU `NEON`/`FEAT_I8MM`/`DotProd` below the
-//! `3,000`-entity / `128×128`-grid crossover and on the M5 Pro's 20-core Metal 4 GPU (`wgpu`)
+//! `3,000`-entity / `1024×1024`-grid crossover and on the M5 Pro's 20-core Metal 4 GPU (`wgpu`)
 //! using bit-exact integer kernels above crossover.
 
 use rayon::prelude::*;
@@ -17,8 +17,12 @@ use std::task::{Context, Poll, Wake, Waker};
 
 /// Active entity threshold where Metal 4 GPU compute crosses over CPU SIMD (`moleqular` M-series data).
 pub const GPU_ENTITY_CROSSOVER: usize = 3_000;
-/// Spatial grid cell threshold (`128 × 128 = 16,384`) where Metal 4 GPU continuum passes take over.
-pub const GPU_GRID_CROSSOVER: usize = 128 * 128;
+/// Spatial grid cell threshold where a Metal 4 GPU diffusion pass beats one CPU core. Measured on an
+/// M5 Pro: a GPU round trip costs ~1,400 us at any grid size, while one CPU core needs at most ~3 ns
+/// per cell (under 50 us at 128×128, 200 us at 256×256), so the GPU cannot win below about 700×700.
+pub const GPU_GRID_CROSSOVER: usize = 1024 * 1024;
+/// Spatial grid cell threshold (`128 × 128 = 16,384`) where per-patch passes are split across Rayon.
+pub const PARALLEL_GRID_CROSSOVER: usize = 128 * 128;
 
 /// Explicit policy statement enforcing standalone ANE exclusion from causal simulation loops.
 pub const STANDALONE_ANE_EXCLUDED_POLICY: &str =
@@ -121,25 +125,21 @@ fn symmetric_edge_flux(vi: i32, vj: i32, rate_q16: i32) -> i32 {
     scaled.clamp(i64::from(i32::MIN / 8), i64::from(i32::MAX / 8)) as i32
 }
 
+/// Diffuse one grid row given its vertical neighbors. All slices have the same length.
 #[inline]
-fn diffuse_cell(idx: usize, grid_size: usize, field: &[i32], rate_q16: i32) -> i32 {
-    let x = idx % grid_size;
-    let y = idx / grid_size;
-    let vi = field[idx];
-    let mut delta = 0i32;
-    if x > 0 {
-        delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx - 1], rate_q16));
+fn diffuse_row(row: &[i32], up: &[i32], down: &[i32], rate_q16: i32, out: &mut [i32]) {
+    let n = row.len();
+    let (up, down, out) = (&up[..n], &down[..n], &mut out[..n]);
+    for x in 0..n {
+        let v = row[x];
+        let left = if x > 0 { row[x - 1] } else { v };
+        let right = if x + 1 < n { row[x + 1] } else { v };
+        out[x] = v
+            .wrapping_add(symmetric_edge_flux(v, left, rate_q16))
+            .wrapping_add(symmetric_edge_flux(v, right, rate_q16))
+            .wrapping_add(symmetric_edge_flux(v, up[x], rate_q16))
+            .wrapping_add(symmetric_edge_flux(v, down[x], rate_q16));
     }
-    if x + 1 < grid_size {
-        delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx + 1], rate_q16));
-    }
-    if y > 0 {
-        delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx - grid_size], rate_q16));
-    }
-    if y + 1 < grid_size {
-        delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx + grid_size], rate_q16));
-    }
-    vi.wrapping_add(delta)
 }
 
 #[inline]
@@ -188,17 +188,22 @@ impl ComputeBackend for CpuSimdBackend {
         let rate = rate_q16.clamp(0, 16_384);
         let total = grid_size * grid_size;
         assert!(field_milli.len() >= total && out_milli.len() >= total);
-        if self.threads > 1 && total >= GPU_GRID_CROSSOVER {
-            out_milli[..total]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(idx, dst)| {
-                    *dst = diffuse_cell(idx, grid_size, field_milli, rate);
-                });
-        } else {
-            for (idx, dst) in out_milli[..total].iter_mut().enumerate() {
-                *dst = diffuse_cell(idx, grid_size, field_milli, rate);
-            }
+        if total == 0 {
+            return;
+        }
+        // One core finishes a 256×256 grid faster than Rayon can wake its workers.
+        let field = &field_milli[..total];
+        for (y, out_row) in out_milli[..total].chunks_exact_mut(grid_size).enumerate() {
+            let start = y * grid_size;
+            let row = &field[start..start + grid_size];
+            // Mirroring the row across an outer edge makes that edge's flux exactly zero.
+            let up = if y > 0 { &field[start - grid_size..start] } else { row };
+            let down = if y + 1 < grid_size {
+                &field[start + grid_size..start + 2 * grid_size]
+            } else {
+                row
+            };
+            diffuse_row(row, up, down, rate, out_row);
         }
     }
 
@@ -792,6 +797,45 @@ impl HybridComputeDispatcher {
 mod tests {
     use super::*;
     use crate::SplitMix64;
+
+    /// Direct per-cell definition of the stencil, kept as the reference for the row kernel.
+    fn diffuse_cell(idx: usize, grid_size: usize, field: &[i32], rate_q16: i32) -> i32 {
+        let x = idx % grid_size;
+        let y = idx / grid_size;
+        let vi = field[idx];
+        let mut delta = 0i32;
+        if x > 0 {
+            delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx - 1], rate_q16));
+        }
+        if x + 1 < grid_size {
+            delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx + 1], rate_q16));
+        }
+        if y > 0 {
+            delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx - grid_size], rate_q16));
+        }
+        if y + 1 < grid_size {
+            delta = delta.wrapping_add(symmetric_edge_flux(vi, field[idx + grid_size], rate_q16));
+        }
+        vi.wrapping_add(delta)
+    }
+
+    #[test]
+    fn row_diffusion_matches_per_cell_reference() {
+        let mut rng = SplitMix64::new(4242);
+        for n in [1usize, 2, 3, 17, 64] {
+            for full_range in [false, true] {
+                let field: Vec<i32> = (0..n * n)
+                    .map(|_| if full_range { rng.next_u64() as i32 } else { rng.range_f32(200_000.0, 1_500_000.0) as i32 })
+                    .collect();
+                for rate in [0, 1, 8192, 16_384] {
+                    let expected: Vec<i32> = (0..n * n).map(|i| diffuse_cell(i, n, &field, rate)).collect();
+                    let mut out = vec![0i32; n * n];
+                    CpuSimdBackend::new(1).diffuse_field_i32(n, &field, rate, &mut out);
+                    assert_eq!(out, expected, "n={n} rate={rate} full_range={full_range}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn cpu_simd_and_wgpu_metal4_are_bit_identical_and_conserve_exact_sum() {

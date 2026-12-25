@@ -101,6 +101,7 @@ struct RunningView {
     sim: Arc<Simulation>,
     paused: bool,
     steps_per_frame: usize,
+    max_speed: bool,
     overlay: OverlayMode,
     layer: i8,
     show_dev_names: bool,
@@ -162,6 +163,7 @@ impl RunningView {
             sim: initial_frame.sim,
             paused: initial_frame.paused,
             steps_per_frame: 2,
+            max_speed: false,
             overlay: OverlayMode::Terrain,
             layer: 0,
             show_dev_names: false,
@@ -268,8 +270,12 @@ impl RunningView {
                     self.paused = true;
                     self.controller.send(ObserverCommand::RunDays(365.0));
                 }
-                if ui.add(egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed")).changed() {
+                let speed_slider = egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed");
+                if ui.add_enabled(!self.max_speed, speed_slider).changed() {
                     self.controller.send(ObserverCommand::SetSpeed(self.steps_per_frame));
+                }
+                if ui.checkbox(&mut self.max_speed, "Max").changed() {
+                    self.controller.send(ObserverCommand::SetMaxSpeed(self.max_speed));
                 }
                 ui.separator();
                 if ui.button("Save").clicked() {
