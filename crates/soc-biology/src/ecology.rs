@@ -82,6 +82,22 @@ impl PlantIndividual {
         k
     }
 
+    /// Remove `dt_days` of frost die-back from the harvest and the stem; returns `(material, kg)`
+    /// for each. Every loss leaves its own pool, because both can be the same material (timber).
+    fn take_frost_loss(&mut self, dt_days: f64) -> [(u16, f64); 2] {
+        let frac = (0.03 * dt_days).min(0.4);
+        let harvest_floor = self.max_yield_kg() * 0.18;
+        let mut harvest = (self.harvest_kg - harvest_floor).max(0.0) * frac;
+        let mut body = (self.body_kg - 0.02).max(0.0) * frac * 0.4;
+        for (pool, loss) in [(&mut self.harvest_kg, &mut harvest), (&mut self.body_kg, &mut body)] {
+            if *loss <= 1e-9 {
+                *loss = 0.0;
+            }
+            *pool -= *loss;
+        }
+        [(self.harvest_mat_id, harvest), (self.body_mat_id, body)]
+    }
+
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
         inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(self.body_mat_id), self.body_kg);
         inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(self.harvest_mat_id), self.harvest_kg);
@@ -645,18 +661,9 @@ impl EcologyState {
             let yield_cap = p.max_yield_kg();
             let struct_kg = p.structural_kg();
             if temp_k < p.genome.frost_tolerance_k() {
-                let frac = (0.03 * dt_days).min(0.4);
-                let harvest_floor = yield_cap * 0.18;
-                let frost_harvest = (p.harvest_kg - harvest_floor).max(0.0) * frac;
-                let frost_body = (p.body_kg - 0.02).max(0.0) * frac * 0.4;
-                for (mat, kg) in [(p.harvest_mat_id, frost_harvest), (p.body_mat_id, frost_body)] {
-                    if kg <= 1e-9 {
+                for (mat, kg) in p.take_frost_loss(dt_days) {
+                    if kg <= 0.0 {
                         continue;
-                    }
-                    if mat == p.harvest_mat_id {
-                        p.harvest_kg -= kg;
-                    } else {
-                        p.body_kg -= kg;
                     }
                     let d = patch.decompose(mat, kg, table);
                     slot_deltas[usize::from(mat)] -= d.input_kg - d.left_kg;
@@ -839,18 +846,9 @@ impl EcologyState {
             let yield_cap = p.max_yield_kg();
             let struct_kg = p.structural_kg();
             if temp_k < p.genome.frost_tolerance_k() {
-                let frac = (0.03 * dt_days).min(0.4);
-                let harvest_floor = yield_cap * 0.18;
-                let frost_harvest = (p.harvest_kg - harvest_floor).max(0.0) * frac;
-                let frost_body = (p.body_kg - 0.02).max(0.0) * frac * 0.4;
-                for (mat, kg) in [(p.harvest_mat_id, frost_harvest), (p.body_mat_id, frost_body)] {
-                    if kg <= 1e-9 {
+                for (mat, kg) in p.take_frost_loss(dt_days) {
+                    if kg <= 0.0 {
                         continue;
-                    }
-                    if mat == p.harvest_mat_id {
-                        p.harvest_kg -= kg;
-                    } else {
-                        p.body_kg -= kg;
                     }
                     let d = patch.decompose(mat, kg, table);
                     flux.reactions.push(vec![
@@ -1307,5 +1305,53 @@ mod tests {
         assert!((e1 - (e0 + ext)).abs() < 1e-9 * e0, "energy drift {}", e1 - (e0 + ext));
         assert!(eco.animals.iter().any(|a| !a.dead));
         assert!(eco.plants.iter().map(PlantIndividual::biomass_kg).sum::<f64>() > 0.0);
+    }
+
+    /// Timber trees have the same material in stem and harvest. Frost must still take each loss from
+    /// its own pool: charging both to the harvest drove it below zero until it cancelled the stem,
+    /// and removing the "empty" plant then created the stem's mass from nothing.
+    #[test]
+    fn long_frost_conserves_mass_when_stem_and_harvest_share_a_material() {
+        let table = MaterialTable::builtin().unwrap();
+        for into_ledger in [true, false] {
+            let mut rng = SplitMix64::new(77);
+            let mut region = FineRegion::generate(16, 16.0, ClimatePreset::HarshWinter, 1.0, &mut rng);
+            for p in &mut region.patches {
+                p.heat_j = p.heat_capacity_j_k() * 230.0;
+                p.sync();
+            }
+            let mut eco = EcologyState::generate(&region, 1.0, 1.0, &mut rng);
+            eco.animals.clear();
+            eco.plants.retain(|p| p.body_mat_id == p.harvest_mat_id && p.body_kg > 1.0);
+            assert!(!eco.plants.is_empty());
+            eco.plants[0].harvest_kg = 0.0;
+            eco.reindex(&region);
+            let start = eco.plants.clone();
+            let mut inv = Inventory::new();
+            region.add_to_inventory(&mut inv);
+            eco.add_to_inventory(&mut inv);
+            let mut ledger = MassLedger::from_start(&inv);
+            let (mut prng, mut arng) = (SplitMix64::new(88), SplitMix64::new(99));
+            for day in 0..120 {
+                if into_ledger {
+                    eco.step_ecology_into_ledger(&mut region, 86_400.0, &mut prng, &mut arng, table, &mut ledger);
+                } else {
+                    let flux = eco.step_ecology(&mut region, 86_400.0, &mut prng, &mut arng, table);
+                    for mut r in flux.reactions {
+                        chem::book_reaction(&mut ledger, &mut r);
+                    }
+                    for (id, kg) in flux.boundary {
+                        ledger.boundary_elements(&soc_matter::archetype_elem_fracs(id), kg);
+                    }
+                }
+                assert!(eco.plants.iter().all(|p| p.harvest_kg >= 0.0 && p.body_kg >= 0.0), "negative plant mass on day {day}");
+            }
+            let mut now = Inventory::new();
+            region.add_to_inventory(&mut now);
+            eco.add_to_inventory(&mut now);
+            assert!(ledger.check(&now, 1e-4).is_none(), "{:?}", ledger.check(&now, 1e-4));
+            assert_eq!(eco.plants.len(), start.len());
+            assert!(eco.plants.iter().zip(&start).all(|(a, b)| a.body_kg < b.body_kg), "frost kills back the stem itself");
+        }
     }
 }
