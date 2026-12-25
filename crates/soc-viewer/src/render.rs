@@ -501,6 +501,9 @@ fn sample_elev_bilinear(sim: &Simulation, fx: f32, fy: f32) -> f32 {
     ex0 + (ex1 - ex0) * ty
 }
 
+/// Color of viewport pixels that fall outside the simulated region.
+const OFF_WORLD_RGB: [u8; 3] = [18, 22, 28];
+
 fn render_terrain_pass(
     img: &mut image::RgbImage,
     sim: &Simulation,
@@ -509,6 +512,8 @@ fn render_terrain_pass(
     layer: i8,
     tier: ZoomTier,
 ) {
+    use rayon::prelude::*;
+
     let w = img.width();
     let h = img.height();
     let n = sim.region.size;
@@ -547,19 +552,20 @@ fn render_terrain_pass(
     }
 
     let contour_step_m = 10.0f32;
-    for py in 0..h {
+    // Every pixel depends only on `sim` and its own coordinates, so rows shade in parallel and the
+    // image is byte-identical for any thread count.
+    img.par_chunks_exact_mut(w as usize * 3).zip(0..h).for_each(|(row, py)| {
+        let pixels = row.as_chunks_mut::<3>().0;
         let fy = (center_gy + (f64::from(py) - half_h) * f64::from(inv_px_per_patch)) as f32;
         if fy < 0.0 || fy >= n_f {
-            for px in 0..w {
-                img.put_pixel(px, py, image::Rgb([18, 22, 28]));
-            }
-            continue;
+            pixels.fill(OFF_WORLD_RGB);
+            return;
         }
         let gy = (fy.floor() as u16).min(n - 1);
-        for px in 0..w {
+        for (px, out) in (0..w).zip(pixels) {
             let fx = (center_gx + (f64::from(px) - half_w) * f64::from(inv_px_per_patch)) as f32;
             if fx < 0.0 || fx >= n_f {
-                img.put_pixel(px, py, image::Rgb([18, 22, 28]));
+                *out = OFF_WORLD_RGB;
                 continue;
             }
             let gx = (fx.floor() as u16).min(n - 1);
@@ -669,9 +675,9 @@ fn render_terrain_pass(
                 rgb = lerp_rgb(rgb, [18, 26, 46], night * 0.42);
             }
 
-            img.put_pixel(px, py, image::Rgb(rgb));
+            *out = rgb;
         }
-    }
+    });
 }
 
 // =================================================================================================
@@ -1749,6 +1755,22 @@ mod tests {
             let a = render_viewport_rgb(&sim, cam, OverlayMode::Terrain, 0, 256, 256, RenderHighlights::default());
             let b = render_viewport_rgb(&sim, cam, OverlayMode::Terrain, 0, 256, 256, RenderHighlights::default());
             assert_eq!(a.as_raw(), b.as_raw(), "{expected_tier:?} must be bit-deterministic");
+        }
+    }
+
+    /// Terrain rows shade in parallel, so a frame must not depend on how many threads draw it.
+    #[test]
+    fn frames_are_byte_identical_for_any_thread_count() {
+        let sim = fixture_sim();
+        let frame = |threads: usize, px_per_patch: f32| {
+            let mut cam = Camera2D::centered_on_world(&sim, px_per_patch);
+            // Push part of the view past the edge of the region to cover off-world pixels too.
+            cam.center_x_m *= 0.25;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| render_viewport_rgb(&sim, cam, OverlayMode::Terrain, 0, 321, 203, RenderHighlights::default()))
+        };
+        for px_per_patch in [8.0, 32.0, 96.0] {
+            assert_eq!(frame(1, px_per_patch).as_raw(), frame(7, px_per_patch).as_raw(), "{px_per_patch} px/patch");
         }
     }
 

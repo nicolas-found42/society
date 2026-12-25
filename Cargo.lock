@@ -3090,6 +3090,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "rayon",
  "serde_json",
  "soc-biology",
  "soc-core",
