@@ -2,6 +2,7 @@
 
 Canonical vocabulary used across the engine, viewer, CLI, and documentation. Every term below has one exact sense.
 
+- **AirSample**: A cube of air 14 to 35 nm wide with one simulated molecule of nitrogen, oxygen, carbon dioxide or water for each real one. Molecules fly, collide in pairs and bounce off skin.
 - **AssemblyInstance**: One or more `PhysicalPart`s joined by `PhysicalJoint`s. Every tool, vessel, shelter, kiln, machine, and circuit is an `AssemblyInstance`.
 - **BehaviorCache**: A solver-internal input-to-output memoization attached to a stable `AssemblyInstance` and invalidated immediately on physical disturbance.
 - **CadenceTier**: A state-driven simulation step interval (`Fast`, `Thinking`, `Body`, `Macro`). Chosen strictly from world state, never from the wall clock.
@@ -18,6 +19,7 @@ Canonical vocabulary used across the engine, viewer, CLI, and documentation. Eve
 - **ObserverCommand**: A command sent from the `society-viewer` UI thread to `SimController` (`SetPaused`, `SetSpeed`, `StepOnce`, `RunDays`, `Save`, `Load`, `ForkCuriosity`, `SetAutoPause`, `Shutdown`, plus sandbox-only testbench commands rejected in `CanonicalObserver` mode).
 - **ObsVec**: A masked sensory observation vector exposing only noisy physical channels (never material IDs or developer names).
 - **PhysicalPart**: A single composable 3D solid/cavity body with 24-element `MatterSample`, geometry, mass, temperature, moisture, `MicrobePopulation`, and electromagnetic/rotational port state.
+- **StillAir**: How well unmoving air passes on heat, carbon dioxide and water, read off the molecules of `AirSample`s. Sets the warmth that flows between people who touch.
 - **SurfaceMarkGrid**: A compact `16×16` physical micro-groove (`grooves_i8`) and mineral/charcoal pigment (`pigment_u8`) surface array on an `AssemblyInstance` created by `AlterSurface` strokes and weathered by rain/abrasion (zero serialized brain structs).
 - **PlanetPhysicsConfig**: Planetary and atmospheric parameters inside `ScenarioConfig` (gravity, day length, year length, axial tilt, solar constant, surface pressure, O₂/CO₂ mass fractions, tectonic activity, mineral richness).
 - **RunMode**: Explicit distinction between `CanonicalObserver` (strictly zero-intervention) and `PhysicsSandbox` (watermarked non-canonical testbench persisted in `SaveHeader` and telemetry).

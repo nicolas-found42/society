@@ -450,6 +450,7 @@ Cache objects come with no knowledge of their use. A villager handed a blade sti
 | Tool | Target | What it shows |
 | :-- | :-- | :-- |
 | **Person inspector** | One person | Body state, drives, current plan, learned rules, known words, kin, remembered individuals, recent decisions |
+| **Air inspector** | The skin of one person | Single molecules of the air there, up to the skin of whoever touches them, and the warmth that flows between the two |
 | **Object inspector** | One object or structure | Parts, material mix, shape, condition, joints, who made it and from what |
 | **Patch inspector** | One patch of world | Air values, temperature, humidity, soil, water, what is stored or growing there |
 | **Cause tracer** | Any event, object, or death | The chain of causes behind it, walked backward |

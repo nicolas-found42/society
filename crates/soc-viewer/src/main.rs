@@ -1,3 +1,4 @@
+mod air_view;
 mod controller;
 mod fauna_gen;
 mod flora_sprites;
@@ -55,7 +56,7 @@ struct Args {
     /// Launch the live GUI window, capture an exact framebuffer screenshot after rendering, save to PNG, and close.
     #[arg(long)]
     screenshot_and_exit: Option<PathBuf>,
-    /// Initial inspector tab when launching directly into a running simulation: how_far, person, object, patch, causes.
+    /// Initial inspector tab when launching directly into a running simulation: how_far, person, air, object, patch, causes.
     #[arg(long)]
     tab: Option<String>,
     /// Initial semantic zoom tier (`1` Regional, `2` Settlement Cutaway, `3` Close-Up Articulated).
@@ -80,6 +81,7 @@ struct Args {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     Person,
+    Air,
     Object,
     Patch,
     CauseTracer,
@@ -120,6 +122,7 @@ struct RunningView {
     tab: InspectorTab,
     camera: Camera2D,
     viewport_tex: Option<egui::TextureHandle>,
+    air_view: air_view::AirView,
     last_render_key: Option<RenderKey>,
     save_path_input: String,
     fork_curiosity_scale: f32,
@@ -182,6 +185,7 @@ impl RunningView {
             tab: InspectorTab::HowFarReport,
             camera,
             viewport_tex: None,
+            air_view: air_view::AirView::default(),
             last_render_key: None,
             save_path_input: "save_checkpoint.bin".into(),
             fork_curiosity_scale: 1.25,
@@ -332,6 +336,7 @@ impl RunningView {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, InspectorTab::HowFarReport, "How Far");
                 ui.selectable_value(&mut self.tab, InspectorTab::Person, "Person");
+                ui.selectable_value(&mut self.tab, InspectorTab::Air, "Air");
                 ui.selectable_value(&mut self.tab, InspectorTab::Object, "Object");
                 ui.selectable_value(&mut self.tab, InspectorTab::Patch, "Patch");
                 ui.selectable_value(&mut self.tab, InspectorTab::CauseTracer, "Causes");
@@ -381,6 +386,7 @@ impl RunningView {
                         ui.label("Click any human on the 2D map to inspect their 8-compartment anatomy and CPC mind.");
                     }
                 }
+                InspectorTab::Air => self.air_view.show(ui, &self.sim, self.selected_agent),
                 InspectorTab::Object => {
                     ui.heading("Object Exploded Blueprint");
                     if let Some(oid) = self.selected_assembly
@@ -925,6 +931,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let init_tab = args.tab.as_deref().and_then(|s| match s.to_ascii_lowercase().as_str() {
         "person" => Some(InspectorTab::Person),
+        "air" => Some(InspectorTab::Air),
         "object" => Some(InspectorTab::Object),
         "patch" => Some(InspectorTab::Patch),
         "causes" | "cause_tracer" => Some(InspectorTab::CauseTracer),

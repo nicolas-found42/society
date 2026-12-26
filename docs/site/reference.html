@@ -59,6 +59,7 @@
         <li><a href="#ref-canonical-hasher">CanonicalHasher</a></li>
         <li><a href="#ref-material-table">MaterialTable &amp; MaterialMix</a></li>
         <li><a href="#ref-battery-voltage">Rx Rules (Battery/Refining/Diode)</a></li>
+        <li><a href="#ref-still-air">AirSample &amp; StillAir</a></li>
         <li><a href="#ref-assembly-instance">PhysicalPart &amp; AssemblyInstance</a></li>
         <li><a href="#ref-evaluate-cut">Tool &amp; Enclosure Math</a></li>
         <li><a href="#ref-behavior-cache">BehaviorCache &amp; SurfaceMarkGrid</a></li>
@@ -143,7 +144,7 @@
           <h3>society-cli physics-lab</h3>
           <a class="ref-concept-link" href="learn.html#learn-objects">Concept: Objects, Tools &amp; Caches</a>
         </div>
-        <p>Deterministic Primitive Physics Lab verifying physical, chemical, thermal, hydraulic, biological, and electromagnetic mechanisms (flaking, cutting monotonicity, combustion, pyrolysis, sintering/boiling sterilization, carbothermic smelting, enclosure sheltering, galvanic cells, p-n junctions, CPU vs. <code>wgpu</code> parity, and exact <code>i128</code> ledgers) without domain verbs.</p>
+        <p>Deterministic Primitive Physics Lab verifying physical, chemical, thermal, hydraulic, biological, and electromagnetic mechanisms (flaking, cutting monotonicity, combustion, pyrolysis, sintering/boiling sterilization, carbothermic smelting, enclosure sheltering, galvanic cells, p-n junctions, CPU vs. <code>wgpu</code> parity, exact <code>i128</code> ledgers, and air simulated molecule by molecule against laboratory measurements) without domain verbs.</p>
       </article>
 
       <article class="ref-entry" id="ref-cli-fuzz-tools">
@@ -202,6 +203,7 @@
             <tr><td><code>--render-setup-preview &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Render the World Setup 2D procedural preview map with band pins to PNG and exit.</td></tr>
             <tr><td><code>--render-offscreen &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Render a PNG offscreen and exit without opening a window.</td></tr>
             <tr><td><code>--offscreen-days &lt;F64&gt;</code></td><td>f64</td><td><code>10.0</code></td><td>Simulated days to advance before offscreen capture.</td></tr>
+            <tr><td><code>--tab &lt;NAME&gt;</code></td><td>String</td><td><code>how_far</code></td><td>Inspector tab to open first: <code>how_far</code>, <code>person</code>, <code>air</code>, <code>object</code>, <code>patch</code>, <code>causes</code>.</td></tr>
             <tr><td><code>--overlay &lt;NAME&gt;</code></td><td>String</td><td><code>terrain</code></td><td>Overlay mode: <code>terrain</code>, <code>temperature</code>, <code>moisture</code>, <code>smoke</code>, <code>light</code>, <code>fertility</code>, <code>condition</code>, <code>sickness</code>, <code>knowledge</code>.</td></tr>
             <tr><td><code>--layer &lt;I8&gt;</code></td><td>i8</td><td><code>0</code></td><td>Vertical slice from <code>-2</code> (deep ore) to <code>+2</code> (canopy/roof).</td></tr>
           </tbody>
@@ -285,6 +287,14 @@ pub enum CadenceTier { Fast, Thinking, Body, Macro }</code></pre>
           <a class="ref-concept-link" href="learn.html#learn-materials">Concept: 200-Material Basis &amp; Rx</a>
         </div>
         <p id="ref-diode-junction">First-principles functions operating strictly on <code>MaterialProps</code>: open-circuit galvanic voltage in conducting fluids, temperature-activated opposite-Rx reaction rate, and opposite-Rx semiconductor junction detection (<code>0.5 &lt;= Eg &lt;= 3.6 eV</code>).</p>
+      </article>
+
+      <article class="ref-entry" id="ref-still-air">
+        <div class="ref-entry-header">
+          <h3>AirSample &amp; StillAir (soc-matter)</h3>
+          <a class="ref-concept-link" href="learn.html#learn-simulation">Concept: 7-Stage Tick &amp; Invariants</a>
+        </div>
+        <p><code>AirSample</code> follows a few hundred molecules of nitrogen, oxygen, carbon dioxide and water, one for each real molecule, as they fly, collide and bounce between two skins. <code>StillAir::get()</code> runs two samples once and reads off how well air conducts heat and spreads gases. <code>touch::share_warmth</code> (soc-sim) uses the result for the warmth that flows between people who touch.</p>
       </article>
 
       <article class="ref-entry" id="ref-assembly-instance">

@@ -183,7 +183,7 @@
         <tbody>
           <tr><td>1</td><td>Sky &amp; outside inputs</td><td>Compute sun elevation, irradiance, moon phase, and tides.</td></tr>
           <tr><td>2</td><td>Environment</td><td>Step atmosphere, weather, fires, water flow, and object condition/decay.</td></tr>
-          <tr><td>3</td><td>Bodies &amp; senses</td><td>Update human energy, water, thermoregulation, illness/immunity, pregnancy, and drives.</td></tr>
+          <tr><td>3</td><td>Bodies &amp; senses</td><td>Update human energy, water, thermoregulation, <a href="reference.html#ref-still-air">warmth shared by touch</a>, illness/immunity, pregnancy, and drives.</td></tr>
           <tr><td>4</td><td>Minds (parallel)</td><td>Run event-driven thinking into per-index buffers via Rayon; writes intentions only. Stages 3–5 repeat in action slots of at most 600 s, so a person decides again whenever an action ends and sheds work heat between actions.</td></tr>
           <tr><td>5</td><td>Resolve &amp; act</td><td>Dispatch all 21 physical operators plus survival/social actions in ascending <code>AgentId</code> order across 6 domain modules (<code>mechanical</code>, <code>thermal</code>, <code>chemical</code>, <code>electromagnetic</code>, <code>survival</code>, <code>social</code>).</td></tr>
           <tr><td>6</td><td>Life &amp; structures</td><td>Step macro ecology, <a href="reference.html#ref-summarized-settlement"><code>SummarizedSettlement</code></a>s, births, deaths, enclosure refreshes, and cache invalidation.</td></tr>
@@ -197,7 +197,7 @@
         The simulation engine crates (<code>soc-core</code> through <code>soc-sim</code>) compile with zero rendering, windowing, or UI dependencies. In <code>soc-viewer</code>, <a href="reference.html#ref-sim-controller"><code>SimController</code></a> owns the mutable <a href="reference.html#ref-simulation"><code>Simulation</code></a> exclusively on a background thread and publishes immutable <code>Arc&lt;Simulation&gt;</code> <a href="reference.html#ref-snapshot-frame"><code>SnapshotFrame</code></a>s to the UI thread.
       </p>
       <p>
-        The UI thread sends only read-only <a href="reference.html#ref-observer-command"><code>ObserverCommand</code></a>s (pause, step, jump, speed, save, load, fork, auto-pause) and inspects state through 9 data overlays, 5 vertical layers, and 5 inspection tools (Person, Object, Patch, Cause Tracer, and the "How far did they get" report). Developer material names stay behind an explicit toggle and never enter villager minds.
+        The UI thread sends only read-only <a href="reference.html#ref-observer-command"><code>ObserverCommand</code></a>s (pause, step, jump, speed, save, load, fork, auto-pause) and inspects state through 9 data overlays, 5 vertical layers, and 6 inspection tools (Person, Air, Object, Patch, Cause Tracer, and the "How far did they get" report). Developer material names stay behind an explicit toggle and never enter villager minds.
       </p>
       <figure class="shot-grid">
         <div class="shot-card">
