@@ -15,6 +15,7 @@ clap.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true
+rayon.workspace = true
 serde_json.workspace = true
 soc-core = { path = "../soc-core" }
 soc-matter = { path = "../soc-matter" }

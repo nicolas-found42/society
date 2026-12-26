@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use soc_core::observability::{EventLevel, OpContext, events, record_event, record_state_transition};
 use soc_core::{AssemblyId, SandboxKitItem, WorldPos};
 use soc_sim::{SaveFile, Simulation};
@@ -14,6 +14,8 @@ use soc_sim::{SaveFile, Simulation};
 pub enum ObserverCommand {
     SetPaused(bool),
     SetSpeed(usize),
+    /// Step as fast as the engine allows, ignoring `SetSpeed` until turned off.
+    SetMaxSpeed(bool),
     StepOnce,
     RunDays(f64),
     Save(PathBuf),
@@ -121,6 +123,7 @@ impl Drop for SimController {
 fn command_name(cmd: &ObserverCommand) -> &'static str {
     match cmd {
         ObserverCommand::SetPaused(_) => "set_paused",
+        ObserverCommand::SetMaxSpeed(_) => "set_max_speed",
         ObserverCommand::SetSpeed(_) => "set_speed",
         ObserverCommand::StepOnce => "step_once",
         ObserverCommand::RunDays(_) => "run_days",
@@ -134,6 +137,12 @@ fn command_name(cmd: &ObserverCommand) -> &'static str {
     }
 }
 
+/// Time between step batches at a fixed playback speed, and the longest uninterrupted stretch of
+/// stepping at maximum speed (so commands stay responsive).
+const BATCH_PERIOD: Duration = Duration::from_millis(8);
+/// Minimum time between world snapshots while playing (~60 Hz).
+const PUBLISH_PERIOD: Duration = Duration::from_millis(16);
+
 fn run_worker(
     mut sim: Simulation,
     cmd_rx: Receiver<ObserverCommand>,
@@ -143,6 +152,9 @@ fn run_worker(
     sim.set_op_context(worker_ctx.clone());
     let mut paused = true;
     let mut steps_per_batch: usize = 2;
+    let mut max_speed = false;
+    let mut next_batch = Instant::now();
+    let mut last_publish = Instant::now();
     let mut auto_pause_firsts = true;
     let mut auto_pause_stall = true;
     let mut auto_pause_extinction = true;
@@ -175,7 +187,12 @@ fn run_worker(
                 Err(_) => break,
             }
         } else {
-            match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+            let wait = if max_speed {
+                Duration::ZERO
+            } else {
+                next_batch.saturating_duration_since(Instant::now())
+            };
+            match cmd_rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -201,6 +218,9 @@ fn run_worker(
                 ObserverCommand::SetSpeed(s) => {
                     steps_per_batch = s.clamp(1, 60);
                 }
+                ObserverCommand::SetMaxSpeed(on) => {
+                    max_speed = on;
+                }
                 ObserverCommand::SetAutoPause {
                     firsts,
                     stall,
@@ -215,6 +235,7 @@ fn run_worker(
                     advance_steps(
                         &mut sim,
                         1,
+                        None,
                         &mut paused,
                         &mut status_msg,
                         &mut last_first_count,
@@ -334,9 +355,19 @@ fn run_worker(
         }
 
         if !paused {
+            let now = Instant::now();
+            let (steps, deadline) = if max_speed {
+                (usize::MAX, Some(now + BATCH_PERIOD))
+            } else {
+                // Schedule from the previous due time so step cost does not slow playback; if the
+                // engine cannot keep up, drop the backlog instead of trying to catch up.
+                next_batch = (next_batch + BATCH_PERIOD).max(now);
+                (steps_per_batch, None)
+            };
             advance_steps(
                 &mut sim,
-                steps_per_batch,
+                steps,
+                deadline,
                 &mut paused,
                 &mut status_msg,
                 &mut last_first_count,
@@ -345,7 +376,11 @@ fn run_worker(
                 auto_pause_extinction,
                 &worker_ctx,
             );
-            publish(&sim, paused, &status_msg);
+            // A snapshot clones the whole world, so publish at display rate, plus on every auto-pause.
+            if paused || last_publish.elapsed() >= PUBLISH_PERIOD {
+                last_publish = Instant::now();
+                publish(&sim, paused, &status_msg);
+            }
         }
     }
 }
@@ -354,6 +389,7 @@ fn run_worker(
 fn advance_steps(
     sim: &mut Simulation,
     n: usize,
+    deadline: Option<Instant>,
     paused: &mut bool,
     status_msg: &mut String,
     last_first_count: &mut u64,
@@ -362,9 +398,8 @@ fn advance_steps(
     auto_pause_extinction: bool,
     worker_ctx: &OpContext,
 ) {
-    for _ in 0..n {
-        let res = sim.step();
-        if let Some(v) = res.violation {
+    sim.step_batch(n, |sim, res| {
+        if let Some(v) = &res.violation {
             *paused = true;
             *status_msg = format!("Paused: invariant violation {v}");
             record_state_transition(
@@ -375,7 +410,7 @@ fn advance_steps(
                 "invariant_violation",
                 json!({ "tick": v.tick, "kind": format!("{:?}", v.kind), "error": v.to_string() }),
             );
-            break;
+            return false;
         }
         if auto_pause_extinction && sim.living_count() == 0 {
             *paused = true;
@@ -388,7 +423,7 @@ fn advance_steps(
                 "auto_pause_extinction",
                 json!({ "tick": sim.time.tick }),
             );
-            break;
+            return false;
         }
         if auto_pause_stall && sim.stall_detector.stalled {
             *paused = true;
@@ -404,7 +439,7 @@ fn advance_steps(
                 "auto_pause_stall",
                 json!({ "tick": sim.time.tick, "diagnosis": format!("{:?}", sim.stall_detector.diagnosis) }),
             );
-            break;
+            return false;
         }
         let firsts = sim.next_causal_event_id;
         if auto_pause_firsts && firsts > *last_first_count {
@@ -421,9 +456,10 @@ fn advance_steps(
                     json!({ "tick": ev.tick, "summary": ev.summary }),
                 );
             }
-            break;
+            return false;
         }
-    }
+        deadline.is_none_or(|d| Instant::now() < d)
+    });
 }
 
 #[cfg(test)]
@@ -467,5 +503,36 @@ mod tests {
         }
         let frame2 = forked.expect("received forked snapshot");
         assert!((frame2.sim.config.constants.curiosity_w_max - base_w * 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn max_speed_plays_until_paused_and_matches_headless_state() {
+        let cfg = ScenarioConfig {
+            seed: soc_core::SeedSpec::Fixed(9),
+            fine_grid_size: 16,
+            ..Default::default()
+        };
+        let mut headless = Simulation::new(cfg).unwrap();
+        let (ctrl, _) = SimController::spawn(headless.clone());
+        ctrl.send(ObserverCommand::SetAutoPause { firsts: false, stall: false, extinction: false });
+        ctrl.send(ObserverCommand::SetMaxSpeed(true));
+        ctrl.send(ObserverCommand::SetPaused(false));
+        thread::sleep(Duration::from_millis(100));
+        ctrl.send(ObserverCommand::SetPaused(true));
+
+        let mut paused_frame = None;
+        for _ in 0..400 {
+            if let Some(f) = ctrl.poll_latest().filter(|f| f.paused) {
+                paused_frame = Some(f);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let frame = paused_frame.expect("pause must interrupt maximum-speed playback");
+        assert!(frame.sim.time.tick > 0);
+        for _ in 0..frame.sim.time.tick {
+            headless.step();
+        }
+        assert_eq!(headless.state_hash(), frame.sim.state_hash());
     }
 }

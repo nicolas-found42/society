@@ -124,6 +124,36 @@ pub struct EnvFlux {
     pub meteorite_iron_kg: f64,
 }
 
+/// Boundary fluxes of a single patch. Precipitation and vapor stay separate so that adding them to
+/// the regional total performs the same sequence of floating-point additions for any thread count.
+#[derive(Debug, Clone, Copy, Default)]
+struct PatchFlux {
+    solar_in_j: f64,
+    radiation_out_j: f64,
+    precip_kg: f64,
+    precip_energy_j: f64,
+    vapor_kg: f64,
+    vapor_energy_j: f64,
+    o2_kg: f64,
+    co2_kg: f64,
+    soot_kg: f64,
+}
+
+impl PatchFlux {
+    #[inline]
+    fn add_to(&self, flux: &mut EnvFlux) {
+        flux.solar_in_j += self.solar_in_j;
+        flux.radiation_out_j += self.radiation_out_j;
+        flux.water_kg += self.precip_kg;
+        flux.boundary_energy_j += self.precip_energy_j;
+        flux.water_kg += self.vapor_kg;
+        flux.boundary_energy_j += self.vapor_energy_j;
+        flux.o2_kg += self.o2_kg;
+        flux.co2_kg += self.co2_kg;
+        flux.soot_kg += self.soot_kg;
+    }
+}
+
 impl EnvFlux {
     pub fn mass_terms(&self) -> [(u16, f64); 5] {
         [
@@ -593,147 +623,148 @@ impl FineRegion {
         let tide_m = sky.tide_level_m;
 
         // 2. Per-patch radiative balance, frontal rain/snow, soil infiltration, evaporation, & gas boundary exchange.
-        let step_chunk = |chunk: &mut [WorldPatch]| -> EnvFlux {
-            let mut cf = EnvFlux::default();
-            for p in chunk {
-                p.sunlight_w_m2 = sun_w_m2;
-                p.night_light_0_1 = night_l;
-                p.tide_level_m = tide_m;
-                p.forced_airflow_m_s = 0.0;
-                p.air.rain_mm_hr = 0.0;
-                p.air.snow_mm_hr = 0.0;
-                let area = p.area_m2;
+        let step_patch = |p: &mut WorldPatch| -> PatchFlux {
+            let mut cf = PatchFlux::default();
+            p.sunlight_w_m2 = sun_w_m2;
+            p.night_light_0_1 = night_l;
+            p.tide_level_m = tide_m;
+            p.forced_airflow_m_s = 0.0;
+            p.air.rain_mm_hr = 0.0;
+            p.air.snow_mm_hr = 0.0;
+            let area = p.area_m2;
 
-                // 2a. Sunlight in & longwave radiation out.
-                let c = p.heat_capacity_j_k();
-                let t = p.heat_j / c;
-                let t_sky = seasonal_target_k - f64::from(p.ground.elevation_m) * 0.0065;
-                let t_eq = t_sky + (solar_abs - solar_mean) / SKY_COUPLING_W_M2_K;
-                let decay = fast_exp_neg(SKY_COUPLING_W_M2_K * area * dt_s / c);
-                let t_new = (t_eq + (t - t_eq) * decay).max(3.0);
-                let dq = (t_new - t) * c;
-                let solar_in = solar_abs * area * dt_s;
-                cf.solar_in_j += solar_in;
-                cf.radiation_out_j += solar_in - dq;
-                p.heat_j += dq;
+            // 2a. Sunlight in & longwave radiation out.
+            let c = p.heat_capacity_j_k();
+            let t = p.heat_j / c;
+            let t_sky = seasonal_target_k - f64::from(p.ground.elevation_m) * 0.0065;
+            let t_eq = t_sky + (solar_abs - solar_mean) / SKY_COUPLING_W_M2_K;
+            let decay = fast_exp_neg(SKY_COUPLING_W_M2_K * area * dt_s / c);
+            let t_new = (t_eq + (t - t_eq) * decay).max(3.0);
+            let dq = (t_new - t) * c;
+            let solar_in = solar_abs * area * dt_s;
+            cf.solar_in_j = solar_in;
+            cf.radiation_out_j = solar_in - dq;
+            p.heat_j += dq;
 
-                // 2b. Frontal precipitation arrives as liquid rain (or frozen snowpack <= 273.15 K with exact L_f!).
-                let shield = f64::from(p.enclosure_rain_shield);
-                let cap = area * SOIL_WATER_CAPACITY_KG_M2;
-                let precip_kg = frontal_mm_hr * area * dt_s / 3600.0;
-                let frozen = p.temp_k() <= 273.15;
-                if precip_kg > 0.0 {
-                    let q_sens = p.water_heat_j(precip_kg);
-                    cf.water_kg += precip_kg;
-                    p.heat_j += q_sens;
-                    if frozen {
-                        p.ground.snowpack_kg += precip_kg;
-                        // Snow carries `-m * L_f` latent fusion energy relative to liquid water!
-                        cf.boundary_energy_j += q_sens - precip_kg * latent_f;
-                        p.air.snow_mm_hr = frontal_mm_hr as f32;
-                    } else {
-                        cf.boundary_energy_j += q_sens;
-                        let soak = (precip_kg * (1.0 - shield)).min((cap - p.ground.soil_water_kg).max(0.0));
-                        p.ground.soil_water_kg += soak;
-                        p.ground.standing_water_kg += precip_kg - soak;
-                        p.air.rain_mm_hr = frontal_mm_hr as f32;
-                    }
-                }
-
-                // 2c. Soil infiltration / saturation overflow.
-                if p.ground.soil_water_kg > cap {
-                    let over = p.ground.soil_water_kg - cap;
-                    p.ground.soil_water_kg -= over;
-                    p.ground.standing_water_kg += over;
-                } else if p.ground.standing_water_kg > 0.0 {
-                    let soak = ((cap - p.ground.soil_water_kg) * infil_exp).min(p.ground.standing_water_kg);
-                    p.ground.standing_water_kg -= soak;
-                    p.ground.soil_water_kg += soak;
-                }
-
-                // 2d. Surface evaporation / vapor condensation (conserving latent heat L_v!).
-                let t_now = p.temp_k();
-                let sat = p.air.saturation_vapor_kg(t_now);
-                if p.air.water_vapor_kg > sat {
-                    let cond = p.air.water_vapor_kg - sat;
-                    p.air.water_vapor_kg -= cond;
-                    let dew_soak = cond.min((cap - p.ground.soil_water_kg).max(0.0));
-                    p.ground.soil_water_kg += dew_soak;
-                    p.ground.standing_water_kg += cond - dew_soak;
-                    p.heat_j += cond * latent_v;
+            // 2b. Frontal precipitation arrives as liquid rain (or frozen snowpack <= 273.15 K with exact L_f!).
+            let shield = f64::from(p.enclosure_rain_shield);
+            let cap = area * SOIL_WATER_CAPACITY_KG_M2;
+            let precip_kg = frontal_mm_hr * area * dt_s / 3600.0;
+            let frozen = p.temp_k() <= 273.15;
+            if precip_kg > 0.0 {
+                let q_sens = p.water_heat_j(precip_kg);
+                cf.precip_kg = precip_kg;
+                p.heat_j += q_sens;
+                if frozen {
+                    p.ground.snowpack_kg += precip_kg;
+                    // Snow carries `-m * L_f` latent fusion energy relative to liquid water!
+                    cf.precip_energy_j = q_sens - precip_kg * latent_f;
+                    p.air.snow_mm_hr = frontal_mm_hr as f32;
                 } else {
-                    // Solar + wind + drought/heat-wave driven evapotranspiration from surface & soil into air column
-                    // (conserving exact H2O mass and latent heat L_v!).
-                    let wind_evap_boost = (1.0 + 0.35 * f64::from(p.air.wind_speed_m_s())) * anomaly_evap_mult;
-                    let pot = (sat - p.air.water_vapor_kg) * (infil_exp * wind_evap_boost).min(0.95);
-                    let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.25 * p.ground.soil_water_kg;
-                    let evap = pot.min(avail).min(0.05 * p.heat_j / latent_v).max(0.0);
-                    let from_standing = evap.min(p.ground.standing_water_kg);
-                    let from_flowing = (evap - from_standing).min(p.ground.flowing_water_kg);
-                    let from_soil = (evap - from_standing - from_flowing).min(p.ground.soil_water_kg);
-                    p.ground.standing_water_kg -= from_standing;
-                    p.ground.flowing_water_kg -= from_flowing;
-                    p.ground.soil_water_kg -= from_soil;
-                    let e = from_standing + from_flowing + from_soil;
-                    p.air.water_vapor_kg += e;
-                    p.heat_j -= e * latent_v;
+                    cf.precip_energy_j = q_sens;
+                    let soak = (precip_kg * (1.0 - shield)).min((cap - p.ground.soil_water_kg).max(0.0));
+                    p.ground.soil_water_kg += soak;
+                    p.ground.standing_water_kg += precip_kg - soak;
+                    p.air.rain_mm_hr = frontal_mm_hr as f32;
                 }
-
-                // 2e. Open-atmosphere lateral gas & vapor boundary relaxation.
-                let wind = f64::from(p.air.wind_speed_m_s());
-                let enclosed = f64::from(p.enclosure_insulation_r.min(2.0)) * 0.5 + shield * 0.5;
-                let tau_g = 1800.0 / (0.5 + wind) * (1.0 + 4.0 * enclosed);
-                let mix = 1.0 - fast_exp_neg(dt_s / tau_g);
-                let air_kg = area * AIR_COLUMN_KG_M2 * pressure_scale;
-                let d_o2 = (air_kg * o2_frac - p.air.o2_kg) * mix;
-                let d_co2 = (air_kg * co2_frac - p.air.co2_kg) * mix;
-                let d_soot = -p.air.smoke_kg * mix;
-                p.air.o2_kg += d_o2;
-                p.air.co2_kg += d_co2;
-                p.air.smoke_kg += d_soot;
-                cf.o2_kg += d_o2;
-                cf.co2_kg += d_co2;
-                cf.soot_kg += d_soot;
-
-                let t_now = p.temp_k();
-                // Incoming open-atmosphere air is bounded below local saturation (<= 92% RH at t_now)
-                // so lateral boundary relaxation never acts as an infinite nighttime dew pump!
-                let sat_local = p.air.saturation_vapor_kg(t_now);
-                let vapor_target = (f64::from(base_hum) * anomaly_hum_mult * p.air.saturation_vapor_kg(t_now.min(t_sky)))
-                    .min(sat_local * 0.92);
-                let tau_v = 43_200.0 / (1.0 + wind * 0.5);
-                let d_vap = ((vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v)))
-                    .max(-p.air.water_vapor_kg);
-                let q_vap = d_vap * lw * t_now;
-                p.air.water_vapor_kg += d_vap;
-                p.heat_j += q_vap;
-                cf.water_kg += d_vap;
-                cf.boundary_energy_j += q_vap + d_vap * latent_v;
-
-                // 2f. Real waterborne microbial dynamics (temp, flow flushing, dissolved organics, UV, salinity).
-                if p.ground.standing_water_kg + p.ground.flowing_water_kg > 1.0 {
-                    let speed = p.ground.water_speed_m_s();
-                    let nut = p.ground.soil_fertility_0_1;
-                    p.ground.water_microbes.step_water(p.air.temp_k, speed, nut, 0.0, sun_w_m2, dt_days_f32);
-                }
-                p.heat_j = p.heat_j.max(0.0);
             }
+
+            // 2c. Soil infiltration / saturation overflow.
+            if p.ground.soil_water_kg > cap {
+                let over = p.ground.soil_water_kg - cap;
+                p.ground.soil_water_kg -= over;
+                p.ground.standing_water_kg += over;
+            } else if p.ground.standing_water_kg > 0.0 {
+                let soak = ((cap - p.ground.soil_water_kg) * infil_exp).min(p.ground.standing_water_kg);
+                p.ground.standing_water_kg -= soak;
+                p.ground.soil_water_kg += soak;
+            }
+
+            // 2d. Surface evaporation / vapor condensation (conserving latent heat L_v!).
+            let t_now = p.temp_k();
+            let sat = p.air.saturation_vapor_kg(t_now);
+            if p.air.water_vapor_kg > sat {
+                let cond = p.air.water_vapor_kg - sat;
+                p.air.water_vapor_kg -= cond;
+                let dew_soak = cond.min((cap - p.ground.soil_water_kg).max(0.0));
+                p.ground.soil_water_kg += dew_soak;
+                p.ground.standing_water_kg += cond - dew_soak;
+                p.heat_j += cond * latent_v;
+            } else {
+                // Solar + wind + drought/heat-wave driven evapotranspiration from surface & soil into air column
+                // (conserving exact H2O mass and latent heat L_v!).
+                let wind_evap_boost = (1.0 + 0.35 * f64::from(p.air.wind_speed_m_s())) * anomaly_evap_mult;
+                let pot = (sat - p.air.water_vapor_kg) * (infil_exp * wind_evap_boost).min(0.95);
+                let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.25 * p.ground.soil_water_kg;
+                let evap = pot.min(avail).min(0.05 * p.heat_j / latent_v).max(0.0);
+                let from_standing = evap.min(p.ground.standing_water_kg);
+                let from_flowing = (evap - from_standing).min(p.ground.flowing_water_kg);
+                let from_soil = (evap - from_standing - from_flowing).min(p.ground.soil_water_kg);
+                p.ground.standing_water_kg -= from_standing;
+                p.ground.flowing_water_kg -= from_flowing;
+                p.ground.soil_water_kg -= from_soil;
+                let e = from_standing + from_flowing + from_soil;
+                p.air.water_vapor_kg += e;
+                p.heat_j -= e * latent_v;
+            }
+
+            // 2e. Open-atmosphere lateral gas & vapor boundary relaxation.
+            let wind = f64::from(p.air.wind_speed_m_s());
+            let enclosed = f64::from(p.enclosure_insulation_r.min(2.0)) * 0.5 + shield * 0.5;
+            let tau_g = 1800.0 / (0.5 + wind) * (1.0 + 4.0 * enclosed);
+            let mix = 1.0 - fast_exp_neg(dt_s / tau_g);
+            let air_kg = area * AIR_COLUMN_KG_M2 * pressure_scale;
+            let d_o2 = (air_kg * o2_frac - p.air.o2_kg) * mix;
+            let d_co2 = (air_kg * co2_frac - p.air.co2_kg) * mix;
+            let d_soot = -p.air.smoke_kg * mix;
+            p.air.o2_kg += d_o2;
+            p.air.co2_kg += d_co2;
+            p.air.smoke_kg += d_soot;
+            cf.o2_kg = d_o2;
+            cf.co2_kg = d_co2;
+            cf.soot_kg = d_soot;
+
+            let t_now = p.temp_k();
+            // Incoming open-atmosphere air is bounded below local saturation (<= 92% RH at t_now)
+            // so lateral boundary relaxation never acts as an infinite nighttime dew pump!
+            let sat_local = p.air.saturation_vapor_kg(t_now);
+            let vapor_target = (f64::from(base_hum) * anomaly_hum_mult * p.air.saturation_vapor_kg(t_now.min(t_sky)))
+                .min(sat_local * 0.92);
+            let tau_v = 43_200.0 / (1.0 + wind * 0.5);
+            let d_vap = ((vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v)))
+                .max(-p.air.water_vapor_kg);
+            let q_vap = d_vap * lw * t_now;
+            p.air.water_vapor_kg += d_vap;
+            p.heat_j += q_vap;
+            cf.vapor_kg = d_vap;
+            cf.vapor_energy_j = q_vap + d_vap * latent_v;
+
+            // 2f. Real waterborne microbial dynamics (temp, flow flushing, dissolved organics, UV, salinity).
+            if p.ground.standing_water_kg + p.ground.flowing_water_kg > 1.0 {
+                let speed = p.ground.water_speed_m_s();
+                let nut = p.ground.soil_fertility_0_1;
+                p.ground.water_microbes.step_water(p.air.temp_k, speed, nut, 0.0, sun_w_m2, dt_days_f32);
+            }
+            p.heat_j = p.heat_j.max(0.0);
             cf
         };
 
-        let chunk_results: Vec<EnvFlux> = if threads > 1 && total_cells >= soc_core::GPU_GRID_CROSSOVER {
-            self.patches.par_chunks_mut(256).map(step_chunk).collect()
+        // Floating-point sums depend on their order, so fluxes are always added in patch order:
+        // summing per-chunk subtotals would make the state hash depend on the thread count (INV-04).
+        if threads > 1 && total_cells >= soc_core::PARALLEL_GRID_CROSSOVER {
+            let mut patch_fluxes = Vec::with_capacity(total_cells);
+            self.patches
+                .par_iter_mut()
+                .with_min_len(256)
+                .map(step_patch)
+                .collect_into_vec(&mut patch_fluxes);
+            for pf in &patch_fluxes {
+                pf.add_to(&mut flux);
+            }
         } else {
-            vec![step_chunk(&mut self.patches)]
-        };
-        for cf in chunk_results {
-            flux.solar_in_j += cf.solar_in_j;
-            flux.radiation_out_j += cf.radiation_out_j;
-            flux.boundary_energy_j += cf.boundary_energy_j;
-            flux.water_kg += cf.water_kg;
-            flux.o2_kg += cf.o2_kg;
-            flux.co2_kg += cf.co2_kg;
-            flux.soot_kg += cf.soot_kg;
+            for p in &mut self.patches {
+                step_patch(p).add_to(&mut flux);
+            }
         }
 
         // 3. Pressure-gradient wind, Coriolis, orographic lift condensation/rain-shadow, snowpack freeze/melt, & smoke advection!
@@ -834,7 +865,7 @@ impl FineRegion {
             }
         }
 
-        if threads > 1 && total_cells >= soc_core::GPU_GRID_CROSSOVER {
+        if threads > 1 && total_cells >= soc_core::PARALLEL_GRID_CROSSOVER {
             self.patches.par_chunks_mut(256).for_each(|chunk| {
                 for p in chunk {
                     p.sync();

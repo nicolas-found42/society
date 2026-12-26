@@ -1,0 +1,229 @@
+[
+  {
+    "biome_note": "Boreal forest & cold wetlands (350–420 kg browser)",
+    "display_name": "Moose",
+    "frame_count": 3,
+    "frames": [
+      [
+        ".........oo.oo..",
+        "........oSSoSSo.",
+        ".........oSsSo..",
+        "......ooooosooo.",
+        "...ooobbbbbboBBo",
+        "..obbbDDDDDbDDDo",
+        ".obDDDDDDDDkooo.",
+        "..obDDDDDDkko...",
+        "..okDkkkkkoo....",
+        "...osoooooso....",
+        "...oSo...oSo....",
+        "...oso...oso....",
+        "...oko...oko....",
+        "....o.....o....."
+      ],
+      [
+        ".........oo.oo..",
+        "........oSSoSSo.",
+        ".........oSsSo..",
+        "......ooooosooo.",
+        "...ooobbbbbboBBo",
+        "..obbbDDDDDbDDDo",
+        ".obDDDDDDDDkooo.",
+        "..obDDDDDDkko...",
+        "..okkDkkkDoo....",
+        "...oosoooso.....",
+        "....oSo.oSo.....",
+        "....oso.oso.....",
+        "....oko.oko.....",
+        ".....o...o......"
+      ],
+      [
+        "................",
+        "................",
+        "................",
+        ".........oo.oo..",
+        "........oSSoSSo.",
+        ".........oSsSo..",
+        "......ooooosooo.",
+        "...ooobbbbbboBBo",
+        "..obbbDDDDDbDDDo",
+        ".obDDDDDDDDkooo.",
+        "..obDDDDDDkko...",
+        "..okDDDDDDoo....",
+        "...okkkkkko.....",
+        "....oooooo......"
+      ]
+    ],
+    "height": 14,
+    "key": "moose",
+    "latin_name": "Alces alces",
+    "silhouette_cues": "Broad palmate shovel antlers, tall humped shoulder, drooping bell muzzle, pale stilt legs",
+    "width": 16
+  },
+  {
+    "biome_note": "Temperate steppe & prairie herd megafauna (360–420 kg)",
+    "display_name": "American Bison",
+    "frame_count": 3,
+    "frames": [
+      [
+        ".............o..",
+        ".......ooooooSo.",
+        "......obbbbbSoo.",
+        "...ooobDDDDDDbbo",
+        "..oBBBDDDDDDDoDo",
+        ".oBbbbDDDDDDDDko",
+        ".okbbbDDDDDDDkko",
+        "..oDbbkkkkDDkoo.",
+        "...okkooookko...",
+        "...okko..okko...",
+        "....oo....oo...."
+      ],
+      [
+        ".............o..",
+        ".......ooooooSo.",
+        "......obbbbbSoo.",
+        "...ooobDDDDDDbbo",
+        "..oBBBDDDDDDDoDo",
+        ".oBbbbDDDDDDDDko",
+        ".okbbbDDDDDDDkko",
+        "..oDDbDkkDDkkoo.",
+        "...ookkookkoo...",
+        "....okkookko....",
+        ".....oo..oo....."
+      ],
+      [
+        "................",
+        ".......ooooo....",
+        "......obbbbbo...",
+        "...ooobDDDDDoo..",
+        "..oBBBDDDDDDSSo.",
+        ".oBbbbDDDDDDDDbo",
+        ".okbbbDDDDDDDoDo",
+        "..oDbbkkkkDDDDDo",
+        "...okkooookkDkko",
+        "...okko..okkkoo.",
+        "....oo....ooo..."
+      ]
+    ],
+    "height": 11,
+    "key": "bison",
+    "latin_name": "Bison bison",
+    "silhouette_cues": "High shaggy dark shoulder mane, tapered lighter hindquarters, bearded throat, curved pale horns",
+    "width": 16
+  },
+  {
+    "biome_note": "Freshwater rivers & marshes (8–14 kg semi-aquatic hunter)",
+    "display_name": "River Otter",
+    "frame_count": 2,
+    "frames": [
+      [
+        "..........ooo..",
+        "....ooooooDBBo.",
+        "..ooBBBBBBbboko",
+        ".oBBbbbbbbbSSo.",
+        "oDDDDbbDDSsoo..",
+        ".ooooDkoooDko..",
+        ".....oo...oo..."
+      ],
+      [
+        "..........ooo..",
+        "....ooooooDBBo.",
+        "..ooBBBBBBbboko",
+        ".oBBbbbbbbbSSo.",
+        "oDDDDDbbDSsoo..",
+        ".oooooDkoDko...",
+        "......oo.oo...."
+      ]
+    ],
+    "height": 7,
+    "key": "otter",
+    "latin_name": "Lontra canadensis",
+    "silhouette_cues": "Long sleek arched body, bright cream throat & chest, long tapered rudder tail, short webbed feet",
+    "width": 15
+  },
+  {
+    "biome_note": "Warm savanna canopy browser (360–420 kg)",
+    "display_name": "Giraffe",
+    "frame_count": 2,
+    "frames": [
+      [
+        "........o.o..",
+        ".......oDoDo.",
+        ".......oyyoyo",
+        ".......oyxXSo",
+        ".......oDxoo.",
+        ".......obbo..",
+        "......oDxo...",
+        ".....oobxo...",
+        "...ooyDbxo...",
+        "..oyyxbxxo...",
+        ".oyxbxxbxo...",
+        ".oDxXDXXxo...",
+        ".okxooooyo...",
+        "..oyo..oyo...",
+        "..oyo..oyo...",
+        "..oko..oko...",
+        "...o....o...."
+      ],
+      [
+        "........o.o..",
+        ".......oDoDo.",
+        ".......oyyoyo",
+        ".......oyxXSo",
+        ".......oDxoo.",
+        ".......obbo..",
+        "......oDxo...",
+        ".....oobxo...",
+        "...ooyDbxo...",
+        "..oyyxbxxo...",
+        ".oyxbxxbxo...",
+        ".oDXxDXxXo...",
+        ".okoyooyo....",
+        "..ooyooyo....",
+        "...oyooyo....",
+        "...okooko....",
+        "....o..o....."
+      ]
+    ],
+    "height": 17,
+    "key": "giraffe",
+    "latin_name": "Giraffa camelopardalis",
+    "silhouette_cues": "Towering vertical neck with dark mane, twin ossicones, golden reticulated spots, stilt legs",
+    "width": 13
+  },
+  {
+    "biome_note": "Warm savanna & thornbush megafauna (380–420 kg)",
+    "display_name": "Black Rhinoceros",
+    "frame_count": 2,
+    "frames": [
+      [
+        "................",
+        "....oooooo....o.",
+        "...onnnnnno.oowo",
+        "..onN2NNN22osoSo",
+        ".onNN2NNN2NoNSo.",
+        ".okNN2NNN2NNNNo.",
+        "..onN2222NN22o..",
+        "..onNoooonNoo...",
+        "..ok2o..ok2o....",
+        "...oo....oo....."
+      ],
+      [
+        "................",
+        "....oooooo....o.",
+        "...onnnnnno.oowo",
+        "..onN2NNN22osoSo",
+        ".onNN2NNN2NoNSo.",
+        ".okNN2NNN2NNNNo.",
+        "..o2NN22NN222o..",
+        "...onNoonNooo...",
+        "...ok2ook2o.....",
+        "....oo..oo......"
+      ]
+    ],
+    "height": 10,
+    "key": "rhino",
+    "latin_name": "Diceros bicornis",
+    "silhouette_cues": "Heavy slate-grey armored hide with plate folds, prominent dual nasal horns, stout pillar legs",
+    "width": 16
+  }
+]

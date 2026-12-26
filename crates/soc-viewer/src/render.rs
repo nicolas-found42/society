@@ -15,12 +15,12 @@
 //!    held `AssemblyInstance`s, animated `MotorPrimitive` actions, layered worn `SkinZone` garments,
 //!    wound/shiver/sweat indicators, concentric acoustic wave rings, and visible `16×16` glyph marks.
 
-use soc_biology::{AnimalIndividual, PlantIndividual};
-use soc_core::{AgentId, AssemblyId, SkinZone};
+use crate::sprites::{draw_humanbox_human, draw_pixel_fauna_animal};
+use soc_biology::PlantIndividual;
+use soc_core::{AgentId, AssemblyId};
 use soc_matter::{Element, MaterialTable, MatterSample};
-use soc_mind::{IngestMode, MotorPrimitive};
 use soc_objects::{AssemblyInstance, ShapePrimitive};
-use soc_sim::{HumanAgent, Simulation};
+use soc_sim::Simulation;
 
 /// Three strictly-2D semantic zoom tiers (Issue #52 §7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +120,9 @@ impl Camera2D {
         (wx, wy)
     }
 }
+
+/// Linear size of scene models relative to their authored dimensions.
+const MODEL_SCALE: f32 = 0.45;
 
 /// Optional UI selection highlights passed to the viewport renderer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -501,6 +504,9 @@ fn sample_elev_bilinear(sim: &Simulation, fx: f32, fy: f32) -> f32 {
     ex0 + (ex1 - ex0) * ty
 }
 
+/// Color of viewport pixels that fall outside the simulated region.
+const OFF_WORLD_RGB: [u8; 3] = [18, 22, 28];
+
 fn render_terrain_pass(
     img: &mut image::RgbImage,
     sim: &Simulation,
@@ -509,6 +515,8 @@ fn render_terrain_pass(
     layer: i8,
     tier: ZoomTier,
 ) {
+    use rayon::prelude::*;
+
     let w = img.width();
     let h = img.height();
     let n = sim.region.size;
@@ -547,19 +555,20 @@ fn render_terrain_pass(
     }
 
     let contour_step_m = 10.0f32;
-    for py in 0..h {
+    // Every pixel depends only on `sim` and its own coordinates, so rows shade in parallel and the
+    // image is byte-identical for any thread count.
+    img.par_chunks_exact_mut(w as usize * 3).zip(0..h).for_each(|(row, py)| {
+        let pixels = row.as_chunks_mut::<3>().0;
         let fy = (center_gy + (f64::from(py) - half_h) * f64::from(inv_px_per_patch)) as f32;
         if fy < 0.0 || fy >= n_f {
-            for px in 0..w {
-                img.put_pixel(px, py, image::Rgb([18, 22, 28]));
-            }
-            continue;
+            pixels.fill(OFF_WORLD_RGB);
+            return;
         }
         let gy = (fy.floor() as u16).min(n - 1);
-        for px in 0..w {
+        for (px, out) in (0..w).zip(pixels) {
             let fx = (center_gx + (f64::from(px) - half_w) * f64::from(inv_px_per_patch)) as f32;
             if fx < 0.0 || fx >= n_f {
-                img.put_pixel(px, py, image::Rgb([18, 22, 28]));
+                *out = OFF_WORLD_RGB;
                 continue;
             }
             let gx = (fx.floor() as u16).min(n - 1);
@@ -669,9 +678,9 @@ fn render_terrain_pass(
                 rgb = lerp_rgb(rgb, [18, 26, 46], night * 0.42);
             }
 
-            img.put_pixel(px, py, image::Rgb(rgb));
+            *out = rgb;
         }
-    }
+    });
 }
 
 // =================================================================================================
@@ -853,13 +862,13 @@ fn draw_plant_sprite(
     match tier {
         ZoomTier::RegionalCartographic => {
             // Subtle organic stipple cluster scaled by plant canopy!
-            let r = (size_norm * px_per_patch * 0.14).clamp(1.1, 3.2);
+            let r = (size_norm * px_per_patch * 0.14).clamp(1.1, 3.2) * MODEL_SCALE;
             draw_disc_blend(img, sx + 0.6, sy + 0.7, r, [20, 34, 20], 0.22);
             draw_disc_blend(img, sx, sy, r, canopy_col, 0.62);
         }
         ZoomTier::SettlementEcological | ZoomTier::CloseUpTactical => {
             let scale = if tier == ZoomTier::CloseUpTactical { 0.16 } else { 0.15 };
-            let r = (size_norm * px_per_patch * scale).clamp(2.4, 20.0);
+            let r = (size_norm * px_per_patch * scale).clamp(2.4, 20.0) * MODEL_SCALE;
 
             // Soft SE ground cast shadow
             draw_disc_blend(img, sx + r * 0.35, sy + r * 0.42, r * 0.95, [18, 24, 18], 0.28);
@@ -887,7 +896,7 @@ fn draw_plant_sprite(
                 } else {
                     [218, 66, 56] // ripe crimson berry / fruit
                 };
-                let fr = (r * 0.18).clamp(1.1, 2.8);
+                let fr = (r * 0.18).clamp(1.1 * MODEL_SCALE, 2.8 * MODEL_SCALE);
                 let seeds = (plant.harvest_kg * 3.0).clamp(2.0, 5.0) as usize;
                 for k in 0..seeds {
                     let a = (k as f32) * 1.9 + (plant.id as f32) * 0.7;
@@ -901,7 +910,7 @@ fn draw_plant_sprite(
 }
 
 // =================================================================================================
-// Pass 5: Fauna — Procedural 2D Animal Silhouettes Scaled by Mass, Coat Hue & Predator Gait
+// Pass 5: Fauna — Method B Native Integer-Grid Pixel Stamps (32 `thehumanbox` + 5 Generated New)
 // =================================================================================================
 
 fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D, tier: ZoomTier) {
@@ -909,71 +918,44 @@ fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
 
-    for animal in &sim.ecology.animals {
+    let scale = match tier {
+        ZoomTier::RegionalCartographic => 1,
+        ZoomTier::SettlementEcological => {
+            if cam.px_per_patch >= 32.0 {
+                2
+            } else {
+                1
+            }
+        }
+        ZoomTier::CloseUpTactical => {
+            if cam.px_per_patch >= 120.0 {
+                4
+            } else {
+                3
+            }
+        }
+    };
+
+    let mut visible: Vec<(f32, f32, usize)> = Vec::new();
+    for (idx, animal) in sim.ecology.animals.iter().enumerate() {
         if animal.dead || animal.body_kg < 0.2 {
             continue;
         }
-        let (sx, sy) = cam.world_to_px(animal.pos.x_m, animal.pos.y_m, patch_m, w, h);
-        if sx < -20.0 || sy < -20.0 || sx > (w as f32) + 20.0 || sy > (h as f32) + 20.0 {
+        if tier == ZoomTier::RegionalCartographic && animal.body_kg <= 15.0 {
             continue;
         }
-        draw_animal_silhouette(img, animal, sx, sy, cam.px_per_patch, tier);
-    }
-}
-
-fn draw_animal_silhouette(
-    img: &mut image::RgbImage,
-    a: &AnimalIndividual,
-    sx: f32,
-    sy: f32,
-    px_per_patch: f32,
-    tier: ZoomTier,
-) {
-    let mass_scale = (a.genome.adult_mass_kg().cbrt() / 4.2).clamp(0.45, 1.55);
-    let coat_gene = a.genome.genes[10];
-    let coat = if a.is_predator {
-        lerp_rgb([96, 86, 78], [134, 92, 58], coat_gene)
-    } else {
-        lerp_rgb([168, 134, 94], [198, 178, 146], coat_gene)
-    };
-    let dark = scale_rgb(coat, 0.58);
-
-    if tier == ZoomTier::RegionalCartographic {
-        // Tiny warm fauna pip only if large herd animal
-        if a.body_kg > 15.0 {
-            draw_disc_blend(img, sx, sy, 1.4, coat, 0.75);
+        let (sx, sy) = cam.world_to_px(animal.pos.x_m, animal.pos.y_m, patch_m, w, h);
+        if sx < -48.0 || sy < -48.0 || sx > (w as f32) + 48.0 || sy > (h as f32) + 48.0 {
+            continue;
         }
-        return;
+        visible.push((sy, sx, idx));
     }
+    // Y-sort standing side-profile animals back-to-front by ground foot Y.
+    visible.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
-    let len = (mass_scale * px_per_patch * 0.13).clamp(3.2, 14.0);
-    let rad = len * 0.52;
-    let heading = ((a.id.wrapping_mul(2654435761) & 255) as f32 / 255.0) * std::f32::consts::TAU;
-    let (dx, dy) = (heading.cos(), heading.sin());
-    let (px, py) = (-dy, dx);
-
-    // Shadow
-    draw_disc_blend(img, sx + 1.2, sy + 1.4, rad * 1.05, [20, 20, 20], 0.30);
-    // 4 short legs
-    for (along, side) in [(0.45f32, 0.72f32), (0.45, -0.72), (-0.45, 0.72), (-0.45, -0.72)] {
-        let lx0 = sx + dx * len * along + px * rad * side * 0.5;
-        let ly0 = sy + dy * len * along + py * rad * side * 0.5;
-        let lx1 = lx0 + px * rad * side * 0.55;
-        let ly1 = ly0 + py * rad * side * 0.55;
-        draw_line_blend(img, lx0, ly0, lx1, ly1, dark, 0.90);
-    }
-    // Tail
-    draw_line_blend(img, sx - dx * len * 0.55, sy - dy * len * 0.55, sx - dx * len * 0.95, sy - dy * len * 0.95, dark, 0.88);
-    // Elongated torso capsule
-    draw_thick_line_blend(img, sx - dx * len * 0.4, sy - dy * len * 0.4, sx + dx * len * 0.4, sy + dy * len * 0.4, rad, coat, 0.98);
-    // Head + snout
-    let hx = sx + dx * len * 0.72;
-    let hy = sy + dy * len * 0.72;
-    draw_disc_blend(img, hx, hy, rad * 0.65, coat, 0.98);
-    if a.is_predator {
-        // Dorsal stripe & alert amber eye glint
-        draw_line_blend(img, sx - dx * len * 0.35, sy - dy * len * 0.35, hx, hy, [52, 42, 36], 0.85);
-        draw_disc_blend(img, hx + dx * rad * 0.3, hy + dy * rad * 0.3, (rad * 0.22).max(0.8), [245, 196, 62], 0.95);
+    for (sy, sx, idx) in visible {
+        let animal = &sim.ecology.animals[idx];
+        draw_pixel_fauna_animal(img, animal, sx, sy, scale as f32 * MODEL_SCALE, sim.time.tick);
     }
 }
 
@@ -1026,7 +1008,7 @@ fn render_assemblies_pass(
 
         if is_selected {
             let sel_r = if is_shelter { (cam.px_per_patch * 0.42).max(8.0) } else { (cam.px_per_patch * 0.16).max(5.0) };
-            draw_circle_outline(img, sx, sy, sel_r, [255, 232, 92], 0.95);
+            draw_circle_outline(img, sx, sy, sel_r * MODEL_SCALE, [255, 232, 92], 0.95);
         }
     }
 }
@@ -1047,7 +1029,7 @@ fn draw_structure_cutaway(
         ZoomTier::RegionalCartographic => (px_per_patch * 0.48).clamp(3.2, 6.0),
         ZoomTier::SettlementEcological => (px_per_patch * 0.36).clamp(7.0, 22.0),
         ZoomTier::CloseUpTactical => (px_per_patch * 0.32).clamp(18.0, 42.0),
-    };
+    } * MODEL_SCALE;
     if tier == ZoomTier::RegionalCartographic {
         // Warm cartographic architectural footprint square + firelight glow
         if is_burning {
@@ -1060,7 +1042,7 @@ fn draw_structure_cutaway(
 
     // Tier 2 & Tier 3: Automatic Interior Roof Cutaway!
     let half = radius_px;
-    let wall_t = (radius_px * 0.22).clamp(2.0, 6.5);
+    let wall_t = (radius_px * 0.22).clamp(2.0 * MODEL_SCALE, 6.5 * MODEL_SCALE);
     let floor_col = [194, 174, 138]; // bright swept interior floor (high contrast vs perimeter walls!)
     let wall_body = scale_rgb(wall_col, 0.74);
     let wall_hi = scale_rgb(wall_col, 1.05);
@@ -1099,7 +1081,7 @@ fn draw_structure_cutaway(
     // East wall
     draw_filled_rect_blend(img, sx + half - wall_t, sy - half, wall_t, half * 2.0, wall_body, 0.98);
     // South wall left & right segments leaving an open doorway gap in center!
-    let door_half = (half * 0.32).clamp(2.2, 9.0);
+    let door_half = (half * 0.32).clamp(2.2 * MODEL_SCALE, 9.0 * MODEL_SCALE);
     let seg_w = (half - door_half).max(wall_t);
     draw_filled_rect_blend(img, sx - half, sy + half - wall_t, seg_w, wall_t, wall_body, 0.98);
     draw_filled_rect_blend(img, sx + door_half, sy + half - wall_t, seg_w, wall_t, wall_body, 0.98);
@@ -1149,16 +1131,16 @@ fn draw_loose_assembly(
     let r = match tier {
         ZoomTier::RegionalCartographic => {
             if is_burning {
-                draw_disc_blend(img, sx, sy, 4.5, [255, 148, 42], 0.36);
-                draw_disc_blend(img, sx, sy, 1.8, [255, 228, 96], 0.96);
+                draw_disc_blend(img, sx, sy, 4.5 * MODEL_SCALE, [255, 148, 42], 0.36);
+                draw_disc_blend(img, sx, sy, 1.8 * MODEL_SCALE, [255, 228, 96], 0.96);
             } else if asm.surface_marks.is_some() {
-                draw_disc_blend(img, sx, sy, 1.8, [238, 226, 178], 0.85);
+                draw_disc_blend(img, sx, sy, 1.8 * MODEL_SCALE, [238, 226, 178], 0.85);
             }
             return;
         }
         ZoomTier::SettlementEcological => (px_per_patch * 0.08).clamp(2.2, 6.0),
         ZoomTier::CloseUpTactical => (px_per_patch * 0.09).clamp(5.5, 13.0),
-    };
+    } * MODEL_SCALE;
 
     // Cast shadow
     draw_disc_blend(img, sx + 1.0, sy + 1.2, r * 0.95, [18, 20, 22], 0.30);
@@ -1232,7 +1214,7 @@ fn draw_loose_assembly(
 }
 
 // =================================================================================================
-// Pass 7: Settlement Halos & Articulated 2D Human Figures (Gaze Cone, Limbs, Garments, Tools, Waves)
+// Pass 7: Humans — Verbatim `1homsi/thehumanbox` `people.png` Atlas Sprites (Zero Procedural)
 // =================================================================================================
 
 fn render_humans_pass(
@@ -1247,14 +1229,41 @@ fn render_humans_pass(
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
 
-    for agent in &sim.humans {
+    let scale = match tier {
+        ZoomTier::RegionalCartographic => 1,
+        ZoomTier::SettlementEcological => {
+            if cam.px_per_patch >= 28.0 {
+                2
+            } else {
+                1
+            }
+        }
+        ZoomTier::CloseUpTactical => {
+            if cam.px_per_patch >= 120.0 {
+                4
+            } else {
+                3
+            }
+        }
+    };
+    let full_tactical = tier == ZoomTier::CloseUpTactical;
+
+    let mut visible: Vec<(f32, f32, usize)> = Vec::new();
+    for (idx, agent) in sim.humans.iter().enumerate() {
         if !agent.alive {
             continue;
         }
         let (sx, sy) = cam.world_to_px(agent.pos.x_m, agent.pos.y_m, patch_m, w, h);
-        if sx < -48.0 || sy < -48.0 || sx > (w as f32) + 48.0 || sy > (h as f32) + 48.0 {
+        if sx < -64.0 || sy < -64.0 || sx > (w as f32) + 64.0 || sy > (h as f32) + 64.0 {
             continue;
         }
+        visible.push((sy, sx, idx));
+    }
+    // Y-sort standing humans back-to-front by ground foot Y.
+    visible.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    for (sy, sx, idx) in visible {
+        let agent = &sim.humans[idx];
         let is_sel = highlights.selected_agent == Some(agent.id);
         let band_rgb = BAND_ACCENT_RGB[(agent.band_id as usize) % BAND_ACCENT_RGB.len()];
         let accent = match overlay {
@@ -1274,240 +1283,11 @@ fn render_humans_pass(
             _ => band_rgb,
         };
 
-        match tier {
-            ZoomTier::RegionalCartographic => {
-                // Warm cartographic settlement halo + crisp human silhouette pin (NEVER a bare dot!)
-                draw_disc_blend(img, sx, sy, 6.5, [255, 198, 92], 0.18);
-                // Miniature shoulders + head icon
-                draw_disc_blend(img, sx, sy + 1.4, 2.3, accent, 0.94);
-                draw_disc_blend(img, sx, sy - 1.1, 1.6, [242, 206, 174], 0.98);
-                if is_sel {
-                    draw_circle_outline(img, sx, sy, 5.2, [255, 86, 86], 0.96);
-                }
-            }
-            ZoomTier::SettlementEcological => {
-                draw_articulated_human(img, sim, agent, sx, sy, cam.px_per_patch * 0.24, accent, is_sel, false);
-            }
-            ZoomTier::CloseUpTactical => {
-                draw_articulated_human(img, sim, agent, sx, sy, cam.px_per_patch * 0.26, accent, is_sel, true);
-            }
+        if tier == ZoomTier::RegionalCartographic {
+            // Subtle warm regional settlement halo under the verbatim 1× `people.png` human sprite
+            draw_disc_blend(img, sx, sy - 4.0 * MODEL_SCALE, 6.5 * MODEL_SCALE, [255, 198, 92], 0.18);
         }
-    }
-}
-
-/// Articulated 2D top-down/oblique human vector figure:
-/// - Stature & nutrition build scaling
-/// - Directional gaze cone (`agent.mind.gaze_yaw_rad`)
-/// - Independent left/right legs & arms posed by active `MotorPrimitive`
-/// - Layered worn `SkinZone` garments colored directly from attached `AssemblyInstance` materials
-/// - Visibly grasped scaled 2D silhouettes of held `AssemblyInstance`s
-/// - Wound / shiver / sweat indicators + concentric acoustic wave rings!
-#[allow(clippy::too_many_arguments)]
-fn draw_articulated_human(
-    img: &mut image::RgbImage,
-    sim: &Simulation,
-    agent: &HumanAgent,
-    sx: f32,
-    sy: f32,
-    raw_scale: f32,
-    band_accent: [u8; 3],
-    is_selected: bool,
-    full_tactical: bool,
-) {
-    let stature = (agent.size_factor() as f32).clamp(0.55, 1.18);
-    let build = (agent.tissue_ratio() as f32).clamp(0.70, 1.25);
-    let s = if full_tactical {
-        (raw_scale * stature).clamp(9.5, 24.0)
-    } else {
-        (raw_scale * stature).clamp(4.2, 11.0)
-    };
-
-    let yaw = agent.mind.gaze_yaw_rad;
-    let (fx, fy) = (yaw.cos(), yaw.sin());
-    let (rx, ry) = (-fy, fx); // right-hand lateral vector
-
-    // Resolve real worn garment colors per SkinZone (if worn!)
-    let worn_color = |zone: SkinZone| -> Option<[u8; 3]> {
-        let aid = agent.anatomy.skin_zone(zone).worn_assembly?;
-        let asm = sim.assemblies.iter().find(|a| a.instance_id == aid)?;
-        let p0 = asm.parts.first()?;
-        Some(matter_rgb(&p0.matter))
-    };
-
-    let skin = [228, 186, 152];
-    let hair = if agent.id.raw().is_multiple_of(3) {
-        [54, 38, 28]
-    } else if (agent.id.raw() % 3) == 1 {
-        [98, 66, 38]
-    } else {
-        [36, 32, 30]
-    };
-    let torso_col = worn_color(SkinZone::Torso).unwrap_or_else(|| lerp_rgb(skin, band_accent, 0.55));
-    let arm_col = worn_color(SkinZone::Arms).unwrap_or(skin);
-    let leg_col = worn_color(SkinZone::Legs).unwrap_or_else(|| scale_rgb(skin, 0.85));
-    let foot_col = worn_color(SkinZone::Feet).unwrap_or([78, 58, 44]);
-    let head_cover = worn_color(SkinZone::Head);
-
-    // 1. Expanding concentric acoustic wave rings during recent `EmitAcoustic`!
-    if let Some((_, emitted_s)) = agent.mind.last_emitted_acoustic {
-        let age = sim.time.elapsed_s - emitted_s;
-        if (0.0..=1800.0).contains(&age) || matches!(agent.mind.last_motor, MotorPrimitive::EmitAcoustic { .. }) {
-            for k in 1..=3 {
-                let rr = s * (1.35 + 0.65 * (k as f32));
-                draw_circle_outline(img, sx, sy, rr, [120, 224, 255], 0.65 / (k as f32));
-            }
-        }
-    }
-
-    // 2. Subtle translucent directional gaze cone along `gaze_yaw_rad` (Tier 3)
-    if full_tactical {
-        let cone_len = s * 2.4;
-        let half_ang = 0.44f32;
-        let p1 = (sx + (yaw - half_ang).cos() * cone_len, sy + (yaw - half_ang).sin() * cone_len);
-        let p2 = (sx + (yaw + half_ang).cos() * cone_len, sy + (yaw + half_ang).sin() * cone_len);
-        draw_triangle_blend(img, (sx, sy), p1, p2, [252, 248, 206], 0.14);
-    }
-
-    // 3. Soft ground contact shadow
-    draw_disc_blend(img, sx + s * 0.14, sy + s * 0.22, s * 0.72, [16, 18, 20], 0.34);
-
-    // 4. Legs & feet (animated stride when Locomoting!)
-    let stride = if matches!(agent.mind.last_motor, MotorPrimitive::Locomote { .. }) {
-        s * 0.42
-    } else {
-        s * 0.14
-    };
-    let l_foot = (sx - rx * s * 0.30 + fx * stride, sy - ry * s * 0.30 + fy * stride);
-    let r_foot = (sx + rx * s * 0.30 - fx * stride, sy + ry * s * 0.30 - fy * stride);
-    draw_thick_line_blend(img, sx - rx * s * 0.22, sy - ry * s * 0.22, l_foot.0, l_foot.1, (s * 0.18).max(1.2), leg_col, 0.96);
-    draw_thick_line_blend(img, sx + rx * s * 0.22, sy + ry * s * 0.22, r_foot.0, r_foot.1, (s * 0.18).max(1.2), leg_col, 0.96);
-    draw_disc_blend(img, l_foot.0, l_foot.1, (s * 0.17).max(1.1), foot_col, 0.96);
-    draw_disc_blend(img, r_foot.0, r_foot.1, (s * 0.17).max(1.1), foot_col, 0.96);
-
-    // 5. Shoulders & Torso (layered garment + band sash accent!)
-    let shoulder_w = s * 0.56 * build.sqrt();
-    let l_sh = (sx - rx * shoulder_w, sy - ry * shoulder_w);
-    let r_sh = (sx + rx * shoulder_w, sy + ry * shoulder_w);
-    draw_thick_line_blend(img, l_sh.0, l_sh.1, r_sh.0, r_sh.1, (s * 0.36).max(2.0), torso_col, 0.98);
-    // Subtle band shoulder sash so multi-band allegiance stays unmistakable even under hide coats!
-    draw_line_blend(img, l_sh.0, l_sh.1, r_sh.0, r_sh.1, band_accent, 0.82);
-
-    // 6. Independent Left & Right Articulated Arms + Hands posed by active `MotorPrimitive`!
-    let (l_reach, r_reach, l_splay, r_splay) = match agent.mind.last_motor {
-        MotorPrimitive::ApplyImpulse { .. } => (0.45f32, 1.15f32, 0.55f32, 0.25f32),
-        MotorPrimitive::ApplySustainedForce { .. } => (0.95, 0.95, 0.20, 0.20),
-        MotorPrimitive::TransferMatter { .. } => (0.90, 0.85, 0.35, 0.35),
-        MotorPrimitive::AlterSurface { .. } => (0.65, 1.05, 0.25, 0.18),
-        MotorPrimitive::IngestExhale { mode: IngestMode::BiteChew | IngestMode::SipLiquid, .. } => (0.35, 0.35, 0.15, 0.15),
-        _ => (0.58, 0.58, 0.62, 0.62),
-    };
-    let l_hand = (
-        l_sh.0 + fx * s * l_reach - rx * s * (l_splay - 0.35),
-        l_sh.1 + fy * s * l_reach - ry * s * (l_splay - 0.35),
-    );
-    let r_hand = (
-        r_sh.0 + fx * s * r_reach + rx * s * (r_splay - 0.35),
-        r_sh.1 + fy * s * r_reach + ry * s * (r_splay - 0.35),
-    );
-    let arm_r = (s * 0.16).max(1.1);
-    draw_thick_line_blend(img, l_sh.0, l_sh.1, l_hand.0, l_hand.1, arm_r, arm_col, 0.96);
-    draw_thick_line_blend(img, r_sh.0, r_sh.1, r_hand.0, r_hand.1, arm_r, arm_col, 0.96);
-    draw_disc_blend(img, l_hand.0, l_hand.1, (s * 0.16).max(1.0), skin, 0.98);
-    draw_disc_blend(img, r_hand.0, r_hand.1, (s * 0.16).max(1.0), skin, 0.98);
-
-    // 7. Held `AssemblyInstance` silhouettes visibly grasped in Left / Right hands!
-    let held_asms: Vec<&AssemblyInstance> = sim
-        .assemblies
-        .iter()
-        .filter(|a| a.holder == Some(agent.id) && !a.parts.is_empty())
-        .take(2)
-        .collect();
-    for (slot, asm) in held_asms.iter().enumerate() {
-        let (hx, hy) = if slot == 0 { r_hand } else { l_hand };
-        let p0 = &asm.parts[0];
-        let mcol = matter_rgb(&p0.matter);
-        let tr = (s * 0.34).max(2.0);
-        if p0.geom.edge_radius_um < 50.0 {
-            // Sharp chipped blade held forward
-            let tip = (hx + fx * tr * 1.4, hy + fy * tr * 1.4);
-            let b1 = (hx + rx * tr * 0.5, hy + ry * tr * 0.5);
-            let b2 = (hx - rx * tr * 0.5, hy - ry * tr * 0.5);
-            draw_triangle_blend(img, tip, b1, b2, [216, 226, 236], 0.98);
-        } else if p0.geom.length_m > p0.geom.width_m * 2.0 {
-            // Held staff/branch/stick
-            draw_thick_line_blend(
-                img,
-                hx - fx * tr * 0.5,
-                hy - fy * tr * 0.5,
-                hx + fx * tr * 1.6,
-                hy + fy * tr * 1.6,
-                (tr * 0.35).max(1.1),
-                mcol,
-                0.98,
-            );
-        } else {
-            draw_disc_blend(img, hx + fx * tr * 0.4, hy + fy * tr * 0.4, tr * 0.72, mcol, 0.98);
-        }
-    }
-
-    // 8. MotorPrimitive tactile motion VFX in Tier 3!
-    if full_tactical {
-        match agent.mind.last_motor {
-            MotorPrimitive::ApplyImpulse { .. } => {
-                // Crisp kinetic strike motion arc & impact glint
-                let spx = r_hand.0 + fx * s * 0.45;
-                let spy = r_hand.1 + fy * s * 0.45;
-                draw_disc_blend(img, spx, spy, s * 0.24, [255, 242, 132], 0.88);
-                draw_line_blend(img, r_hand.0 - rx * s * 0.4, r_hand.1 - ry * s * 0.4, spx, spy, [255, 248, 200], 0.72);
-            }
-            MotorPrimitive::ApplySustainedForce { .. } => {
-                // Warm rubbing/friction glow between both hands
-                let mx = 0.5 * (l_hand.0 + r_hand.0);
-                let my = 0.5 * (l_hand.1 + r_hand.1);
-                draw_disc_blend(img, mx, my, s * 0.34, [255, 146, 52], 0.55);
-            }
-            MotorPrimitive::IngestExhale { mode: IngestMode::ExhaleAir, .. } => {
-                // Conical translucent airflow plume from mouth!
-                let p1 = (sx + fx * s * 1.8 - rx * s * 0.55, sy + fy * s * 1.8 - ry * s * 0.55);
-                let p2 = (sx + fx * s * 1.8 + rx * s * 0.55, sy + fy * s * 1.8 + ry * s * 0.55);
-                draw_triangle_blend(img, (sx + fx * s * 0.35, sy + fy * s * 0.35), p1, p2, [196, 232, 252], 0.42);
-            }
-            _ => {}
-        }
-    }
-
-    // 9. Articulated Head + Hair / Headwear + Facing Cue
-    let head_r = (s * 0.36).max(2.1);
-    let hx = sx + fx * s * 0.14;
-    let hy = sy + fy * s * 0.14;
-    draw_disc_blend(img, hx, hy, head_r, skin, 0.99);
-    // Hair cap on back half of cranium (or full worn hood!)
-    if let Some(hood) = head_cover {
-        draw_disc_blend(img, hx - fx * head_r * 0.18, hy - fy * head_r * 0.18, head_r * 0.96, hood, 0.94);
-    } else {
-        draw_disc_blend(img, hx - fx * head_r * 0.28, hy - fy * head_r * 0.28, head_r * 0.82, hair, 0.95);
-    }
-    draw_circle_outline(img, hx, hy, head_r, [38, 30, 24], 0.65);
-
-    // 10. Physiological Status Indicators (wounds, shivering hypothermia, heat sweat)
-    if full_tactical {
-        if agent.injury_0_1 > 0.08
-            || agent.anatomy.left_manipulator.wound_0_1 > 0.1
-            || agent.anatomy.right_manipulator.wound_0_1 > 0.1
-        {
-            draw_disc_blend(img, sx + s * 0.58, sy - s * 0.58, (s * 0.20).max(1.8), [238, 42, 42], 0.95);
-        }
-        if agent.body_temp_k < 308.0 {
-            draw_circle_outline(img, sx, sy, s * 0.95, [112, 206, 255], 0.78);
-        } else if agent.body_temp_k > 311.5 {
-            draw_disc_blend(img, hx + rx * head_r, hy + ry * head_r, (s * 0.14).max(1.2), [255, 198, 64], 0.90);
-        }
-    }
-
-    // 11. Active selection reticle
-    if is_selected {
-        draw_circle_outline(img, sx, sy, s * 1.15, [255, 86, 86], 0.96);
-        draw_circle_outline(img, sx, sy, s * 1.28, [255, 246, 210], 0.75);
+        draw_humanbox_human(img, sim, agent, sx, sy, scale as f32 * MODEL_SCALE, accent, is_sel, full_tactical);
     }
 }
 
@@ -1752,6 +1532,22 @@ mod tests {
         }
     }
 
+    /// Terrain rows shade in parallel, so a frame must not depend on how many threads draw it.
+    #[test]
+    fn frames_are_byte_identical_for_any_thread_count() {
+        let sim = fixture_sim();
+        let frame = |threads: usize, px_per_patch: f32| {
+            let mut cam = Camera2D::centered_on_world(&sim, px_per_patch);
+            // Push part of the view past the edge of the region to cover off-world pixels too.
+            cam.center_x_m *= 0.25;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| render_viewport_rgb(&sim, cam, OverlayMode::Terrain, 0, 321, 203, RenderHighlights::default()))
+        };
+        for px_per_patch in [8.0, 32.0, 96.0] {
+            assert_eq!(frame(1, px_per_patch).as_raw(), frame(7, px_per_patch).as_raw(), "{px_per_patch} px/patch");
+        }
+    }
+
     /// Issue #52 Seam 2 Structural Legibility Gate:
     /// Asserts non-dot multi-pixel articulated human silhouette (`>= 10×10 px` with distinct head,
     /// torso, and limb colors), discharge-scaled river width variation, and roof-cutaway interior!
@@ -1823,16 +1619,18 @@ mod tests {
                 }
             }
         }
-        let bbox_w = max_x.saturating_sub(min_x);
-        let bbox_h = max_y.saturating_sub(min_y);
-        assert!(bbox_w >= 14 && bbox_h >= 14, "Tier 3 articulated human must exceed 14x14 px, got {bbox_w}x{bbox_h}");
+        let bbox_w = max_x.saturating_sub(min_x) + 1;
+        let bbox_h = max_y.saturating_sub(min_y) + 1;
+        // Adults fill at least 9×15 px of their atlas cell, which Tier 3 draws at 3× before `MODEL_SCALE`.
+        let (min_w, min_h) = ((9.0 * 3.0 * MODEL_SCALE) as u32, (15.0 * 3.0 * MODEL_SCALE) as u32);
+        assert!(bbox_w >= min_w && bbox_h >= min_h, "Tier 3 human must cover at least {min_w}x{min_h} px, got {bbox_w}x{bbox_h}");
         assert!(distinct_colors.len() >= 6, "Articulated human must render distinct anatomical shades, got {}", distinct_colors.len());
 
         // Verify roof-cutaway interior shows bright interior floor contrast relative to perimeter walls!
         // (Use `img_without` so Human #0's limbs cannot occlude the hut center pixel.)
         let (hx, hy) = cam_t3.world_to_px(h_pos.x_m + 3.0, h_pos.y_m, sim.region.patch_size_m, 256, 256);
         let floor_px = img_without.get_pixel(hx as u32, hy as u32).0;
-        let wall_px = img_without.get_pixel((hx - 27.0).clamp(0.0, 255.0) as u32, (hy - 27.0).clamp(0.0, 255.0) as u32).0;
+        let wall_px = img_without.get_pixel((hx - 27.0 * MODEL_SCALE).clamp(0.0, 255.0) as u32, (hy - 27.0 * MODEL_SCALE).clamp(0.0, 255.0) as u32).0;
         let floor_luma = u32::from(floor_px[0]) + u32::from(floor_px[1]) + u32::from(floor_px[2]);
         let wall_luma = u32::from(wall_px[0]) + u32::from(wall_px[1]) + u32::from(wall_px[2]);
         assert!(floor_luma > wall_luma + 30, "Cutaway interior floor ({floor_luma}) must contrast clearly against walls ({wall_luma})");

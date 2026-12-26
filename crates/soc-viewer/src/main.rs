@@ -1,7 +1,9 @@
 mod controller;
+mod fauna_gen;
 mod render;
 mod schematics;
 mod setup;
+mod sprites;
 
 use clap::Parser;
 use controller::{ObserverCommand, SimController};
@@ -46,6 +48,9 @@ struct Args {
     /// Render the World Setup Screen's procedural 2D preview map to PNG and exit.
     #[arg(long)]
     render_setup_preview: Option<PathBuf>,
+    /// Export crisp nearest-neighbor Method B sprite & 5-animal generator showcase PNG plates to a directory and exit.
+    #[arg(long)]
+    export_method_b_plates: Option<PathBuf>,
     /// Launch the live GUI window, capture an exact framebuffer screenshot after rendering, save to PNG, and close.
     #[arg(long)]
     screenshot_and_exit: Option<PathBuf>,
@@ -101,6 +106,7 @@ struct RunningView {
     sim: Arc<Simulation>,
     paused: bool,
     steps_per_frame: usize,
+    max_speed: bool,
     overlay: OverlayMode,
     layer: i8,
     show_dev_names: bool,
@@ -162,6 +168,7 @@ impl RunningView {
             sim: initial_frame.sim,
             paused: initial_frame.paused,
             steps_per_frame: 2,
+            max_speed: false,
             overlay: OverlayMode::Terrain,
             layer: 0,
             show_dev_names: false,
@@ -268,8 +275,12 @@ impl RunningView {
                     self.paused = true;
                     self.controller.send(ObserverCommand::RunDays(365.0));
                 }
-                if ui.add(egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed")).changed() {
+                let speed_slider = egui::Slider::new(&mut self.steps_per_frame, 1..=60).text("Speed");
+                if ui.add_enabled(!self.max_speed, speed_slider).changed() {
                     self.controller.send(ObserverCommand::SetSpeed(self.steps_per_frame));
+                }
+                if ui.checkbox(&mut self.max_speed, "Max").changed() {
+                    self.controller.send(ObserverCommand::SetMaxSpeed(self.max_speed));
                 }
                 ui.separator();
                 if ui.button("Save").clicked() {
@@ -823,6 +834,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             img.height(),
             preview_png.display()
         );
+        return Ok(());
+    }
+
+    // Export Method B showcase PNG plates (32 humanbox fauna + verbatim people + 5 generated animals)
+    if let Some(plates_dir) = args.export_method_b_plates {
+        sprites::export_method_b_deck_plates(&plates_dir)?;
+        println!("Exported Method B showcase plates to {}", plates_dir.display());
         return Ok(());
     }
 

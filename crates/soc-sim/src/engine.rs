@@ -226,8 +226,8 @@ struct ActionObjects {
     pruned_environment: bool,
     /// Morton Z-order flat uniform spatial grid of living humans (eliminates all `O(N^2)` human loops).
     human_grid: FlatSpatialGrid,
-    /// Scratch buffer reused for human grid rebuild & radius queries (zero heap allocs).
-    human_items_scratch: Vec<(u32, f64, f64)>,
+    /// Positions at the last human grid rebuild, in agent index order.
+    indexed_humans: Vec<(u32, f64, f64)>,
     /// Reusable connected-component thermal/contact island partition.
     island_partition: IslandPartition,
 }
@@ -255,7 +255,7 @@ impl ActionObjects {
             prune: Vec::new(),
             pruned_environment: false,
             human_grid: FlatSpatialGrid::new(region.size, region.patch_size_m),
-            human_items_scratch: Vec::new(),
+            indexed_humans: Vec::new(),
             island_partition: IslandPartition::default(),
         };
         for (i, a) in assemblies.iter().enumerate() {
@@ -335,16 +335,140 @@ impl ActionObjects {
         }
     }
 
+    // Infants can ride with their mothers and age into eligibility after the
+    // grid was built. Narrow queries require current positions for all eligible peers.
+    fn peer_positions_current(&self, peers: &[Peer]) -> bool {
+        self.indexed_humans.iter().all(|&(i, x, y)| {
+            let (_, pos, eligible, _) = peers[i as usize];
+            !eligible || (pos.x_m == x && pos.y_m == y)
+        })
+    }
+
     fn rebuild_human_grid(&mut self, region: &FineRegion, humans: &[HumanAgent]) {
-        self.human_items_scratch.clear();
+        self.indexed_humans.clear();
         for (i, h) in humans.iter().enumerate() {
             if h.alive {
-                self.human_items_scratch.push((i as u32, h.pos.x_m, h.pos.y_m));
+                self.indexed_humans.push((i as u32, h.pos.x_m, h.pos.y_m));
             }
         }
         self.human_grid
-            .rebuild(region.size, region.patch_size_m, &self.human_items_scratch);
+            .rebuild(region.size, region.patch_size_m, &self.indexed_humans);
     }
+}
+
+/// Only Stage 3 consumes this cache. Plants cannot grow, move, or change material
+/// until after the last waking human has eaten.
+enum ForageSearch {
+    Grid,
+    WatchForDepletion,
+    Remaining(Vec<usize>),
+}
+
+impl ForageSearch {
+    fn nearest(&mut self, ecology: &EcologyState, table: &MaterialTable, pos: WorldPos, radius: f64) -> Option<usize> {
+        const MIN_HARVEST_KG: f64 = 0.05;
+        const MAX_REMAINING: usize = 128;
+        if let Self::Remaining(items) = self {
+            let mut best: Option<(usize, f64, u64)> = None;
+            items.retain(|&i| {
+                let plant = &ecology.plants[i];
+                if plant.harvest_kg <= MIN_HARVEST_KG {
+                    return false;
+                }
+                let dx = plant.pos.x_m - pos.x_m;
+                let dy = plant.pos.y_m - pos.y_m;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= radius * radius
+                    && best.is_none_or(|(_, bd2, id)| d2 < bd2 || (d2 == bd2 && plant.id < id))
+                {
+                    best = Some((i, d2, plant.id));
+                }
+                true
+            });
+            return best.map(|(i, _, _)| i);
+        }
+
+        let edible = |p: &soc_biology::PlantIndividual| {
+            if p.harvest_kg <= MIN_HARVEST_KG {
+                return false;
+            }
+            let props = &table.get(p.harvest_mat_id).props;
+            props.bio_utility > 0.1 && body::chewable(props)
+        };
+        let target = ecology.nearest_plant_matching(pos.x_m, pos.y_m, radius.min(64.0), edible)
+            .or_else(|| ecology.nearest_plant_matching(pos.x_m, pos.y_m, radius, edible));
+        // A local miss does not imply global exhaustion. Check once per mass wake
+        // and keep the spatial grid on rich maps instead of scanning a large list.
+        if target.is_none() && matches!(self, Self::WatchForDepletion) {
+            let items: Vec<_> = ecology.plants.iter().enumerate()
+                .filter_map(|(i, p)| edible(p).then_some(i))
+                .take(MAX_REMAINING + 1)
+                .collect();
+            *self = if items.len() <= MAX_REMAINING { Self::Remaining(items) } else { Self::Grid };
+        }
+        target.map(|(i, _)| i)
+    }
+}
+
+/// A person as others perceive them: `(id, position, living and past infancy, visible distress 0..1)`.
+type Peer = (AgentId, WorldPos, bool, f32);
+
+/// Distance within which another person's distress is felt (m).
+const DISTRESS_RADIUS_M: f64 = 8.0;
+/// How much nearer a household member seems than anyone else at the same distance.
+const HOUSEHOLD_PEER_WEIGHT: f64 = 0.4;
+
+/// The company `h` turns to within `sight_m`, and the strongest distress felt from people close by.
+/// The nearest person is chosen, with household members counted as nearer than they are; ties go to
+/// the first in grid order. `narrow` allows a short search first and needs current grid positions.
+fn perceive_peers(
+    grid: Option<&FlatSpatialGrid>,
+    peers: &[Peer],
+    h: &HumanAgent,
+    sight_m: f64,
+    narrow: bool,
+) -> (Option<WorldPos>, f32) {
+    let look = |nearby: &mut dyn Iterator<Item = Peer>| {
+        let mut distress = 0.0_f32;
+        let mut best: Option<(f64, WorldPos)> = None;
+        for (id, pos, eligible, felt) in nearby {
+            if !eligible || id == h.id {
+                continue;
+            }
+            let dist = h.pos.distance_2d_m(pos);
+            if dist < DISTRESS_RADIUS_M {
+                distress = distress.max(felt * (1.0 - dist as f32 / DISTRESS_RADIUS_M as f32));
+            }
+            let weight = if crate::households::preferred_peer(h, id) { HOUSEHOLD_PEER_WEIGHT } else { 1.0 };
+            let priority = dist * weight;
+            if dist <= sight_m && best.is_none_or(|(b, _)| priority < b) {
+                best = Some((priority, pos));
+            }
+        }
+        (best, distress)
+    };
+    let Some(grid) = grid else {
+        let (best, distress) = look(&mut peers.iter().copied());
+        return (best.map(|(_, pos)| pos), distress);
+    };
+
+    // Cells are visited in row order at every radius, and nobody outside the short radius can score
+    // below `radius * weight`. A strictly better hit inside it is therefore the full search's answer,
+    // including its first-in-traversal tie break. The short radius also covers all felt distress.
+    const SHORT_M: f64 = 12.0;
+    let mut nearby = Vec::new();
+    if narrow && SHORT_M < sight_m {
+        grid.query_radius(h.pos.x_m, h.pos.y_m, SHORT_M, &mut nearby);
+        let (best, distress) = look(&mut nearby.iter().map(|&i| peers[i as usize]));
+        if let Some((priority, pos)) = best
+            && priority < SHORT_M * HOUSEHOLD_PEER_WEIGHT
+        {
+            return (Some(pos), distress);
+        }
+    }
+    grid.query_radius(h.pos.x_m, h.pos.y_m, sight_m, &mut nearby);
+    let (best, distress) = look(&mut nearby.iter().map(|&i| peers[i as usize]));
+    (best.map(|(_, pos)| pos), distress)
 }
 
 /// Complete deterministic world state.
@@ -1027,7 +1151,7 @@ impl Simulation {
     /// Canonical Merkle BLAKE3 state hash (INV-04). Parallelized across logical chunks with NEON
     /// BLAKE3 and bit-identical to [`Self::state_hash_incremental`].
     pub fn state_hash(&self) -> [u8; 32] {
-        let leaves: Vec<[u8; 32]> = if self.threads > 1 && self.region.patches.len() >= soc_core::GPU_GRID_CROSSOVER {
+        let leaves: Vec<[u8; 32]> = if self.threads > 1 && self.region.patches.len() >= soc_core::PARALLEL_GRID_CROSSOVER {
             (0..HASH_TOTAL_CHUNKS)
                 .into_par_iter()
                 .map(|ci| {
@@ -1213,7 +1337,7 @@ impl Simulation {
         let any_human_ran = due_count > 0;
         if any_human_ran {
             // === STAGE 3: Bodies & senses ===
-            self.stage3_bodies(&dts, table);
+            self.stage3_bodies(&dts, table, due_count);
 
             // === STAGE 4: Minds (parallel per-index buffer, writes intentions ONLY) ===
             let intents = self.stage4_minds_parallel(slot_end, &dts);
@@ -1720,7 +1844,7 @@ impl Simulation {
     // ------------------------------------------------------------------------------------------
 
     #[inline(never)]
-    fn stage3_bodies(&mut self, dts: &[f64], table: &MaterialTable) {
+    fn stage3_bodies(&mut self, dts: &[f64], table: &MaterialTable, due_count: usize) {
         let has_grid = self.action_objects.is_some();
         let living: Vec<(AgentId, WorldPos)> = if has_grid {
             Vec::new()
@@ -1771,6 +1895,11 @@ impl Simulation {
             .filter(|a| a.holder.is_none() && a.max_temp_k() >= 330.0)
             .map(|a| (a.instance_id, a.pos))
             .collect();
+        let mut forage = if due_count >= 256 {
+            ForageSearch::WatchForDepletion
+        } else {
+            ForageSearch::Grid
+        };
         let mut near_h: Vec<u32> = Vec::new();
         let mut nearby_warm: SmallVec<[usize; 16]> = SmallVec::new();
 
@@ -1836,7 +1965,7 @@ impl Simulation {
             // water (100% mass- & energy-conserving, zero scrap assembly proliferation). ---
             self.reflex_mouthing(idx, &held, dt_s, table);
             if dt_s >= 2.0 * 86_400.0 && !self.humans[idx].is_infant() {
-                self.sleep_island_sustain(idx, dt_s, table);
+                self.sleep_island_sustain(idx, dt_s, table, &mut forage);
             }
 
             // --- Metabolism, zero-alloc exact coupled ODE thermoregulation, breath/sweat, air exchange ---
@@ -2182,7 +2311,7 @@ impl Simulation {
     /// Exact mass- and energy-conserving sustenance for a calm sleep-island human waking from a
     /// multi-day LIQSS horizon (`dt_s >= 2 days`): drinks real local surface water and gathers real
     /// edible harvest from nearby bearing plants into the gut before coupled digestion/metabolism.
-    fn sleep_island_sustain(&mut self, idx: usize, dt_s: f64, table: &MaterialTable) {
+    fn sleep_island_sustain(&mut self, idx: usize, dt_s: f64, table: &MaterialTable, forage: &mut ForageSearch) {
         let dt_days = dt_s / 86_400.0;
         let pos = self.humans[idx].pos;
         let size = self.humans[idx].size_factor();
@@ -2243,23 +2372,11 @@ impl Simulation {
         let tissue_deficit_j = (nt * 1.02 - self.humans[idx].tissue_kg).max(0.0) * e_t;
         let mut need_assim_j = (expected_burn_j + tissue_deficit_j).min(240.0e6);
         let max_forage_r = (crate::operators::SIGHT_M * 2.2).min(f64::from(self.region.size) * self.region.patch_size_m * 0.65);
-        let near_r = 64.0f64.min(max_forage_r);
         for _ in 0..8 {
             if need_assim_j <= 0.5e6 {
                 break;
             }
-            let pred = |p: &soc_biology::PlantIndividual| {
-                if p.harvest_kg <= 0.05 {
-                    return false;
-                }
-                let props = &table.get(p.harvest_mat_id).props;
-                props.bio_utility > 0.1 && body::chewable(props)
-            };
-            let target = self
-                .ecology
-                .nearest_plant_matching(pos.x_m, pos.y_m, near_r, pred)
-                .or_else(|| self.ecology.nearest_plant_matching(pos.x_m, pos.y_m, max_forage_r, pred));
-            let Some((pli, _)) = target else {
+            let Some(pli) = forage.nearest(&self.ecology, table, pos, max_forage_r) else {
                 break;
             };
             let mat = self.ecology.plants[pli].harvest_mat_id;
@@ -2581,9 +2698,8 @@ impl Simulation {
             .take(32)
             .collect();
         let table = MaterialTable::builtin().expect("builtin 200-material table");
-        let sight_r = crate::operators::COMPANY_SIGHT_M.max(40.0);
 
-        let peer_snap: Vec<(AgentId, WorldPos, bool, f32)> = self
+        let peer_snap: Vec<Peer> = self
             .humans
             .iter()
             .map(|h| (h.id, h.pos, h.alive && !h.is_infant(), h.intero.threat_arousal.max(h.injury_0_1)))
@@ -2598,6 +2714,7 @@ impl Simulation {
             .zip(&self.humans)
             .filter(|&(&d, h)| d > 0.0 && h.alive && !h.is_infant())
             .count();
+        let narrow = active_due >= 128 && action_objects.is_some_and(|objects| objects.peer_positions_current(&peer_snap));
         let use_parallel = self.threads > 1 && active_due >= 96;
 
         let bearing_to = |from: WorldPos, to: WorldPos| -> Bearing {
@@ -2780,38 +2897,9 @@ impl Simulation {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, p)| bearing_to(h.pos, p));
 
-            let mut local_distress = 0.0_f32;
-            let mut best_peer: Option<(f64, WorldPos)> = None;
-            if let Some(objects) = action_objects {
-                let mut nearby = Vec::new();
-                objects.human_grid.query_radius(h.pos.x_m, h.pos.y_m, sight_r, &mut nearby);
-                for &oi in &nearby {
-                    let (oid, opos, adult_alive, distress) = peer_snap[oi as usize];
-                    if adult_alive && oid != h.id {
-                        let dist = h.pos.distance_2d_m(opos);
-                        if dist < 8.0 {
-                            local_distress = local_distress.max(distress * (1.0 - dist as f32 / 8.0));
-                        }
-                        let priority = if crate::households::preferred_peer(h, oid) { dist * 0.4 } else { dist };
-                        if dist <= sight_r && best_peer.is_none_or(|(bd, _)| priority < bd) {
-                            best_peer = Some((priority, opos));
-                        }
-                    }
-                }
-            } else {
-                for &(oid, opos, adult_alive, distress) in &peer_snap {
-                    if adult_alive && oid != h.id {
-                        let dist = h.pos.distance_2d_m(opos);
-                        if dist < 8.0 {
-                            local_distress = local_distress.max(distress * (1.0 - dist as f32 / 8.0));
-                        }
-                        let priority = if crate::households::preferred_peer(h, oid) { dist * 0.4 } else { dist };
-                        if dist <= sight_r && best_peer.is_none_or(|(bd, _)| priority < bd) {
-                            best_peer = Some((priority, opos));
-                        }
-                    }
-                }
-            }
+            let sight_r = crate::operators::COMPANY_SIGHT_M.max(40.0);
+            let (best_peer, local_distress) =
+                perceive_peers(action_objects.map(|o| &o.human_grid), &peer_snap, h, sight_r, narrow);
 
             let nearest_marked_entry = marked_items
                 .iter()
@@ -2851,7 +2939,7 @@ impl Simulation {
                 nearest_water,
                 nearest_shelter,
                 nearest_threat,
-                nearest_peer: best_peer.map(|(_, p)| bearing_to(h.pos, p)),
+                nearest_peer: best_peer.map(|p| bearing_to(h.pos, p)),
                 nearest_fauna,
                 nearest_loose_solid: nearest_loose.map(|(i, _)| bearing_to(h.pos, assemblies[i].pos)),
                 nearest_marked: nearest_marked_entry.map(|(_, p, _)| bearing_to(h.pos, p)),
@@ -3546,7 +3634,7 @@ impl Simulation {
     /// Visit each store for mass and energy together while preserving their summation order.
     fn conserved_stores(&self, table: &MaterialTable) -> (Inventory, f64) {
         let mut inventory = Inventory::new();
-        let region_energy: f64 = if self.threads > 1 && self.region.patches.len() >= soc_core::GPU_GRID_CROSSOVER {
+        let region_energy: f64 = if self.threads > 1 && self.region.patches.len() >= soc_core::PARALLEL_GRID_CROSSOVER {
             let partials: Vec<(Inventory, f64)> = self
                 .region
                 .patches
@@ -3852,6 +3940,26 @@ impl Simulation {
     /// Run headless until `target_days` elapsed, extinction, optional stall stop, or invariant failure.
     pub fn run_for_days(&mut self, target_days: f64, stop_on_stall: bool) -> (RunOutcome, Option<InvariantViolation>) {
         self.run_for_days_with(target_days, stop_on_stall, |_| {})
+    }
+
+    /// Run up to `max_steps` steps, reusing derived object lookups between them. `after_step` sees the
+    /// world after every step and returns `false` to end the batch early. Results are bit-identical
+    /// to calling [`Self::step`] in a loop.
+    pub fn step_batch(&mut self, max_steps: usize, mut after_step: impl FnMut(&Self, &StepResult) -> bool) {
+        self.action_objects = Some(ActionObjects::new(
+            &self.region,
+            &self.assemblies,
+            &self.humans,
+            self.next_agent_id,
+            self.next_assembly_id,
+        ));
+        for _ in 0..max_steps {
+            let res = self.step();
+            if !after_step(self, &res) {
+                break;
+            }
+        }
+        self.action_objects = None;
     }
 
     /// As [`Self::run_for_days`], calling `on_stall` once when a stall is first diagnosed (the
@@ -4386,6 +4494,79 @@ mod tests {
     }
 
     #[test]
+    fn progressive_peer_search_preserves_grid_order_and_sight_boundaries() {
+        let sim = Simulation::new(cfg(42)).unwrap();
+        let mut h = sim.humans[0].clone();
+        let pos = WorldPos::new(128.0, 128.0, 0);
+        h.pos = pos;
+        let (left_id, right_id) = (AgentId::new(900), AgentId::new(901));
+        let sight = 100.0;
+        let mut grid = FlatSpatialGrid::new(16, 16.0);
+        let mut check = |h: &HumanAgent, peers: &[Peer], expected: Option<WorldPos>| {
+            let items: Vec<_> = peers.iter().enumerate().map(|(i, p)| (i as u32, p.1.x_m, p.1.y_m)).collect();
+            grid.rebuild(16, 16.0, &items);
+            let full = perceive_peers(Some(&grid), peers, h, sight, false);
+            assert_eq!(full.0, expected);
+            assert_eq!(perceive_peers(Some(&grid), peers, h, sight, true), full);
+        };
+        for offset in [0.5, 2.0, 7.0, 12.0, 30.0, 100.0, 100.1] {
+            let left = WorldPos::new(pos.x_m - offset, pos.y_m, 0);
+            let right = WorldPos::new(pos.x_m + offset, pos.y_m, 0);
+            let mut peers = [
+                (h.id, pos, true, 1.0),
+                (AgentId::new(902), pos, false, 1.0),
+                (right_id, right, true, 0.3),
+                (left_id, left, true, 0.9),
+            ];
+            h.bond = None;
+            check(&h, &peers, (offset <= sight).then_some(left));
+            // A partner wins from further off, even from beyond the short search.
+            h.bond = Some(right_id);
+            peers[2].1 = WorldPos::new(pos.x_m + offset * 2.4, pos.y_m, 0);
+            let partner_in_sight = offset * 2.4 <= sight;
+            check(&h, &peers, if partner_in_sight { Some(peers[2].1) } else { (offset <= sight).then_some(left) });
+        }
+    }
+
+    #[test]
+    fn newly_eligible_passenger_requires_full_peer_search() {
+        let sim = Simulation::new(cfg(42)).unwrap();
+        let objects = ActionObjects::new(&sim.region, &[], &sim.humans, sim.next_agent_id, 0);
+        let mut peers: Vec<_> = sim.humans.iter().map(|h| (h.id, h.pos, true, 0.0)).collect();
+        peers[0].1.x_m += 20.0;
+        peers[0].2 = false;
+        assert!(objects.peer_positions_current(&peers));
+        peers[0].2 = true;
+        assert!(!objects.peer_positions_current(&peers));
+    }
+
+    #[test]
+    fn depleted_harvest_search_preserves_remote_food_ties_and_exhaustion() {
+        let table = MaterialTable::builtin().unwrap();
+        let mut sim = Simulation::new(cfg(42)).unwrap();
+        let ecology = &mut sim.ecology;
+        ecology.plants.truncate(3);
+        for (i, plant) in ecology.plants.iter_mut().enumerate() {
+            plant.pos = WorldPos::new(110.0 - 10.0 * i as f64, 100.0, 0);
+            plant.id = 3 - i as u64;
+            plant.harvest_kg = 1.0;
+            plant.harvest_mat_id = if i == 1 { 36 } else { 34 }; // Toxic plant between two fruit plants.
+        }
+        ecology.reindex(&sim.region);
+        let mut search = ForageSearch::WatchForDepletion;
+        assert_eq!(search.nearest(ecology, table, WorldPos::new(5.0, 5.0, 0), 80.0), None);
+        assert!(matches!(search, ForageSearch::Remaining(_)));
+        let pos = WorldPos::new(100.0, 100.0, 0);
+        for expected in [Some(2), Some(0), None] {
+            assert_eq!(search.nearest(ecology, table, pos, 10.0), expected);
+            assert_eq!(ForageSearch::Grid.nearest(ecology, table, pos, 10.0), expected);
+            if let Some(i) = expected {
+                ecology.plants[i].harvest_kg = 0.05;
+            }
+        }
+    }
+
+    #[test]
     fn inv04_determinism_straight_vs_save_reload_vs_multithread() {
         let mut sim_straight = Simulation::new(cfg(42)).unwrap();
         sim_straight.set_threads(1);
@@ -4417,6 +4598,38 @@ mod tests {
 
         assert_eq!(hash_straight, hash_reloaded, "save/reload hash mismatch!");
         assert_eq!(hash_straight, hash_mt, "1-thread vs 8-thread hash mismatch!");
+    }
+
+    /// Grids at or above `PARALLEL_GRID_CROSSOVER` split per-patch work across threads.
+    #[test]
+    fn inv04_parallel_grid_is_independent_of_thread_count() {
+        let mut big = cfg(7);
+        big.fine_grid_size = 128;
+        let start = Simulation::new(big).unwrap();
+        let hash_with = |threads: usize| {
+            let mut sim = start.clone();
+            sim.set_threads(threads);
+            for _ in 0..60 {
+                assert!(sim.step().violation.is_none());
+            }
+            sim.state_hash()
+        };
+        let one = hash_with(1);
+        assert_eq!(one, hash_with(2), "1-thread vs 2-thread hash mismatch!");
+        assert_eq!(one, hash_with(8), "1-thread vs 8-thread hash mismatch!");
+    }
+
+    #[test]
+    fn step_batch_matches_single_steps_and_stops_on_request() {
+        let mut single = Simulation::new(cfg(42)).unwrap();
+        let mut batched = single.clone();
+        for _ in 0..25 {
+            single.step();
+        }
+        batched.step_batch(100, |sim, _| sim.time.tick < 25);
+        assert_eq!(batched.time.tick, 25);
+        assert_eq!(single.state_hash(), batched.state_hash());
+        assert!(batched.action_objects.is_none());
     }
 
     #[test]
