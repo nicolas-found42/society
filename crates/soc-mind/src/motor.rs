@@ -301,8 +301,8 @@ impl MotorHabit {
     pub fn hash_into(&self, h: &mut CanonicalHasher) {
         h.write_u8(self.trigger_context);
         h.write_u8(self.step_len);
-        for i in 0..(usize::from(self.step_len).min(4)) {
-            self.steps[i].hash_into(h);
+        for step in self.steps.iter().take(usize::from(self.step_len)) {
+            step.hash_into(h);
         }
         h.write_u16(self.reinforcements);
         h.write_f32(self.mean_fe_reduction);
