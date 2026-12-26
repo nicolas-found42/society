@@ -1,5 +1,6 @@
 mod controller;
 mod fauna_gen;
+mod flora_sprites;
 mod render;
 mod schematics;
 mod setup;

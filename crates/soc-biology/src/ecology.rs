@@ -1,10 +1,13 @@
 // Parallel fixed-size arrays (body composition) are indexed together.
 #![allow(clippy::needless_range_loop)]
+use crate::bands::{BandPlant, for_each_band};
+use crate::habitat::{CropLoss, crop_losses};
 use crate::genome::{FaunaGenome, FaunaNeuralReflex, FloraGenome};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use soc_core::{CanonicalHasher, Inventory, MassLedger, SplitMix64, WorldPos};
 use soc_matter::{MaterialTable, chem};
-use soc_world::FineRegion;
+use soc_world::{FineRegion, WorldPatch};
 
 /// Body composition of every animal: muscle/fat, hide or fiber, bone (mass fractions).
 pub const ANIMAL_MEAT_SHARE: f64 = 0.75;
@@ -70,6 +73,11 @@ impl PlantIndividual {
         self.generation >= 1 && self.genome.harvest_is_edible() && self.genome.shattering_0_1() < 0.55
     }
 
+    /// Whether so little is left that the plant returns to the ground.
+    fn has_withered(&self) -> bool {
+        self.biomass_kg() < 1e-4
+    }
+
     fn sync(&mut self) {
         self.maturity_0_1 = (self.body_kg / self.structural_kg().max(1e-6)).clamp(0.0, 1.0) as f32;
     }
@@ -99,8 +107,8 @@ impl PlantIndividual {
     }
 
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
-        inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(self.body_mat_id), self.body_kg);
-        inv.add_scaled_elements(&soc_matter::archetype_elem_fracs(self.harvest_mat_id), self.harvest_kg);
+        inv.add_sparse_elements(soc_matter::archetype_elem_sparse(self.body_mat_id), self.body_kg);
+        inv.add_sparse_elements(soc_matter::archetype_elem_sparse(self.harvest_mat_id), self.harvest_kg);
     }
 
     pub fn chemical_energy_j(&self, table: &MaterialTable) -> f64 {
@@ -323,6 +331,163 @@ fn digest(
     Some(terms)
 }
 
+/// What one ecology step did to one plant, booked afterwards in plant order.
+#[derive(Debug, Default)]
+struct PlantOutcome {
+    /// Signed mass changes `(material, kg)` of its reactions.
+    terms: SmallVec<[(u16, f64); 4]>,
+    /// Ready to drop seed this step.
+    ripe: bool,
+    withered: bool,
+}
+
+/// Buffers reused between ecology steps. Derived: never saved, compared, or cloned.
+#[derive(Debug, Default)]
+struct EcologyScratch {
+    outcomes: Vec<PlantOutcome>,
+    crop_losses: Vec<CropLoss>,
+}
+
+impl Clone for EcologyScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for EcologyScratch {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Growth, frost die-back, and seedling establishment over one ecology step.
+struct GrowthStep<'a> {
+    dt_days: f64,
+    solar_mean_w_m2: f32,
+    table: &'a MaterialTable,
+}
+
+impl GrowthStep<'_> {
+    /// Step `plants` in order on `patches`, then refresh the patches they drew from.
+    fn grow_band(&self, plants: &mut dyn Iterator<Item = BandPlant<PlantOutcome>>, patches: &mut [WorldPatch]) {
+        let mut touched = vec![false; patches.len()];
+        for BandPlant { cell, plant, out } in plants {
+            touched[cell] |= self.grow(plant, &mut patches[cell], out);
+        }
+        for (patch, _) in patches.iter_mut().zip(touched).filter(|&(_, touched)| touched) {
+            patch.sync();
+        }
+    }
+
+    /// Returns whether the plant exchanged matter with `patch` in a way that needs a refresh.
+    fn grow(&self, p: &mut PlantIndividual, patch: &mut WorldPatch, out: &mut PlantOutcome) -> bool {
+        let (dt_days, table) = (self.dt_days, self.table);
+        out.terms.clear();
+        out.ripe = false;
+        let mut touched = false;
+        let yield_cap = p.max_yield_kg();
+        let struct_kg = p.structural_kg();
+        if patch.air.temp_k < p.genome.frost_tolerance_k() {
+            for (mat, kg) in p.take_frost_loss(dt_days) {
+                if kg <= 0.0 {
+                    continue;
+                }
+                let d = patch.decompose(mat, kg, table);
+                out.terms.extend([
+                    (mat, -(d.input_kg - d.left_kg)),
+                    (chem::pool::SOIL_ORGANIC, d.to_soil_kg),
+                    (chem::pool::OXYGEN, -d.o2_kg),
+                    (chem::pool::CARBON_DIOXIDE, d.co2_kg),
+                    (chem::pool::WATER, d.h2o_kg),
+                ]);
+            }
+        } else {
+            let eff_sun = if dt_days >= 0.4 {
+                patch.sunlight_w_m2.max(self.solar_mean_w_m2)
+            } else {
+                patch.sunlight_w_m2
+            };
+            if eff_sun > 0.0 {
+                let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
+                let drought_buf = 0.20 * p.genome.drought_tolerance_0_1();
+                let moist = (patch.ground.soil_moisture_0_1 + drought_buf).clamp(0.02, 1.0);
+                let soil_f = f64::from(moist * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
+                let want = f64::from(p.genome.growth_rate()) * yield_cap * sun_f * soil_f * 0.3 * dt_days;
+                let into_body = p.body_kg < struct_kg;
+                let room = if into_body { struct_kg - p.body_kg } else { yield_cap * 1.4 - p.harvest_kg };
+                let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
+                let mut kg = want.min(room.max(0.0));
+                let e = if kg > 1e-9 { e_of(table, mat) } else { 0.0 };
+                if e > 0.0 {
+                    let mut ph = chem::photosynthesis(kg, e);
+                    let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
+                        .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
+                        .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
+                        .min(1.0);
+                    if limit < 1.0 {
+                        kg *= limit.max(0.0);
+                        ph = chem::photosynthesis(kg, e);
+                    }
+                    if kg > 1e-9 {
+                        patch.air.co2_kg -= ph.co2_kg;
+                        patch.ground.soil_water_kg -= ph.h2o_kg;
+                        patch.air.o2_kg += ph.o2_kg;
+                        patch.heat_j -= ph.heat_j;
+                        touched = true;
+                        if into_body {
+                            p.body_kg += kg;
+                        } else {
+                            p.harvest_kg += kg;
+                        }
+                        out.terms.extend([
+                            (chem::pool::CARBON_DIOXIDE, -ph.co2_kg),
+                            (chem::pool::WATER, -ph.h2o_kg),
+                            (mat, kg),
+                            (chem::pool::OXYGEN, ph.o2_kg),
+                        ]);
+                    }
+                }
+                out.ripe = p.maturity_0_1 > 0.90 && p.harvest_kg > 0.2;
+            }
+        }
+        // A seedling builds its first stem from the seed's own reserves. A ripe plant is far past this
+        // size, so dropping its seed after the whole band has grown cannot change this branch.
+        if p.body_kg < struct_kg && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
+            debug_assert!(!out.ripe, "a plant below 0.05 kg cannot be ripe");
+            let kg = p.harvest_kg.min(0.01 * dt_days.max(0.0) + 0.005);
+            let e_h = e_of(table, p.harvest_mat_id);
+            let e_b = e_of(table, p.body_mat_id);
+            if e_b > 0.0 && kg > 1e-9 {
+                let to_body = (kg * e_h / e_b).min(kg);
+                let rest = kg - to_body;
+                let heat = kg * e_h - to_body * e_b;
+                let o2 = heat / chem::THORNTON_J_PER_KG_O2;
+                if o2 <= patch.air.o2_kg * 0.5 {
+                    let products = rest + o2;
+                    let co2 = products * chem::CO2_PRODUCT_SHARE;
+                    p.harvest_kg -= kg;
+                    p.body_kg += to_body;
+                    patch.air.o2_kg -= o2;
+                    patch.air.co2_kg += co2;
+                    patch.ground.soil_water_kg += products - co2;
+                    patch.heat_j += heat;
+                    touched = true;
+                    out.terms.extend([
+                        (p.harvest_mat_id, -kg),
+                        (p.body_mat_id, to_body),
+                        (chem::pool::OXYGEN, -o2),
+                        (chem::pool::CARBON_DIOXIDE, co2),
+                        (chem::pool::WATER, products - co2),
+                    ]);
+                }
+            }
+        }
+        p.sync();
+        out.withered = p.has_withered();
+        touched
+    }
+}
+
 /// Spatial bucket index of plant positions (plants never move). It is a derived cache: never
 /// saved or hashed, rebuilt whenever the plant list changes length.
 #[derive(Debug, Clone, Default)]
@@ -379,6 +544,8 @@ pub struct EcologyState {
     pub cultivated_harvests: u32,
     pub tamed_births: u32,
     pub hunting_pressure: crate::wildlife::HuntingPressure,
+    #[serde(skip)]
+    scratch: EcologyScratch,
 }
 
 impl EcologyState {
@@ -479,6 +646,7 @@ impl EcologyState {
             cultivated_harvests: 0,
             tamed_births: 0,
             hunting_pressure: Default::default(),
+            scratch: EcologyScratch::default(),
         }
     }
 
@@ -662,7 +830,7 @@ impl EcologyState {
         table: &MaterialTable,
         mass_ledger: &mut MassLedger,
     ) -> f64 {
-        self.step_ecology_in_habitat(region, dt_s, plant_rng, animal_rng, table, mass_ledger, &Default::default())
+        self.step_ecology_in_habitat(region, dt_s, plant_rng, animal_rng, table, mass_ledger, &Default::default(), 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -675,6 +843,7 @@ impl EcologyState {
         table: &MaterialTable,
         mass_ledger: &mut MassLedger,
         habitat: &crate::habitat::FaunaHabitat,
+        threads: usize,
     ) -> f64 {
         let dt_days = dt_s / 86_400.0;
         if dt_days <= 0.0 {
@@ -683,150 +852,20 @@ impl EcologyState {
         let world_span = f64::from(region.size) * region.patch_size_m;
 
         // 1. Plants: photosynthesis (CO2 + water + absorbed sunlight -> tissue + O2), frost die-back.
-        let mut new_plants = Vec::new();
-        let plant_len = self.plants.len();
-        let cap = plant_capacity(region);
+        let growth = GrowthStep { dt_days, solar_mean_w_m2: region.solar_mean_w_m2 as f32, table };
+        let mut outcomes = std::mem::take(&mut self.scratch.outcomes);
+        for_each_band(&mut self.plants, &mut outcomes, region, threads, |plants, patches, _| growth.grow_band(plants, patches));
+
+        // 2. Book the growth in plant order, which keeps the ledger sums independent of the bands.
         let mut slot_deltas = [0.0f64; 201];
         let mut any_rx = false;
-        let mut touched_patches = vec![false; region.patches.len()];
-        for p in &mut self.plants {
-            let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
-            let patch = &mut region.patches[pi];
-            let temp_k = patch.air.temp_k;
-            let yield_cap = p.max_yield_kg();
-            let struct_kg = p.structural_kg();
-            if temp_k < p.genome.frost_tolerance_k() {
-                for (mat, kg) in p.take_frost_loss(dt_days) {
-                    if kg <= 0.0 {
-                        continue;
-                    }
-                    let d = patch.decompose(mat, kg, table);
-                    slot_deltas[usize::from(mat)] -= d.input_kg - d.left_kg;
-                    slot_deltas[usize::from(chem::pool::SOIL_ORGANIC)] += d.to_soil_kg;
-                    slot_deltas[usize::from(chem::pool::OXYGEN)] -= d.o2_kg;
-                    slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] += d.co2_kg;
-                    slot_deltas[usize::from(chem::pool::WATER)] += d.h2o_kg;
-                    any_rx = true;
-                }
-            } else {
-                let eff_sun = if dt_days >= 0.4 {
-                    patch.sunlight_w_m2.max(region.solar_mean_w_m2 as f32)
-                } else {
-                    patch.sunlight_w_m2
-                };
-                if eff_sun > 0.0 {
-                    let sun_f = f64::from(eff_sun / 500.0).clamp(0.0, 1.3);
-                    let drought_buf = 0.20 * p.genome.drought_tolerance_0_1();
-                    let moist = (patch.ground.soil_moisture_0_1 + drought_buf).clamp(0.02, 1.0);
-                    let soil_f = f64::from(moist * (0.3 + 0.7 * patch.ground.soil_fertility_0_1)).clamp(0.02, 1.0);
-                    let want = f64::from(p.genome.growth_rate()) * yield_cap * sun_f * soil_f * 0.3 * dt_days;
-                    let into_body = p.body_kg < struct_kg;
-                    let room = if into_body { struct_kg - p.body_kg } else { yield_cap * 1.4 - p.harvest_kg };
-                    let mat = if into_body { p.body_mat_id } else { p.harvest_mat_id };
-                    let e = e_of(table, mat);
-                    let mut kg = want.min(room.max(0.0));
-                    if kg > 1e-9 && e > 0.0 {
-                        let mut ph = chem::photosynthesis(kg, e);
-                        let limit = (patch.air.co2_kg * 0.5 / ph.co2_kg)
-                            .min(patch.ground.soil_water_kg * 0.5 / ph.h2o_kg.max(1e-12))
-                            .min(patch.heat_j * 0.001 / ph.heat_j.max(1e-12))
-                            .min(1.0);
-                        if limit < 1.0 {
-                            kg *= limit.max(0.0);
-                            ph = chem::photosynthesis(kg, e);
-                        }
-                        if kg > 1e-9 {
-                            patch.air.co2_kg -= ph.co2_kg;
-                            patch.ground.soil_water_kg -= ph.h2o_kg;
-                            patch.air.o2_kg += ph.o2_kg;
-                            patch.heat_j -= ph.heat_j;
-                            touched_patches[pi] = true;
-                            if into_body {
-                                p.body_kg += kg;
-                            } else {
-                                p.harvest_kg += kg;
-                            }
-                            slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] -= ph.co2_kg;
-                            slot_deltas[usize::from(chem::pool::WATER)] -= ph.h2o_kg;
-                            slot_deltas[usize::from(mat)] += kg;
-                            slot_deltas[usize::from(chem::pool::OXYGEN)] += ph.o2_kg;
-                            any_rx = true;
-                        }
-                    }
-                    // Natural seed dispersal scales continuously with the `shattering_0_1` gene,
-                    // with boosted pioneer regrowth onto recovering deforested land!
-                    let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
-                    let mut shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
-                    if p.genome.lignin_alloc() >= 0.35
-                        && patch.ground.deforestation_0_1 > 0.05
-                        && patch.ground.deforestation_0_1 < 0.70
-                    {
-                        shatter_rate *= 2.2;
-                    }
-                    if p.maturity_0_1 > 0.90
-                        && p.harvest_kg > 0.2
-                        && plant_len + new_plants.len() < cap
-                        && f64::from(plant_rng.next_f32()) < shatter_rate * dt_days
-                    {
-                        let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
-                        let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
-                        let child_genome = FloraGenome::inherit(&p.genome, &p.genome, 1.0, plant_rng);
-                        p.harvest_kg -= seed_kg;
-                        if p.genome.lignin_alloc() >= 0.35 {
-                            patch.ground.deforestation_0_1 = (patch.ground.deforestation_0_1 - 0.08).max(0.0);
-                        }
-                        let mut child = PlantIndividual {
-                            id: self.next_entity_id,
-                            pos: WorldPos::new(nx, ny, 0),
-                            genome: child_genome,
-                            body_kg: 0.0,
-                            harvest_kg: seed_kg,
-                            // Keep seed elemental identity exact on handoff (conserving all 24 elements).
-                            body_mat_id: child_genome.stem_archetype_id(),
-                            harvest_mat_id: p.harvest_mat_id,
-                            maturity_0_1: 0.0,
-                            generation: p.generation.saturating_add(1),
-                        };
-                        child.sync();
-                        new_plants.push(child);
-                        self.next_entity_id += 1;
-                    }
-                }
+        let mut any_withered = false;
+        for outcome in &outcomes {
+            for &(id, dm) in &outcome.terms {
+                slot_deltas[usize::from(id)] += dm;
+                any_rx = true;
             }
-            if p.body_kg < struct_kg && p.harvest_kg > 0.0 && p.body_kg < 0.05 {
-                let kg = p.harvest_kg.min(0.01 * dt_days.max(0.0) + 0.005);
-                let e_h = e_of(table, p.harvest_mat_id);
-                let e_b = e_of(table, p.body_mat_id);
-                if e_b > 0.0 && kg > 1e-9 {
-                    let to_body = (kg * e_h / e_b).min(kg);
-                    let rest = kg - to_body;
-                    let heat = kg * e_h - to_body * e_b;
-                    let o2 = heat / chem::THORNTON_J_PER_KG_O2;
-                    if o2 <= patch.air.o2_kg * 0.5 {
-                        let products = rest + o2;
-                        let co2 = products * chem::CO2_PRODUCT_SHARE;
-                        p.harvest_kg -= kg;
-                        p.body_kg += to_body;
-                        patch.air.o2_kg -= o2;
-                        patch.air.co2_kg += co2;
-                        patch.ground.soil_water_kg += products - co2;
-                        patch.heat_j += heat;
-                        touched_patches[pi] = true;
-                        slot_deltas[usize::from(p.harvest_mat_id)] -= kg;
-                        slot_deltas[usize::from(p.body_mat_id)] += to_body;
-                        slot_deltas[usize::from(chem::pool::OXYGEN)] -= o2;
-                        slot_deltas[usize::from(chem::pool::CARBON_DIOXIDE)] += co2;
-                        slot_deltas[usize::from(chem::pool::WATER)] += products - co2;
-                        any_rx = true;
-                    }
-                }
-            }
-            p.sync();
-        }
-        for (pi, &dirty) in touched_patches.iter().enumerate() {
-            if dirty {
-                region.patches[pi].sync();
-            }
+            any_withered |= outcome.withered;
         }
         if any_rx {
             let mut terms: Vec<(u16, f64)> = slot_deltas
@@ -838,24 +877,81 @@ impl EcologyState {
                 chem::book_reaction(mass_ledger, &mut terms);
             }
         }
-        if !new_plants.is_empty() {
-            self.plants.extend(new_plants);
-        }
-        let before = self.plants.len();
-        for p in self.plants.iter().filter(|p| p.biomass_kg() < 1e-4) {
+
+        // 3. Natural seed dispersal scales continuously with the `shattering_0_1` gene, with boosted
+        // pioneer regrowth onto recovering deforested land! It draws from one random stream and heals
+        // the clearing it lands on, so ripe plants take their turns in plant order. Growth reads neither.
+        let mut new_plants = Vec::new();
+        let plant_len = self.plants.len();
+        let cap = plant_capacity(region);
+        for (p, _) in self.plants.iter_mut().zip(&outcomes).filter(|(_, o)| o.ripe) {
+            let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
+            let woody = p.genome.lignin_alloc() >= 0.35;
             let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
-            for (mat, kg) in [(p.body_mat_id, p.body_kg), (p.harvest_mat_id, p.harvest_kg)] {
-                region.patches[pi].ground.add_deposit(mat, kg);
+            let deforestation = &mut region.patches[pi].ground.deforestation_0_1;
+            let mut shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+            if woody && *deforestation > 0.05 && *deforestation < 0.70 {
+                shatter_rate *= 2.2;
+            }
+            if plant_len + new_plants.len() < cap && f64::from(plant_rng.next_f32()) < shatter_rate * dt_days {
+                let nx = (p.pos.x_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
+                let child_genome = FloraGenome::inherit(&p.genome, &p.genome, 1.0, plant_rng);
+                p.harvest_kg -= seed_kg;
+                if woody {
+                    *deforestation = (*deforestation - 0.08).max(0.0);
+                }
+                let mut child = PlantIndividual {
+                    id: self.next_entity_id,
+                    pos: WorldPos::new(nx, ny, 0),
+                    genome: child_genome,
+                    body_kg: 0.0,
+                    harvest_kg: seed_kg,
+                    // Keep seed elemental identity exact on handoff (conserving all 24 elements).
+                    body_mat_id: child_genome.stem_archetype_id(),
+                    harvest_mat_id: p.harvest_mat_id,
+                    maturity_0_1: 0.0,
+                    generation: p.generation.saturating_add(1),
+                };
+                child.sync();
+                new_plants.push(child);
+                self.next_entity_id += 1;
             }
         }
-        self.plants.retain(|p| p.biomass_kg() >= 1e-4);
-        if self.plants.len() != before || self.plant_grid.len != self.plants.len() {
+        self.scratch.outcomes = outcomes;
+        let grown = !new_plants.is_empty();
+        self.plants.extend(new_plants);
+        // A seed always outweighs the withering limit, so only plants that shrank can be removed.
+        if any_withered {
+            for p in self.plants.iter().filter(|p| p.has_withered()) {
+                let pi = region.patch_index_at_pos(p.pos.x_m, p.pos.y_m);
+                for (mat, kg) in [(p.body_mat_id, p.body_kg), (p.harvest_mat_id, p.harvest_kg)] {
+                    region.patches[pi].ground.add_deposit(mat, kg);
+                }
+            }
+            self.plants.retain(|p| !p.has_withered());
+        }
+        if grown || any_withered || self.plant_grid.len != self.plants.len() {
             self.reindex(region);
         }
 
+        let mut losses = std::mem::take(&mut self.scratch.crop_losses);
+        crop_losses(&mut self.plants, region, dt_days, table, threads, &mut losses);
         let mut flux = EcoFlux::default();
-        crate::habitat::crop_losses(&mut self.plants, region, dt_days, table, &mut flux);
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, habitat);
+        let mut book_losses = || {
+            for mut terms in losses.iter().filter_map(CropLoss::terms) {
+                chem::book_reaction(mass_ledger, &mut terms);
+            }
+        };
+        let mut animals = || self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, habitat);
+        // Animals never touch the ledger, so the losses can be booked while they move.
+        if threads > 1 {
+            rayon::join(book_losses, animals);
+        } else {
+            book_losses();
+            animals();
+        }
+        self.scratch.crop_losses = losses;
         for mut r in flux.reactions {
             chem::book_reaction(mass_ledger, &mut r);
         }
@@ -1023,7 +1119,8 @@ impl EcologyState {
             self.reindex(region);
         }
 
-        crate::habitat::crop_losses(&mut self.plants, region, dt_days, table, &mut flux);
+        crop_losses(&mut self.plants, region, dt_days, table, 1, &mut self.scratch.crop_losses);
+        flux.reactions.extend(self.scratch.crop_losses.iter().filter_map(|loss| loss.terms().map(Vec::from)));
         self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, &Default::default());
         flux
     }
@@ -1500,7 +1597,7 @@ mod tests {
             patch.air.temp_k = 298.0;
             let soil = patch.ground.soil_organic_kg;
             let energy = region.stored_energy_j(table) + plant.chemical_energy_j(table);
-            crate::habitat::crop_losses(std::slice::from_mut(&mut plant), &mut region, 4.0, table, &mut Default::default());
+            crop_losses(std::slice::from_mut(&mut plant), &mut region, 4.0, table, 1, &mut Vec::new());
             let end = region.stored_energy_j(table) + plant.chemical_energy_j(table);
             assert!((end - energy).abs() < 1.0);
             (plant.harvest_kg, region.patches[pi].ground.soil_organic_kg - soil)

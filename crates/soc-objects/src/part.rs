@@ -10,7 +10,7 @@ use crate::cavity::CavityState;
 use crate::marks::SurfaceMarkGrid;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use soc_core::{AgentId, AssemblyId, CanonicalHasher, Inventory, NUM_ELEMENTS, PartId, SkinZone, WorldPos};
+use soc_core::{AgentId, AssemblyId, CanonicalHasher, Inventory, PartId, SkinZone, WorldPos};
 use soc_matter::{
     FRACS_WATER, MaterialMix, MaterialProps, MaterialTable, MatterSample, MicrobePopulation,
     archetype_sample, chem, describe_material_props,
@@ -676,8 +676,8 @@ impl PhysicalPart {
     pub fn physical_hash(&self) -> u64 {
         let mut h = CanonicalHasher::new();
         let dry = self.dry_kg().max(1e-15);
-        for i in 0..NUM_ELEMENTS {
-            let q = ((self.matter.elem_kg[i] / dry) * 50.0).round() as u16;
+        for kg in &self.matter.elem_kg {
+            let q = ((kg / dry) * 50.0).round() as u16;
             h.write_u16(q);
         }
         h.write_u16((self.matter.bonds.metallic * 20.0).round() as u16);

@@ -363,12 +363,8 @@ impl LatentWorldModel {
                 if self.belief_z[z_idx] != 0.0 {
                     return false;
                 }
-                for m in 0..MOTOR_PRIMITIVE_COUNT {
-                    for i in 0..INTERO_DIM {
-                        if self.w_intero[m][i][z_idx] != 0.0 {
-                            return false;
-                        }
-                    }
+                if self.w_intero.iter().flatten().any(|w| w[z_idx] != 0.0) {
+                    return false;
                 }
             }
         }
@@ -376,16 +372,8 @@ impl LatentWorldModel {
     }
 
     pub fn active_learned_links(&self) -> usize {
-        let mut count = 0usize;
-        for m in 0..MOTOR_PRIMITIVE_COUNT {
-            for i in 0..INTERO_DIM {
-                let mag: f32 = self.w_intero[m][i].iter().map(|v| v.abs()).sum();
-                if mag > 0.06 {
-                    count += 1;
-                }
-            }
-        }
-        count
+        let magnitude = |w: &[f32]| w.iter().map(|v| v.abs()).sum::<f32>();
+        self.w_intero.iter().flatten().filter(|w| magnitude(&w[..]) > 0.06).count()
     }
 
     pub fn hash_into(&self, h: &mut CanonicalHasher) {
@@ -896,8 +884,8 @@ impl AgentMind {
         h.write_u8(self.surprise_cursor);
         h.write_u8(self.recently_woken_channel.unwrap_or(255));
         h.write_u8(self.recent_chain_len);
-        for i in 0..usize::from(self.recent_chain_len).min(2) {
-            self.recent_chain[i].hash_into(h);
+        for action in self.recent_chain.iter().take(usize::from(self.recent_chain_len).min(2)) {
+            action.hash_into(h);
         }
     }
 }

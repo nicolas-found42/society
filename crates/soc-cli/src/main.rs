@@ -53,7 +53,8 @@ enum Commands {
         run_mode: Option<String>,
         #[arg(long, default_value_t = 365.0)]
         days: f64,
-        #[arg(long, default_value_t = 1)]
+        /// Worker threads, up to 4. The result is the same for any number.
+        #[arg(long, default_value_t = soc_sim::default_threads())]
         threads: usize,
         #[arg(long)]
         save_out: Option<PathBuf>,
@@ -91,7 +92,8 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 120)]
         steps: u64,
-        #[arg(long, default_value_t = 18)]
+        /// Worker threads to compare with one thread, up to 4.
+        #[arg(long, default_value_t = soc_sim::MAX_THREADS)]
         threads: usize,
     },
     /// Deterministic Primitive Physics Lab verifying physical, chemical, thermal, hydraulic, biological, and electrical mechanisms.
@@ -125,7 +127,7 @@ enum Commands {
         /// Optional single founder count to benchmark; when omitted runs the full 12, 64, and 500 founder suite.
         #[arg(long)]
         founders: Option<u16>,
-        /// Worker thread count (defaults to available hardware parallelism).
+        /// Worker threads, up to 4 (defaults to one per core).
         #[arg(long)]
         threads: Option<usize>,
     },
@@ -891,6 +893,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::DeterminismAudit { seed, steps, threads } => {
+            let threads = threads.clamp(1, soc_sim::MAX_THREADS);
             let t0 = Instant::now();
             record_op_started(
                 &ctx,
@@ -1319,11 +1322,7 @@ fn main() -> ExitCode {
             threads,
         } => {
             let t0 = Instant::now();
-            let worker_threads = threads.unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1)
-            });
+            let worker_threads = threads.unwrap_or_else(soc_sim::default_threads).clamp(1, soc_sim::MAX_THREADS);
             let profiles: Vec<u16> = match founders {
                 Some(n) => vec![n],
                 None => vec![12, 64, 500],

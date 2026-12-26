@@ -146,7 +146,7 @@ cargo clippy --workspace --all-targets
 
 # Release verification gates
 ./target/release/society-cli validate-materials
-./target/release/society-cli determinism-audit --seed 42 --steps 200 --threads 8
+./target/release/society-cli determinism-audit --seed 42 --steps 200 --threads 4
 ./target/release/society-cli fuzz-tools --trials 5000 --seed 2026</code></pre>
       <p>
         <a href="reference.html#ref-cli-fuzz-tools"><code>fuzz-tools</code></a> tests 5,000 random trials across four physical domains: cutting pressure/waste/stamina, thermal energy monotonicity, brittle fracture vs. ductile work-hardening, and electrolyte battery voltage vs. <code>Rx</code> gap.

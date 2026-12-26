@@ -4,10 +4,10 @@
 //! Three seamless strictly-2D semantic zoom tiers driven by `Camera2D::px_per_patch`:
 //! 1. **Regional Cartographic (`< 12 px/patch`):** Bilinear hillshaded elevation relief, hypsometric
 //!    tinting, elevation contour isolines, geological outcrop hatching, variable-width discharge-scaled
-//!    river ribbons with flow chevrons, canopy stipple clusters, wind streamlines, cloud/rain/smoke
+//!    river ribbons with flow chevrons, pixel plant icons, wind streamlines, cloud/rain/smoke
 //!    fronts, and warm-light settlement halos.
-//! 2. **Settlement & Ecological (`12..64 px/patch`):** Genome-parameterized 2D botanical sprites
-//!    (lignified trunks, branching canopy, ripening fruit/grain clusters, frost browning), procedural
+//! 2. **Settlement & Ecological (`12..64 px/patch`):** Pixel plants picked from each genome (trees,
+//!    fruit, grain, reeds, bitter herbs; ripening harvests, frost browning), procedural
 //!    2D animal silhouettes scaled by mass/coat/gait, multi-part built assemblies with **automatic
 //!    interior roof cutaway**, glowing hearths/smoke, vessel liquid fills, and mechanical/MNA links.
 //! 3. **Close-Up Embodied Tactical (`> 64 px/patch`):** Articulated 2D human vector figures with
@@ -15,6 +15,7 @@
 //!    held `AssemblyInstance`s, animated `MotorPrimitive` actions, layered worn `SkinZone` garments,
 //!    wound/shiver/sweat indicators, concentric acoustic wave rings, and visible `16×16` glyph marks.
 
+use crate::flora_sprites::{draw_pixel_plant, draw_plant_icon};
 use crate::sprites::{draw_humanbox_human, draw_pixel_fauna_animal};
 use soc_biology::PlantIndividual;
 use soc_core::{AgentId, AssemblyId};
@@ -818,7 +819,7 @@ fn render_atmosphere_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Came
 }
 
 // =================================================================================================
-// Pass 4: Flora — Regional Canopy Stipples & Genome-Parameterized 2D Botanical Sprites
+// Pass 4: Flora — Pixel Plants Picked From Each Genome
 // =================================================================================================
 
 fn render_flora_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D, tier: ZoomTier) {
@@ -826,87 +827,42 @@ fn render_flora_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
 
+    let mut visible: Vec<(f32, f32, &PlantIndividual)> = Vec::new();
     for plant in &sim.ecology.plants {
         if plant.body_kg < 0.05 {
             continue;
         }
         let (sx, sy) = cam.world_to_px(plant.pos.x_m, plant.pos.y_m, patch_m, w, h);
-        if sx < -24.0 || sy < -24.0 || sx > (w as f32) + 24.0 || sy > (h as f32) + 24.0 {
+        if sx < -48.0 || sy < -48.0 || sx > (w as f32) + 48.0 || sy > (h as f32) + 48.0 {
             continue;
         }
+        visible.push((sy, sx, plant));
+    }
+    // Back to front, so nearer plants stand in front of the ones behind them.
+    visible.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.id.cmp(&b.2.id)));
+
+    let scale = sprite_scale(cam, tier);
+    for (sy, sx, plant) in visible {
         let pi = sim.region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
         let temp_k = sim.region.patches[pi].air.temp_k;
-        draw_plant_sprite(img, plant, sx, sy, cam.px_per_patch, temp_k, tier);
+        if tier == ZoomTier::RegionalCartographic {
+            draw_plant_icon(img, plant, (sx, sy), cam.px_per_patch, temp_k);
+        } else {
+            draw_pixel_plant(img, plant, (sx, sy), scale, temp_k);
+        }
     }
 }
 
-fn draw_plant_sprite(
-    img: &mut image::RgbImage,
-    plant: &PlantIndividual,
-    sx: f32,
-    sy: f32,
-    px_per_patch: f32,
-    temp_k: f32,
-    tier: ZoomTier,
-) {
-    let lignin = plant.genome.lignin_alloc();
-    let hue = plant.genome.genes[17];
-    let frost = ((278.0 - temp_k) / 14.0).clamp(0.0, 1.0);
-    let base_leaf = lerp_rgb([56, 118, 48], [34, 86, 58], hue);
-    let canopy_col = lerp_rgb(base_leaf, [138, 108, 62], frost * 0.72);
-    let canopy_hi = scale_rgb(canopy_col, 1.22);
-    let canopy_lo = scale_rgb(canopy_col, 0.72);
-
-    let size_norm = (plant.structural_kg().cbrt() as f32 / 5.5).clamp(0.28, 1.35) * (0.45 + 0.55 * plant.maturity_0_1);
-
-    match tier {
-        ZoomTier::RegionalCartographic => {
-            // Subtle organic stipple cluster scaled by plant canopy!
-            let r = (size_norm * px_per_patch * 0.14).clamp(1.1, 3.2) * MODEL_SCALE;
-            draw_disc_blend(img, sx + 0.6, sy + 0.7, r, [20, 34, 20], 0.22);
-            draw_disc_blend(img, sx, sy, r, canopy_col, 0.62);
-        }
-        ZoomTier::SettlementEcological | ZoomTier::CloseUpTactical => {
-            let scale = if tier == ZoomTier::CloseUpTactical { 0.16 } else { 0.15 };
-            let r = (size_norm * px_per_patch * scale).clamp(2.4, 20.0) * MODEL_SCALE;
-
-            // Soft SE ground cast shadow
-            draw_disc_blend(img, sx + r * 0.35, sy + r * 0.42, r * 0.95, [18, 24, 18], 0.28);
-
-            // Woody trunk/stem for lignified trees & bushes
-            if lignin > 0.25 {
-                let trunk_w = (r * (0.14 + 0.20 * lignin)).clamp(1.0, 4.5);
-                let trunk_h = r * (0.55 + 0.45 * lignin);
-                draw_thick_line_blend(img, sx, sy + trunk_h * 0.55, sx, sy - r * 0.1, trunk_w, [94, 64, 40], 0.95);
-            }
-
-            // Multi-lobe organic branching canopy
-            let lobe_off = r * 0.36;
-            draw_disc_blend(img, sx - lobe_off, sy + lobe_off * 0.25, r * 0.72, canopy_lo, 0.90);
-            draw_disc_blend(img, sx + lobe_off, sy + lobe_off * 0.20, r * 0.70, canopy_lo, 0.90);
-            draw_disc_blend(img, sx, sy - lobe_off * 0.25, r * 0.80, canopy_col, 0.94);
-            draw_disc_blend(img, sx - r * 0.20, sy - r * 0.28, r * 0.48, canopy_hi, 0.78);
-
-            // Visible ripening fruit / grain clusters when harvestable biomass is present!
-            if plant.harvest_kg > 0.12 {
-                let fruit_col = if plant.genome.toxin_0_1() > 0.25 {
-                    [156, 62, 168] // bitter alkaloid purple berry
-                } else if plant.genome.genes[18] > 0.55 {
-                    [236, 186, 58] // golden grain / nut cluster
-                } else {
-                    [218, 66, 56] // ripe crimson berry / fruit
-                };
-                let fr = (r * 0.18).clamp(1.1 * MODEL_SCALE, 2.8 * MODEL_SCALE);
-                let seeds = (plant.harvest_kg * 3.0).clamp(2.0, 5.0) as usize;
-                for k in 0..seeds {
-                    let a = (k as f32) * 1.9 + (plant.id as f32) * 0.7;
-                    let fx = sx + a.cos() * r * 0.45;
-                    let fy = sy + a.sin() * r * 0.42;
-                    draw_disc_blend(img, fx, fy, fr, fruit_col, 0.95);
-                }
-            }
-        }
-    }
+/// Screen pixels per sprite pixel, shared by plants and animals so they stay in proportion.
+fn sprite_scale(cam: Camera2D, tier: ZoomTier) -> f32 {
+    let steps = match tier {
+        ZoomTier::RegionalCartographic => 1.0,
+        ZoomTier::SettlementEcological if cam.px_per_patch >= 32.0 => 2.0,
+        ZoomTier::SettlementEcological => 1.0,
+        ZoomTier::CloseUpTactical if cam.px_per_patch >= 120.0 => 4.0,
+        ZoomTier::CloseUpTactical => 3.0,
+    };
+    steps * MODEL_SCALE
 }
 
 // =================================================================================================
@@ -918,24 +874,7 @@ fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
 
-    let scale = match tier {
-        ZoomTier::RegionalCartographic => 1,
-        ZoomTier::SettlementEcological => {
-            if cam.px_per_patch >= 32.0 {
-                2
-            } else {
-                1
-            }
-        }
-        ZoomTier::CloseUpTactical => {
-            if cam.px_per_patch >= 120.0 {
-                4
-            } else {
-                3
-            }
-        }
-    };
-
+    let scale = sprite_scale(cam, tier);
     let mut visible: Vec<(f32, f32, usize)> = Vec::new();
     for (idx, animal) in sim.ecology.animals.iter().enumerate() {
         if animal.dead || animal.body_kg < 0.2 {
@@ -955,7 +894,7 @@ fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
 
     for (sy, sx, idx) in visible {
         let animal = &sim.ecology.animals[idx];
-        draw_pixel_fauna_animal(img, animal, sx, sy, scale as f32 * MODEL_SCALE, sim.time.tick);
+        draw_pixel_fauna_animal(img, animal, sx, sy, scale, sim.time.tick);
     }
 }
 
@@ -1316,7 +1255,7 @@ fn hash2d(x: i32, y: i32) -> u32 {
 }
 
 #[inline]
-fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+pub(crate) fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     let u = 1.0 - t;
     [
@@ -1334,7 +1273,7 @@ fn bilerp_rgb(c00: [u8; 3], c10: [u8; 3], c01: [u8; 3], c11: [u8; 3], tx: f32, t
 }
 
 #[inline]
-fn scale_rgb(c: [u8; 3], factor: f32) -> [u8; 3] {
+pub(crate) fn scale_rgb(c: [u8; 3], factor: f32) -> [u8; 3] {
     [
         (f32::from(c[0]) * factor).round().clamp(0.0, 255.0) as u8,
         (f32::from(c[1]) * factor).round().clamp(0.0, 255.0) as u8,

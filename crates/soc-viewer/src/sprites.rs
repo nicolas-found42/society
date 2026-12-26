@@ -164,7 +164,7 @@ pub fn draw_pixel_shadow(img: &mut RgbImage, foot_x: i32, foot_y: i32, half_w: i
 }
 
 /// Sample the original sprite at destination pixel centers, anchored to its feet.
-fn blit_scaled(
+pub(crate) fn blit_scaled(
     img: &mut RgbImage,
     foot: (i32, i32),
     size: (u32, u32),

@@ -146,6 +146,12 @@ pub struct StallDetector {
     pub last_velocity: f32,
     pub stalled: bool,
     pub diagnosis: Option<StallSignature>,
+    /// Derived: the best value of each axis over the first `settled_len` entries of `history_axes`,
+    /// so a daily sample does not rescan the whole run.
+    #[serde(skip)]
+    settled_best: [f64; 10],
+    #[serde(skip)]
+    settled_len: usize,
 }
 
 impl Default for StallDetector {
@@ -155,6 +161,8 @@ impl Default for StallDetector {
             last_velocity: 1.0,
             stalled: false,
             diagnosis: None,
+            settled_best: [0.0; 10],
+            settled_len: 0,
         }
     }
 }
@@ -191,14 +199,20 @@ impl StallDetector {
             return None;
         }
         let cutoff = self.history_axes.len() - window_samples;
-        let mut prev_best = [0.0f64; 10];
-        for h in &self.history_axes[..cutoff] {
+        if cutoff < self.settled_len {
+            // The window grew (a fork can change it), so the settled part shrank: start over.
+            self.settled_len = 0;
+            self.settled_best = [0.0; 10];
+        }
+        for h in &self.history_axes[self.settled_len..cutoff] {
             for i in 0..10 {
-                if h[i] > prev_best[i] {
-                    prev_best[i] = h[i];
+                if h[i] > self.settled_best[i] {
+                    self.settled_best[i] = h[i];
                 }
             }
         }
+        self.settled_len = cutoff;
+        let prev_best = &self.settled_best;
         let mut gain = 0.0f64;
         for i in 0..10 {
             gain += (cur[i] - prev_best[i]).max(0.0);

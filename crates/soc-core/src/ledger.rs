@@ -118,6 +118,14 @@ impl Inventory {
         }
     }
 
+    /// As [`Self::add_scaled_elements`], for a composition listed as its nonzero `(element, fraction)`.
+    #[inline]
+    pub fn add_sparse_elements(&mut self, fracs: &[(usize, f64)], kg: f64) {
+        for &(i, f) in fracs {
+            self.elem_kg[i] += f * kg;
+        }
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         for (dst, &src) in self.elem_kg.iter_mut().zip(other.elem_kg.iter()) {
             *dst += src;

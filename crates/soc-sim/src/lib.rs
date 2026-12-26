@@ -12,7 +12,7 @@ pub mod settlement;
 pub mod telemetry;
 pub mod watercraft;
 
-pub use engine::{CapabilityRecords, RunOutcome, Simulation, StepResult};
+pub use engine::{CapabilityRecords, MAX_THREADS, RunOutcome, Simulation, StepResult, default_threads};
 pub use human::{DeathCause, HumanAgent, HumanSex, InheritedTraits};
 pub use invariants::{InvariantKind, InvariantViolation};
 pub use save::{SAVE_SCHEMA_VERSION, SaveFile, SaveHeader};

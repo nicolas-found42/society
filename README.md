@@ -32,7 +32,7 @@ cargo build --release --workspace
 
 # Run core verification gates
 ./target/release/society-cli validate-materials
-./target/release/society-cli determinism-audit --seed 42 --steps 200 --threads 8
+./target/release/society-cli determinism-audit --seed 42 --steps 200 --threads 4
 ./target/release/society-cli fuzz-tools --trials 5000 --seed 2026
 
 # Run a scenario, preset, or multi-seed sweep

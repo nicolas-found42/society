@@ -21,8 +21,8 @@ pub const GPU_ENTITY_CROSSOVER: usize = 3_000;
 /// M5 Pro: a GPU round trip costs ~1,400 us at any grid size, while one CPU core needs at most ~3 ns
 /// per cell (under 50 us at 128×128, 200 us at 256×256), so the GPU cannot win below about 700×700.
 pub const GPU_GRID_CROSSOVER: usize = 1024 * 1024;
-/// Spatial grid cell threshold (`128 × 128 = 16,384`) where per-patch passes are split across Rayon.
-pub const PARALLEL_GRID_CROSSOVER: usize = 128 * 128;
+/// Spatial grid cell threshold (`32 × 32 = 1,024`) where per-patch passes are split across Rayon.
+pub const PARALLEL_GRID_CROSSOVER: usize = 32 * 32;
 
 /// Explicit policy statement enforcing standalone ANE exclusion from causal simulation loops.
 pub const STANDALONE_ANE_EXCLUDED_POLICY: &str =
