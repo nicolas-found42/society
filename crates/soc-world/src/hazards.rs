@@ -47,13 +47,14 @@ pub fn trigger_volcanic_eruption(patches: &mut [WorldPatch], patch_idx: usize, l
     q_geo
 }
 
-/// Step volcanic eruptions, downhill lava flow & cooling into basalt rock, and floodplain
-/// inundation/recession silt enrichment. Returns geothermal boundary heat (J) injected by any
+/// Step volcanic eruptions and downhill lava flow & cooling into basalt rock. `has_lava` says whether
+/// any patch holds more than 1 g of lava already. Returns geothermal boundary heat (J) injected by any
 /// newly erupted magma (0.0 on normal ticks).
-pub fn step_volcanic_lava_and_floods(
+pub(crate) fn step_volcanic_lava(
     patches: &mut [WorldPatch],
     size: usize,
     tectonic_activity: f32,
+    mut has_lava: bool,
     dt_s: f64,
     rng: &mut SplitMix64,
 ) -> f64 {
@@ -80,6 +81,7 @@ pub fn step_volcanic_lava_and_floods(
                     geothermal_j += trigger_volcanic_eruption(patches, idx, erupt_kg);
                     let erupted = patches[idx].ground.lava_kg - previous;
                     if erupted > 0.0 {
+                        has_lava = true;
                         let ash = (erupted / 8000.0).min(1.0) as f32;
                         lay_toxic_fallout(patches, size, idx % size, idx / size, 1.0 + 2.0 * ash, ash);
                     }
@@ -91,8 +93,7 @@ pub fn step_volcanic_lava_and_floods(
 
     // 2. Downhill lava flow, thermal transfer, and solidification into basalt rock.
     // Fast-path skip when no active lava exists anywhere in the region (zero allocation!).
-    let any_lava = patches.iter().any(|p| p.ground.lava_kg > 1e-3);
-    if any_lava {
+    if has_lava {
         let active: Vec<usize> = patches
             .iter()
             .enumerate()
@@ -166,39 +167,6 @@ pub fn step_volcanic_lava_and_floods(
         }
     }
 
-    // 3. Floodplain inundation tracking, drainage recession, and post-flood alluvial silt enrichment.
-    let silt_decay = (1.0 - (-dt_s / (120.0 * 86_400.0)).exp()) as f32;
-    let drain_blend = (1.0 - (-dt_s / (18.0 * 3600.0)).exp()) as f32;
-    for p in patches.iter_mut().take(total) {
-        if p.ground.flood_depth_m == 0.0
-            && p.ground.flood_silt_bonus_0_1 == 0.0
-            && p.ground.standing_water_kg + p.ground.flowing_water_kg <= p.area_m2 * 200.0
-        {
-            continue;
-        }
-        let depth_m = p.ground.water_depth_m(p.area_m2) as f32;
-        let is_permanent_channel = p.ground.flowing_water_kg > p.area_m2 * 180.0;
-        if !is_permanent_channel && depth_m > 0.20 {
-            let excess = (depth_m - 0.12).min(4.0);
-            if excess > p.ground.flood_depth_m {
-                p.ground.flood_depth_m = excess;
-            }
-        } else if p.ground.flood_depth_m > 1e-4 && depth_m < 0.12 {
-            // Floodwater receding from floodplain deposits fertile alluvial mineral silt!
-            let receded = p.ground.flood_depth_m * drain_blend;
-            p.ground.flood_depth_m = (p.ground.flood_depth_m - receded).max(0.0);
-            if p.ground.flood_depth_m < 0.005 {
-                p.ground.flood_depth_m = 0.0;
-            }
-            let silt_gain = (receded * 1.4).min(0.45);
-            p.ground.flood_silt_bonus_0_1 = (p.ground.flood_silt_bonus_0_1 + silt_gain).min(1.0);
-        }
-        if p.ground.flood_silt_bonus_0_1 > 0.0 {
-            p.ground.flood_silt_bonus_0_1 =
-                (p.ground.flood_silt_bonus_0_1 * (1.0 - silt_decay)).max(0.0);
-        }
-    }
-
     geothermal_j
 }
 
@@ -254,83 +222,6 @@ pub fn apply_canopy_smog_scrub(patch: &mut WorldPatch, woody_biomass_kg: f64, dt
     patch.air.smog_ppm = (patch.air.smog_ppm * (1.0 - scrub)).max(0.0);
 }
 
-/// Evolve atmospheric smog, acid-rain/smog soil acidification, and toxic fallout settling over `dt_s`.
-/// Purely modifies trace pollutant/pH indices without creating or destroying conserved bulk mass.
-pub fn step_smog_and_fallout(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
-    let total = size * size;
-    if dt_s <= 0.0 || patches.len() != total || size == 0 {
-        return;
-    }
-    let dt_hours = (dt_s / 3600.0) as f32;
-    let dt_days = (dt_s / 86_400.0) as f32;
-    let acid_recover = (1.0 - (-dt_days / 90.0).exp()).clamp(0.0, 0.5);
-    let fallout_decay_base = (1.0 - (-dt_days / 110.0).exp()).clamp(0.0, 0.5);
-
-    for p in patches.iter_mut().take(total) {
-        if p.air.smoke_kg <= 1e-6
-            && p.ground.lava_kg <= 10.0
-            && p.air.smog_ppm == 0.0
-            && p.ground.soil_acidity_0_1 == 0.0
-            && p.ground.toxic_fallout_0_1 == 0.0
-        {
-            continue;
-        }
-        // 1. Smog accumulation from dense combustion smoke (`smoke_kg`) and active volcanic lava degassing.
-        let air_kg = p.air.gas_kg().max(1.0);
-        let smoke_ppm_source = ((p.air.smoke_kg / air_kg) * 1.0e6) as f32;
-        let lava_ppm_source = if p.ground.lava_kg > 10.0 {
-            ((p.ground.lava_kg / 500.0).min(1.0) as f32) * 320.0
-        } else {
-            0.0
-        };
-        let target_source = smoke_ppm_source * 0.8 + lava_ppm_source;
-        if target_source > 1.0 {
-            let build = (1.0 - (-dt_hours / 3.0).exp()).clamp(0.0, 0.8);
-            p.air.smog_ppm = (p.air.smog_ppm + target_source * build).min(2000.0);
-        }
-
-        // 2. Wind dispersion and wet precipitation washout (acid rain transfers smog acidity to topsoil!).
-        if p.air.smog_ppm > 1e-4 {
-            let wind = p.air.wind_speed_m_s();
-            let precip = p.air.rain_mm_hr + p.air.snow_mm_hr;
-            let disp_rate = (0.04 + 0.06 * wind) * dt_hours;
-            let wash_rate = (0.18 * precip) * dt_hours;
-            let total_clear = (1.0 - (-(disp_rate + wash_rate)).exp()).clamp(0.0, 0.95);
-            let washed_ppm = if disp_rate + wash_rate > 1e-6 {
-                p.air.smog_ppm * total_clear * (wash_rate / (disp_rate + wash_rate))
-            } else {
-                0.0
-            };
-            // Heavy dry smog (> 50 ppm) or wet acid-rain washout acidifies topsoil.
-            let dry_acid = ((p.air.smog_ppm - 50.0).max(0.0) / 1000.0) * 0.012 * dt_days;
-            let wet_acid = (washed_ppm / 400.0) * 0.08;
-            if dry_acid + wet_acid > 0.0 {
-                p.ground.soil_acidity_0_1 = (p.ground.soil_acidity_0_1 + dry_acid + wet_acid).clamp(0.0, 1.0);
-            }
-            p.air.smog_ppm = (p.air.smog_ppm * (1.0 - total_clear)).max(0.0);
-            if p.air.smog_ppm < 1e-3 {
-                p.air.smog_ppm = 0.0;
-            }
-        } else if p.ground.soil_acidity_0_1 > 0.0 {
-            // Natural mineral weathering & carbonate buffering slowly neutralize acid soil.
-            p.ground.soil_acidity_0_1 = (p.ground.soil_acidity_0_1 * (1.0 - acid_recover)).max(0.0);
-            if p.ground.soil_acidity_0_1 < 1e-4 {
-                p.ground.soil_acidity_0_1 = 0.0;
-            }
-        }
-
-        // 3. Toxic fallout settling & weathering decay (faster with rain runoff).
-        if p.ground.toxic_fallout_0_1 > 0.0 {
-            let rain_boost = 1.0 + 0.4 * p.air.rain_mm_hr.min(3.0);
-            let decay = (fallout_decay_base * rain_boost).clamp(0.0, 0.65);
-            p.ground.toxic_fallout_0_1 = (p.ground.toxic_fallout_0_1 * (1.0 - decay)).max(0.0);
-            if p.ground.toxic_fallout_0_1 < 1e-4 {
-                p.ground.toxic_fallout_0_1 = 0.0;
-            }
-        }
-    }
-}
-
 /// Record localized soil exhaustion from intensive harvesting on a patch.
 #[inline]
 pub fn record_harvest_exhaustion(patch: &mut WorldPatch, harvested_kg: f64) {
@@ -358,34 +249,158 @@ pub fn record_canopy_clearing(patch: &mut WorldPatch, felled_wood_kg: f64) {
     patch.ground.deforestation_0_1 = (patch.ground.deforestation_0_1 + delta).clamp(0.0, 1.0);
 }
 
-/// Advance fallow soil recovery and woodland canopy regrowth memory over `dt_s`.
-/// Moist organic fallow soils restore fertility cleanly; cleared woodland slowly recovers
-/// pioneer canopy readiness when moisture is adequate and toxic contamination is absent.
-pub fn step_land_memory(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
-    let total = size * size;
-    if dt_s <= 0.0 || patches.len() != total || size == 0 {
-        return;
-    }
-    let dt_days = (dt_s / 86_400.0) as f32;
-    let base_fallow = (1.0 - (-dt_days / 45.0).exp()).clamp(0.0, 0.5);
-    let base_regrow = (1.0 - (-dt_days / 65.0).exp()).clamp(0.0, 0.5);
+/// Per-step rates for what a patch's own ground and air remember: floods, smog, acid soil, toxic
+/// fallout, and fallow land. Each patch is stepped on its own, so rows can run on any thread.
+pub(crate) struct LandStep {
+    dt_hours: f32,
+    dt_days: f32,
+    silt_decay: f32,
+    drain_blend: f32,
+    smog_build: f32,
+    acid_recover: f32,
+    fallout_decay_base: f32,
+    base_fallow: f32,
+    base_regrow: f32,
+}
 
-    for p in patches.iter_mut().take(total) {
+impl LandStep {
+    pub(crate) fn new(dt_s: f64) -> Self {
+        let dt_hours = (dt_s / 3600.0) as f32;
+        let dt_days = (dt_s / 86_400.0) as f32;
+        Self {
+            dt_hours,
+            dt_days,
+            silt_decay: (1.0 - (-dt_s / (120.0 * 86_400.0)).exp()) as f32,
+            drain_blend: (1.0 - (-dt_s / (18.0 * 3600.0)).exp()) as f32,
+            smog_build: (1.0 - (-dt_hours / 3.0).exp()).clamp(0.0, 0.8),
+            acid_recover: (1.0 - (-dt_days / 90.0).exp()).clamp(0.0, 0.5),
+            fallout_decay_base: (1.0 - (-dt_days / 110.0).exp()).clamp(0.0, 0.5),
+            base_fallow: (1.0 - (-dt_days / 45.0).exp()).clamp(0.0, 0.5),
+            base_regrow: (1.0 - (-dt_days / 65.0).exp()).clamp(0.0, 0.5),
+        }
+    }
+
+    pub(crate) fn update_patch(&self, p: &mut WorldPatch) {
+        self.step_flood(p);
+        self.step_smog_and_fallout(p);
+        self.step_land_memory(p);
+    }
+
+    /// Floodplain inundation tracking, drainage recession, and post-flood alluvial silt enrichment.
+    fn step_flood(&self, p: &mut WorldPatch) {
+        if p.ground.flood_depth_m == 0.0
+            && p.ground.flood_silt_bonus_0_1 == 0.0
+            && p.ground.standing_water_kg + p.ground.flowing_water_kg <= p.area_m2 * 200.0
+        {
+            return;
+        }
+        let depth_m = p.ground.water_depth_m(p.area_m2) as f32;
+        let is_permanent_channel = p.ground.flowing_water_kg > p.area_m2 * 180.0;
+        if !is_permanent_channel && depth_m > 0.20 {
+            let excess = (depth_m - 0.12).min(4.0);
+            if excess > p.ground.flood_depth_m {
+                p.ground.flood_depth_m = excess;
+            }
+        } else if p.ground.flood_depth_m > 1e-4 && depth_m < 0.12 {
+            // Floodwater receding from floodplain deposits fertile alluvial mineral silt!
+            let receded = p.ground.flood_depth_m * self.drain_blend;
+            p.ground.flood_depth_m = (p.ground.flood_depth_m - receded).max(0.0);
+            if p.ground.flood_depth_m < 0.005 {
+                p.ground.flood_depth_m = 0.0;
+            }
+            let silt_gain = (receded * 1.4).min(0.45);
+            p.ground.flood_silt_bonus_0_1 = (p.ground.flood_silt_bonus_0_1 + silt_gain).min(1.0);
+        }
+        if p.ground.flood_silt_bonus_0_1 > 0.0 {
+            p.ground.flood_silt_bonus_0_1 =
+                (p.ground.flood_silt_bonus_0_1 * (1.0 - self.silt_decay)).max(0.0);
+        }
+    }
+
+    /// Evolve atmospheric smog, acid-rain/smog soil acidification, and toxic fallout settling.
+    /// Purely modifies trace pollutant/pH indices without creating or destroying conserved bulk mass.
+    fn step_smog_and_fallout(&self, p: &mut WorldPatch) {
+        if p.air.smoke_kg <= 1e-6
+            && p.ground.lava_kg <= 10.0
+            && p.air.smog_ppm == 0.0
+            && p.ground.soil_acidity_0_1 == 0.0
+            && p.ground.toxic_fallout_0_1 == 0.0
+        {
+            return;
+        }
+        // 1. Smog accumulation from dense combustion smoke (`smoke_kg`) and active volcanic lava degassing.
+        let air_kg = p.air.gas_kg().max(1.0);
+        let smoke_ppm_source = ((p.air.smoke_kg / air_kg) * 1.0e6) as f32;
+        let lava_ppm_source = if p.ground.lava_kg > 10.0 {
+            ((p.ground.lava_kg / 500.0).min(1.0) as f32) * 320.0
+        } else {
+            0.0
+        };
+        let target_source = smoke_ppm_source * 0.8 + lava_ppm_source;
+        if target_source > 1.0 {
+            p.air.smog_ppm = (p.air.smog_ppm + target_source * self.smog_build).min(2000.0);
+        }
+
+        // 2. Wind dispersion and wet precipitation washout (acid rain transfers smog acidity to topsoil!).
+        if p.air.smog_ppm > 1e-4 {
+            let wind = p.air.wind_speed_m_s();
+            let precip = p.air.rain_mm_hr + p.air.snow_mm_hr;
+            let disp_rate = (0.04 + 0.06 * wind) * self.dt_hours;
+            let wash_rate = (0.18 * precip) * self.dt_hours;
+            let total_clear = (1.0 - (-(disp_rate + wash_rate)).exp()).clamp(0.0, 0.95);
+            let washed_ppm = if disp_rate + wash_rate > 1e-6 {
+                p.air.smog_ppm * total_clear * (wash_rate / (disp_rate + wash_rate))
+            } else {
+                0.0
+            };
+            // Heavy dry smog (> 50 ppm) or wet acid-rain washout acidifies topsoil.
+            let dry_acid = ((p.air.smog_ppm - 50.0).max(0.0) / 1000.0) * 0.012 * self.dt_days;
+            let wet_acid = (washed_ppm / 400.0) * 0.08;
+            if dry_acid + wet_acid > 0.0 {
+                p.ground.soil_acidity_0_1 = (p.ground.soil_acidity_0_1 + dry_acid + wet_acid).clamp(0.0, 1.0);
+            }
+            p.air.smog_ppm = (p.air.smog_ppm * (1.0 - total_clear)).max(0.0);
+            if p.air.smog_ppm < 1e-3 {
+                p.air.smog_ppm = 0.0;
+            }
+        } else if p.ground.soil_acidity_0_1 > 0.0 {
+            // Natural mineral weathering & carbonate buffering slowly neutralize acid soil.
+            p.ground.soil_acidity_0_1 = (p.ground.soil_acidity_0_1 * (1.0 - self.acid_recover)).max(0.0);
+            if p.ground.soil_acidity_0_1 < 1e-4 {
+                p.ground.soil_acidity_0_1 = 0.0;
+            }
+        }
+
+        // 3. Toxic fallout settling & weathering decay (faster with rain runoff).
+        if p.ground.toxic_fallout_0_1 > 0.0 {
+            let rain_boost = 1.0 + 0.4 * p.air.rain_mm_hr.min(3.0);
+            let decay = (self.fallout_decay_base * rain_boost).clamp(0.0, 0.65);
+            p.ground.toxic_fallout_0_1 = (p.ground.toxic_fallout_0_1 * (1.0 - decay)).max(0.0);
+            if p.ground.toxic_fallout_0_1 < 1e-4 {
+                p.ground.toxic_fallout_0_1 = 0.0;
+            }
+        }
+    }
+
+    /// Advance fallow soil recovery and woodland canopy regrowth memory.
+    /// Moist organic fallow soils restore fertility cleanly; cleared woodland slowly recovers
+    /// pioneer canopy readiness when moisture is adequate and toxic contamination is absent.
+    fn step_land_memory(&self, p: &mut WorldPatch) {
         if p.ground.crop_blight > 0.0 {
-            p.ground.crop_blight *= 1.0 - base_fallow;
+            p.ground.crop_blight *= 1.0 - self.base_fallow;
             if p.ground.crop_blight < 1e-4 { p.ground.crop_blight = 0.0; }
         }
         if p.ground.path_wear > 0.0 {
-            p.ground.path_wear *= 1.0 - base_regrow;
+            p.ground.path_wear *= 1.0 - self.base_regrow;
             if p.ground.path_wear < 1e-5 { p.ground.path_wear = 0.0; }
         }
         if p.ground.soil_exhaustion_0_1 == 0.0 && p.ground.deforestation_0_1 == 0.0 {
-            continue;
+            return;
         }
         if p.ground.soil_exhaustion_0_1 > 0.0 {
             let moist_factor = (0.25 + 1.25 * p.ground.soil_moisture_0_1).clamp(0.15, 1.5);
             let organic_factor = ((p.ground.soil_organic_kg / (p.area_m2 * 2.5).max(1.0)) as f32).clamp(0.3, 1.4);
-            let rec = (base_fallow * moist_factor * organic_factor).clamp(0.0, 0.65);
+            let rec = (self.base_fallow * moist_factor * organic_factor).clamp(0.0, 0.65);
             p.ground.soil_exhaustion_0_1 = (p.ground.soil_exhaustion_0_1 * (1.0 - rec)).max(0.0);
             if p.ground.soil_exhaustion_0_1 < 1e-4 {
                 p.ground.soil_exhaustion_0_1 = 0.0;
@@ -396,7 +411,7 @@ pub fn step_land_memory(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
             && p.ground.toxic_fallout_0_1 < 0.25
         {
             let moist_factor = (p.ground.soil_moisture_0_1 * 1.4).clamp(0.25, 1.3);
-            let rec = (base_regrow * moist_factor).clamp(0.0, 0.50);
+            let rec = (self.base_regrow * moist_factor).clamp(0.0, 0.50);
             p.ground.deforestation_0_1 = (p.ground.deforestation_0_1 * (1.0 - rec)).max(0.0);
             if p.ground.deforestation_0_1 < 1e-4 {
                 p.ground.deforestation_0_1 = 0.0;
@@ -412,6 +427,18 @@ mod tests {
     use soc_core::ClimatePreset;
     use soc_matter::MaterialTable;
 
+    fn each_patch(patches: &mut [WorldPatch], dt_s: f64, step: fn(&LandStep, &mut WorldPatch)) {
+        let land = LandStep::new(dt_s);
+        patches.iter_mut().for_each(|p| step(&land, p));
+    }
+
+    fn step_lava_and_floods(patches: &mut [WorldPatch], size: usize, tectonic: f32, dt_s: f64, rng: &mut SplitMix64) -> f64 {
+        let has_lava = patches.iter().any(|p| p.ground.lava_kg > 1e-3);
+        let geothermal_j = step_volcanic_lava(patches, size, tectonic, has_lava, dt_s, rng);
+        each_patch(patches, dt_s, LandStep::step_flood);
+        geothermal_j
+    }
+
     #[test]
     fn a_spontaneous_eruption_deposits_ash_beyond_the_vent() {
         let mut rng = SplitMix64::new(17);
@@ -422,7 +449,7 @@ mod tests {
         }
         // Pick a weather draw within the event band so this runs the normal trigger deterministically.
         let mut event_rng = (1..10000).map(SplitMix64::new).find(|r| { let mut probe = *r; probe.next_f32() < 0.015 }).unwrap();
-        let heat = step_volcanic_lava_and_floods(&mut r.patches, 8, 1.0, 720.0 * 86400.0, &mut event_rng);
+        let heat = step_lava_and_floods(&mut r.patches, 8, 1.0, 720.0 * 86400.0, &mut event_rng);
         assert!(heat > 0.0);
         assert!(r.patches.iter().filter(|p| p.ground.toxic_fallout_0_1 > 0.0).count() >= 3);
     }
@@ -459,7 +486,7 @@ mod tests {
 
         let mut total_geo = q_geo;
         for _ in 0..48 {
-            total_geo += step_volcanic_lava_and_floods(&mut r.patches, n, 0.0, 3600.0, &mut rng);
+            total_geo += step_lava_and_floods(&mut r.patches, n, 0.0, 3600.0, &mut rng);
         }
         let bot = 2 * n + 4;
         let cooled_downhill = r.patches[mid].ground.deposit_kg(LAVA_MAT_ID)
@@ -497,14 +524,14 @@ mod tests {
 
         // Inundate patch to 0.55 m standing floodwater.
         r.patches[idx].ground.standing_water_kg = 0.55 * 1000.0 * r.patches[idx].area_m2;
-        let _ = step_volcanic_lava_and_floods(&mut r.patches, n, 0.0, 3600.0, &mut rng);
+        let _ = step_lava_and_floods(&mut r.patches, n, 0.0, 3600.0, &mut rng);
         assert!(r.patches[idx].ground.flood_depth_m > 0.35, "flood inundation recorded");
 
         // Drain floodwater away and verify alluvial silt enriches soil fertility conserving exact mass!
         r.patches[idx].ground.standing_water_kg = 0.0;
         let mass_before = r.total_mass_kg();
         for _ in 0..24 {
-            let _ = step_volcanic_lava_and_floods(&mut r.patches, n, 0.0, 3600.0, &mut rng);
+            let _ = step_lava_and_floods(&mut r.patches, n, 0.0, 3600.0, &mut rng);
         }
         r.patches[idx].sync();
         assert!(r.patches[idx].ground.flood_depth_m < 0.12, "floodwater receded");
@@ -536,7 +563,7 @@ mod tests {
         r.patches[bare].air.rain_mm_hr = 1.5;
         r.patches[wooded].air.rain_mm_hr = 0.0;
         for _ in 0..8 {
-            step_smog_and_fallout(&mut r.patches, n, 3600.0);
+            each_patch(&mut r.patches, 3600.0, LandStep::step_smog_and_fallout);
             apply_canopy_smog_scrub(&mut r.patches[wooded], 1500.0, 3600.0);
         }
         r.patches[bare].sync();
@@ -568,7 +595,7 @@ mod tests {
         assert!(r.patches[f_idx].ground.toxic_fallout_0_1 >= 0.89);
         assert!(r.patches[f_idx].ground.soil_fertility_0_1 < fert_pre_fallout * 0.35);
         for _ in 0..240 {
-            step_smog_and_fallout(&mut r.patches, n, 86_400.0);
+            each_patch(&mut r.patches, 86_400.0, LandStep::step_smog_and_fallout);
         }
         assert!(
             r.patches[f_idx].ground.toxic_fallout_0_1 < 0.15,
@@ -599,7 +626,7 @@ mod tests {
         assert!(r.patches[idx].ground.deforestation_0_1 > 0.4);
 
         for _ in 0..90 {
-            step_land_memory(&mut r.patches, n, 86_400.0);
+            each_patch(&mut r.patches, 86_400.0, LandStep::step_land_memory);
         }
         r.patches[idx].sync();
         assert!(

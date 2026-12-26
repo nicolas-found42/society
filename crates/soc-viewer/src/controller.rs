@@ -150,6 +150,7 @@ fn run_worker(
     worker_ctx: OpContext,
 ) {
     sim.set_op_context(worker_ctx.clone());
+    sim.set_threads(soc_sim::default_threads());
     let mut paused = true;
     let mut steps_per_batch: usize = 2;
     let mut max_speed = false;
@@ -288,6 +289,7 @@ fn run_worker(
                             let prev_tick = sim.time.tick;
                             sim = loaded.sim;
                             sim.set_op_context(worker_ctx.clone());
+                            sim.set_threads(soc_sim::default_threads());
                             paused = true;
                             last_first_count = sim.next_causal_event_id;
                             status_msg = format!("Loaded snapshot from {}", path.display());
@@ -315,6 +317,7 @@ fn run_worker(
                     );
                     sim = forked.sim;
                     sim.set_op_context(worker_ctx.clone());
+                    sim.set_threads(soc_sim::default_threads());
                     last_first_count = sim.next_causal_event_id;
                     status_msg = format!("Forked run with curiosity x{scale:.2}.");
                     publish(&sim, paused, &status_msg);

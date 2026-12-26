@@ -1,4 +1,5 @@
 pub mod anatomy;
+mod bands;
 mod collective;
 pub mod ecology;
 pub mod genome;

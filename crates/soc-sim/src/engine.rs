@@ -54,6 +54,18 @@ const HASH_PATCH_CHUNKS: usize = 16;
 /// Total logical chunks in `DirtyChunkHasher`:
 /// 0=globals/ledgers, 1..=16=patch stripes, 17=ecology, 18=assemblies, 19=humans+settlements.
 const HASH_TOTAL_CHUNKS: usize = 20;
+/// Entries per task when a whole-world check is split across threads. Subtotals are added in task
+/// order, so the check gives the same answer for any thread count.
+const CHECK_CHUNK: usize = 256;
+/// Most workers one world uses. The parallel passes inside a step are short: on worlds from 32x32 to
+/// 256x256 more than four gained at most 4%, and twelve ran a five-year colony slower than one.
+pub const MAX_THREADS: usize = 4;
+
+/// Workers for one world when nobody chose: one per core, up to [`MAX_THREADS`].
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from).min(MAX_THREADS)
+}
+
 /// One shared rayon pool per thread count (building a pool per step would dominate the cost).
 fn thread_pool(threads: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
     use std::sync::{Arc, Mutex, OnceLock};
@@ -904,7 +916,7 @@ impl Simulation {
     }
 
     pub fn set_threads(&mut self, threads: usize) {
-        self.threads = threads.max(1);
+        self.threads = threads.clamp(1, MAX_THREADS);
     }
 
     /// Living people, in full and in summarized settlements.
@@ -1200,6 +1212,22 @@ impl Simulation {
     /// `HOT_SUBSTEP_S`; alarmed individuals wake via `SleepRegistry` interrupts without forcing
     /// global 60 s subdivision across calm crowds).
     pub fn step(&mut self) -> StepResult {
+        self.on_pool(Self::step_on_pool)
+    }
+
+    /// Run `f` on this world's worker pool, so parallel passes inside it start without waking threads
+    /// from outside. Runs inline with one thread, or when already on a pool (such as a seed sweep).
+    fn on_pool<R: Send>(&mut self, f: impl FnOnce(&mut Self) -> R + Send) -> R {
+        if self.threads > 1
+            && rayon::current_thread_index().is_none()
+            && let Some(pool) = thread_pool(self.threads)
+        {
+            return pool.install(|| f(self));
+        }
+        f(self)
+    }
+
+    fn step_on_pool(&mut self) -> StepResult {
         let tier = self.choose_cadence();
         let dt_s = if tier == CadenceTier::Macro {
             14_400.0
@@ -2964,10 +2992,8 @@ impl Simulation {
             Some((action, field))
         };
 
-        if use_parallel
-            && let Some(p) = thread_pool(self.threads.min(6))
-        {
-            return p.install(|| self.humans.par_iter_mut().zip(dts.par_iter()).map(think_one).collect());
+        if use_parallel {
+            return self.humans.par_iter_mut().zip(dts.par_iter()).map(think_one).collect();
         }
         self.humans.iter_mut().zip(dts).map(think_one).collect()
     }
@@ -3098,7 +3124,7 @@ impl Simulation {
             );
             let boundary_energy_j = self.ecology.step_ecology_in_habitat(
                 &mut self.region, macro_dt, &mut self.plant_rng, &mut self.wildlife_rng,
-                table, &mut self.mass_ledger, &habitat,
+                table, &mut self.mass_ledger, &habitat, self.threads,
             );
             if let (Some(ctx), Some(before)) = (&self.op_ctx, census_before) {
                 let after = self.ecology.wildlife_census();
@@ -3631,55 +3657,86 @@ impl Simulation {
         None
     }
 
-    /// Visit each store for mass and energy together while preserving their summation order.
+    /// Total mass and energy of every conserved store.
     fn conserved_stores(&self, table: &MaterialTable) -> (Inventory, f64) {
-        let mut inventory = Inventory::new();
-        let region_energy: f64 = if self.threads > 1 && self.region.patches.len() >= soc_core::PARALLEL_GRID_CROSSOVER {
-            let partials: Vec<(Inventory, f64)> = self
-                .region
-                .patches
-                .par_chunks(256)
-                .map(|chunk| {
-                    let mut inv = Inventory::new();
-                    let mut e = 0.0;
-                    for p in chunk {
-                        p.add_to_inventory(&mut inv);
-                        e += p.stored_energy_j(table);
-                    }
-                    (inv, e)
-                })
-                .collect();
-            let mut e_sum = 0.0;
-            for (inv, e) in partials {
-                inventory.merge_from(&inv);
-                e_sum += e;
+        type Stores = (Inventory, f64);
+        // Fixed chunks added in order give the same total on any number of threads.
+        fn total<T: Sync>(parallel: bool, items: &[T], add: impl Fn(&T, &mut Inventory) -> f64 + Sync) -> Stores {
+            let subtotal = |chunk: &[T]| {
+                let mut inv = Inventory::new();
+                let energy: f64 = chunk.iter().map(|item| add(item, &mut inv)).sum();
+                (inv, energy)
+            };
+            let subtotals: Vec<Stores> = if parallel {
+                items.par_chunks(CHECK_CHUNK).map(subtotal).collect()
+            } else {
+                items.chunks(CHECK_CHUNK).map(subtotal).collect()
+            };
+            merge(subtotals)
+        }
+        fn merge(parts: impl IntoIterator<Item = Stores>) -> Stores {
+            let mut sum = (Inventory::new(), 0.0);
+            for (inv, energy) in parts {
+                sum.0.merge_from(&inv);
+                sum.1 += energy;
             }
-            e_sum
-        } else {
-            self.region
-                .patches
-                .iter()
-                .map(|p| {
-                    p.add_to_inventory(&mut inventory);
-                    p.stored_energy_j(table)
-                })
-                .sum()
+            sum
+        }
+
+        let parallel = self.threads > 1;
+        let patches = || {
+            total(parallel, &self.region.patches, |p, inv| {
+                p.add_to_inventory(inv);
+                p.stored_energy_j(table)
+            })
         };
-        self.ecology.add_to_inventory(&mut inventory);
-        let mut energy = region_energy + self.ecology.chemical_energy_j(table);
-        for a in &self.assemblies {
-            a.add_to_inventory(&mut inventory);
-            energy += a.total_thermal_energy_j(table) + a.total_chemical_energy_j(table);
+        let plants = || {
+            total(parallel, &self.ecology.plants, |p, inv| {
+                p.add_to_inventory(inv);
+                p.chemical_energy_j(table)
+            })
+        };
+        let rest = || {
+            merge([
+                total(false, &self.ecology.animals, |a, inv| {
+                    a.add_to_inventory(inv);
+                    a.chemical_energy_j(table)
+                }),
+                total(parallel, &self.assemblies, |a, inv| {
+                    a.add_to_inventory(inv);
+                    a.total_thermal_energy_j(table) + a.total_chemical_energy_j(table)
+                }),
+                total(parallel, &self.humans, |h, inv| {
+                    h.add_to_inventory(inv);
+                    h.stored_energy_j(table)
+                }),
+                total(false, &self.settlements, |s, inv| {
+                    s.add_to_inventory(inv);
+                    s.stored_energy_j(table)
+                }),
+            ])
+        };
+        let (patches, (plants, rest)) = if parallel {
+            rayon::join(patches, || rayon::join(plants, rest))
+        } else {
+            (patches(), (plants(), rest()))
+        };
+        merge([patches, plants, rest])
+    }
+
+    /// Whether every patch and object holds usable numbers (`INV-03`).
+    fn world_is_valid(&self) -> bool {
+        fn all<T: Sync>(parallel: bool, items: &[T], valid: impl Fn(&T) -> bool + Sync) -> bool {
+            if parallel {
+                items.par_chunks(CHECK_CHUNK).all(|chunk| chunk.iter().all(&valid))
+            } else {
+                items.iter().all(valid)
+            }
         }
-        for h in &self.humans {
-            h.add_to_inventory(&mut inventory);
-            energy += h.stored_energy_j(table);
-        }
-        for s in &self.settlements {
-            s.add_to_inventory(&mut inventory);
-            energy += s.stored_energy_j(table);
-        }
-        (inventory, energy)
+        let parallel = self.threads > 1;
+        self.region.totals_are_valid()
+            && all(parallel, &self.region.patches, soc_world::WorldPatch::is_valid)
+            && all(parallel, &self.assemblies, AssemblyInstance::is_valid)
     }
 
     /// INV-02 tolerance: a relative share of the starting stored energy (ADR OQ-12).
@@ -3722,10 +3779,16 @@ impl Simulation {
             FULL_CONSERVATION_INTERVAL_S
         };
         let full_check_due = self.time.elapsed_s - self.last_conservation_check_s >= check_interval;
-        if (any_human_ran && !self.humans.iter().all(HumanAgent::is_valid))
-            || (!self.settlements.is_empty() && !self.settlements.iter().all(SummarizedSettlement::is_valid))
-            || (full_check_due
-                && (!self.region.is_valid() || !self.assemblies.iter().all(AssemblyInstance::is_valid)))
+        // The dead stop changing on the tick they die, so after that only full checks revisit them.
+        let tick = self.time.tick;
+        let people_valid = self
+            .humans
+            .iter()
+            .filter(|h| full_check_due || (any_human_ran && (h.alive || h.death_tick == Some(tick))))
+            .all(HumanAgent::is_valid);
+        if !people_valid
+            || !self.settlements.iter().all(SummarizedSettlement::is_valid)
+            || (full_check_due && !self.world_is_valid())
         {
             let v = InvariantViolation {
                 kind: InvariantKind::Inv03NumericValidity,
@@ -3792,9 +3855,13 @@ impl Simulation {
             let sample = self.build_telemetry_sample_with_hash(state_hash);
             let win = self.config.constants.stall_window_days as usize;
             let thresh = self.config.constants.stall_velocity_threshold;
+            let known = self.stall_detector.diagnosis;
             if let Some(sig) = self.stall_detector.push_sample(&sample, win, thresh, self.capabilities.handled_em_matter) {
                 self.flight_recorder.push(FlightEvent::StallDetected { tick: self.time.tick, signature: sig });
-                if let Some(ctx) = &self.op_ctx {
+                // A stall can last for decades: log when it starts or its cause changes, not every day.
+                if known != Some(sig)
+                    && let Some(ctx) = &self.op_ctx
+                {
                     record_event(
                         ctx,
                         events::SIM_STALL_DETECTED,
@@ -3945,7 +4012,11 @@ impl Simulation {
     /// Run up to `max_steps` steps, reusing derived object lookups between them. `after_step` sees the
     /// world after every step and returns `false` to end the batch early. Results are bit-identical
     /// to calling [`Self::step`] in a loop.
-    pub fn step_batch(&mut self, max_steps: usize, mut after_step: impl FnMut(&Self, &StepResult) -> bool) {
+    pub fn step_batch(&mut self, max_steps: usize, after_step: impl FnMut(&Self, &StepResult) -> bool + Send) {
+        self.on_pool(|sim| sim.step_batch_on_pool(max_steps, after_step));
+    }
+
+    fn step_batch_on_pool(&mut self, max_steps: usize, mut after_step: impl FnMut(&Self, &StepResult) -> bool) {
         self.action_objects = Some(ActionObjects::new(
             &self.region,
             &self.assemblies,
@@ -3965,6 +4036,15 @@ impl Simulation {
     /// As [`Self::run_for_days`], calling `on_stall` once when a stall is first diagnosed (the
     /// harness writes its reproduction file there; test_spec.md, flight recorder).
     pub fn run_for_days_with(
+        &mut self,
+        target_days: f64,
+        stop_on_stall: bool,
+        on_stall: impl FnMut(&Simulation) + Send,
+    ) -> (RunOutcome, Option<InvariantViolation>) {
+        self.on_pool(|sim| sim.run_for_days_on_pool(target_days, stop_on_stall, on_stall))
+    }
+
+    fn run_for_days_on_pool(
         &mut self,
         target_days: f64,
         stop_on_stall: bool,
@@ -4590,7 +4670,7 @@ mod tests {
         let hash_reloaded = sim_reloaded.state_hash();
 
         let mut sim_mt = Simulation::new(cfg(42)).unwrap();
-        sim_mt.set_threads(8);
+        sim_mt.set_threads(MAX_THREADS);
         for _ in 0..40 {
             sim_mt.step();
         }
@@ -4616,7 +4696,7 @@ mod tests {
         };
         let one = hash_with(1);
         assert_eq!(one, hash_with(2), "1-thread vs 2-thread hash mismatch!");
-        assert_eq!(one, hash_with(8), "1-thread vs 8-thread hash mismatch!");
+        assert_eq!(one, hash_with(MAX_THREADS), "1-thread vs {MAX_THREADS}-thread hash mismatch!");
     }
 
     #[test]
@@ -4652,7 +4732,13 @@ mod tests {
         sim.summarize_group(SettlementId(1), &group);
         let (_, violation) = sim.run_for_days(3.0, false);
         assert!(violation.is_none());
-        assert_eq!(sim.conserved_stores(table), (sim.inventory(), sim.stored_energy_j(table)));
+        // The combined pass adds subtotals, so the last digits round differently.
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs());
+        let (stores, energy_j) = sim.conserved_stores(table);
+        let independent = sim.inventory();
+        assert!(stores.elem_kg.iter().zip(&independent.elem_kg).all(|(a, b)| same(*a, *b)));
+        assert!(stores.kg.iter().zip(&independent.kg).all(|(a, b)| same(*a, *b)));
+        assert!(same(energy_j, sim.stored_energy_j(table)));
     }
 
     #[test]

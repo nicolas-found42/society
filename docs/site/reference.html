@@ -101,7 +101,7 @@
             <tr><td><code>--gravity &lt;F32&gt;</code></td><td>f32</td><td>None</td><td>Override planetary gravity in m/s² (<code>1.0..=30.0</code>).</td></tr>
             <tr><td><code>--run-mode &lt;MODE&gt;</code></td><td>String</td><td>None</td><td><code>canonical</code> (zero-intervention) or <code>sandbox</code> (non-canonical testbench).</td></tr>
             <tr><td><code>--days &lt;F64&gt;</code></td><td>f64</td><td><code>365.0</code></td><td>Simulated duration in days.</td></tr>
-            <tr><td><code>--threads &lt;USIZE&gt;</code></td><td>usize</td><td><code>1</code></td><td>Rayon worker threads for Stage 4 mind thinking.</td></tr>
+            <tr><td><code>--threads &lt;USIZE&gt;</code></td><td>usize</td><td>cores, up to <code>4</code></td><td>Worker threads for the environment, ecology, checks and minds, capped at <code>4</code>. The result is identical for any number.</td></tr>
             <tr><td><code>--save-out &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write final binary <a href="#ref-save-file"><code>SaveFile</code></a> checkpoint.</td></tr>
             <tr><td><code>--telemetry-jsonl &lt;PATH&gt;</code></td><td>PathBuf</td><td>None</td><td>Write daily <a href="#ref-world-envelope-sample"><code>WorldEnvelopeSample</code></a> JSONL (versioned header line) and a companion versioned <code>.cols.bin</code> file.</td></tr>
             <tr><td><code>--chronicle</code></td><td>bool</td><td><code>false</code></td><td>Print recent simulation events in order, including households, exchanges, and agreements between bands.</td></tr>

@@ -209,240 +209,252 @@ impl SynopticAtmosphere {
     }
 }
 
-/// Reusable zero-allocation scratch buffers for atmospheric advection.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct AtmosphereScratch {
-    pub smoke_delta: Vec<f64>,
-    pub cloud_delta: Vec<f64>,
+/// Per-step constants for the wind, orographic lift, and snowpack update of one patch.
+///
+/// [`Self::update_patch`] touches only its own patch, so rows can run on any number of threads.
+pub(crate) struct AtmosphereStep {
+    half_span: f32,
+    dx: f32,
+    inv_2dx: f32,
+    g: f32,
+    inv_scale_h: f32,
+    p_base: f32,
+    grad_x: f32,
+    grad_y: f32,
+    wx: f32,
+    wy: f32,
+    mean_t: f32,
+    dt_s: f64,
+    cond_frac: f64,
+    evap_frac: f64,
+    precip_frac: f64,
+    melt_rate: f64,
+    freeze_rate: f64,
 }
 
-/// Compute local pressure-gradient wind, Coriolis deflection, orographic vertical lift, chimney
-/// stack draft, and upwind advection of smoke & cloud water across the region.
-/// Strictly conserves all atmospheric masses & energy (`INV-01`/`INV-02`) with zero allocations!
-#[allow(clippy::too_many_arguments)]
-pub fn step_atmosphere_dynamics(
-    patches: &mut [WorldPatch],
-    size: usize,
-    patch_size_m: f64,
-    latitude_deg: f64,
-    planet: &PlanetPhysicsConfig,
-    synoptic: &SynopticAtmosphere,
-    dt_s: f64,
-    scratch: &mut AtmosphereScratch,
-) {
-    let total = size * size;
-    if dt_s <= 0.0 || patches.len() != total || size < 2 {
-        return;
-    }
-    let scale_height_m = (8500.0 * 9.80665 / planet.gravity_m_s2.max(1.0)).clamp(1500.0, 40_000.0);
-    // Coriolis deflection factor proportional to planetary rotation rate & sin(latitude).
-    let omega_rel = (86_400.0 / planet.day_length_s.max(3600.0)).clamp(0.1, 8.0) as f32;
-    let coriolis = (latitude_deg.to_radians().sin() as f32 * 0.28 * omega_rel).clamp(-0.65, 0.65);
-    let dx = patch_size_m as f32;
-    let g = planet.gravity_m_s2.max(0.5);
-
-    // 1. Update barometric + synoptic + thermal pressure and compute pressure-gradient wind & chimney draft.
-    let mut mean_t = 0.0f32;
-    for p in patches.iter() {
-        mean_t += p.air.temp_k;
-    }
-    mean_t /= total as f32;
-
-    let inv_scale_h = 1.0 / scale_height_m;
-    let p_base = planet.surface_pressure_pa + synoptic.pressure_anomaly_pa;
-    let raw_wx = -synoptic.grad_x_pa_m * 160.0;
-    let raw_wy = -synoptic.grad_y_pa_m * 160.0;
-    let wx = (raw_wx - coriolis * raw_wy).clamp(-14.0, 14.0);
-    let wy = (raw_wy + coriolis * raw_wx).clamp(-14.0, 14.0);
-    let half_span = 0.5 * size as f32;
-
-    for gy in 0..size {
-        let y_rel = (gy as f32 - half_span) * dx;
-        let gy_term = synoptic.grad_y_pa_m * y_rel;
-        let row = gy * size;
-        for gx in 0..size {
-            let i = row + gx;
-            let p = &mut patches[i];
-            let z_norm = (p.ground.elevation_m * inv_scale_h).clamp(-0.5, 2.0);
-            // Fast 3rd-order Padé/Taylor for exp(-z/H): <0.02% error over 0..3 km, zero libm calls!
-            let baro_f = (1.0 / (1.0 + z_norm + 0.5 * z_norm * z_norm)).clamp(0.05, 2.0);
-            let baro = p_base * baro_f;
-            // Local thermal low over warm ground/fires drives surface inflow!
-            let thermal_low = -12.0 * (p.air.temp_k - mean_t).clamp(-25.0, 40.0);
-            let x_rel = (gx as f32 - half_span) * dx;
-            p.air.pressure_pa = (baro + thermal_low + synoptic.grad_x_pa_m * x_rel + gy_term)
-                .clamp(1_000.0, 500_000.0);
-
-            // Geostrophic/surface pressure-gradient wind with Coriolis rotation & terrain drag.
-            let shelter_drag = 1.0 - 0.65 * p.enclosure_rain_shield.min(1.0);
-            p.air.wind_x_m_s = (p.air.wind_x_m_s * 0.7 + wx * shelter_drag * 0.3).clamp(-14.0, 14.0);
-            p.air.wind_y_m_s = (p.air.wind_y_m_s * 0.7 + wy * shelter_drag * 0.3).clamp(-14.0, 14.0);
-
-            // Local chimney / thermal stack-effect updraft over hot fires/kilns!
-            let fire_dt = (p.active_fire_temp_k - p.air.temp_k).max(0.0);
-            let stack_v = if fire_dt > 20.0 {
-                let chimney_h = if p.enclosure_insulation_r > 0.2 { 2.5 } else { 0.8 };
-                (2.0 * g * chimney_h * (fire_dt / p.air.temp_k.max(200.0))).sqrt()
-            } else {
-                0.0
-            };
-            p.air.draft_m_s = (stack_v + p.forced_airflow_m_s).clamp(0.0, 25.0);
+impl AtmosphereStep {
+    /// `mean_t` is the regional mean air temperature (K) at the start of the step.
+    pub(crate) fn new(
+        size: usize,
+        patch_size_m: f64,
+        latitude_deg: f64,
+        planet: &PlanetPhysicsConfig,
+        synoptic: &SynopticAtmosphere,
+        mean_t: f32,
+        dt_s: f64,
+    ) -> Self {
+        let scale_height_m = (8500.0 * 9.80665 / planet.gravity_m_s2.max(1.0)).clamp(1500.0, 40_000.0);
+        // Coriolis deflection factor proportional to planetary rotation rate & sin(latitude).
+        let omega_rel = (86_400.0 / planet.day_length_s.max(3600.0)).clamp(0.1, 8.0) as f32;
+        let coriolis = (latitude_deg.to_radians().sin() as f32 * 0.28 * omega_rel).clamp(-0.65, 0.65);
+        let dx = patch_size_m as f32;
+        let raw_wx = -synoptic.grad_x_pa_m * 160.0;
+        let raw_wy = -synoptic.grad_y_pa_m * 160.0;
+        let cond_frac = (1.0 - (-dt_s / 86_400.0).exp()).clamp(0.0, 0.25);
+        Self {
+            half_span: 0.5 * size as f32,
+            dx,
+            inv_2dx: 0.5 / dx,
+            g: planet.gravity_m_s2.max(0.5),
+            inv_scale_h: 1.0 / scale_height_m,
+            p_base: planet.surface_pressure_pa + synoptic.pressure_anomaly_pa,
+            grad_x: synoptic.grad_x_pa_m,
+            grad_y: synoptic.grad_y_pa_m,
+            wx: (raw_wx - coriolis * raw_wy).clamp(-14.0, 14.0),
+            wy: (raw_wy + coriolis * raw_wx).clamp(-14.0, 14.0),
+            mean_t,
+            dt_s,
+            cond_frac,
+            evap_frac: 0.45 * cond_frac,
+            precip_frac: (1.0 - (-dt_s / 7200.0).exp()).clamp(0.0, 0.45),
+            melt_rate: 1.0 - (-dt_s / 7200.0).exp(),
+            freeze_rate: 1.0 - (-dt_s / 10_800.0).exp(),
         }
     }
 
-    // 2. Orographic lift condensation & rain-shadow + snowpack freeze/melt (exact latent energy!).
-    let latent_v = chem::WATER_LATENT_J_PER_KG;
-    let latent_f = chem::WATER_FUSION_J_PER_KG;
-    let inv_2dx = 0.5 / dx;
-    let cond_frac = (1.0 - (-dt_s / 86_400.0).exp()).clamp(0.0, 0.25);
-    let evap_frac = 0.45 * cond_frac;
-    let precip_frac = (1.0 - (-dt_s / 7200.0).exp()).clamp(0.0, 0.45);
-    let melt_rate = 1.0 - (-dt_s / 7200.0).exp();
-    let freeze_rate = 1.0 - (-dt_s / 10_800.0).exp();
+    /// Update pressure, wind, draft, orographic condensation, and snowpack of the patch at
+    /// `(gx, gy)`. `z_*` are the elevations (m) of its left, right, upper, and lower neighbors,
+    /// or its own elevation at a region edge.
+    #[inline]
+    pub(crate) fn update_patch(&self, p: &mut WorldPatch, gx: usize, gy: usize, [z_l, z_r, z_u, z_d]: [f32; 4]) {
+        // 1. Barometric + synoptic + thermal pressure, pressure-gradient wind & chimney draft.
+        let y_rel = (gy as f32 - self.half_span) * self.dx;
+        let gy_term = self.grad_y * y_rel;
+        let z_norm = (p.ground.elevation_m * self.inv_scale_h).clamp(-0.5, 2.0);
+        // Fast 3rd-order Padé/Taylor for exp(-z/H): <0.02% error over 0..3 km, zero libm calls!
+        let baro_f = (1.0 / (1.0 + z_norm + 0.5 * z_norm * z_norm)).clamp(0.05, 2.0);
+        let baro = self.p_base * baro_f;
+        // Local thermal low over warm ground/fires drives surface inflow!
+        let thermal_low = -12.0 * (p.air.temp_k - self.mean_t).clamp(-25.0, 40.0);
+        let x_rel = (gx as f32 - self.half_span) * self.dx;
+        p.air.pressure_pa = (baro + thermal_low + self.grad_x * x_rel + gy_term).clamp(1_000.0, 500_000.0);
 
-    for gy in 0..size {
-        let row = gy * size;
-        let row_u = gy.saturating_sub(1) * size;
-        let row_d = (gy + 1).min(size - 1) * size;
-        for gx in 0..size {
-            let i = row + gx;
-            let z_l = patches[row + gx.saturating_sub(1)].ground.elevation_m;
-            let z_r = patches[row + (gx + 1).min(size - 1)].ground.elevation_m;
-            let z_u = patches[row_u + gx].ground.elevation_m;
-            let z_d = patches[row_d + gx].ground.elevation_m;
-            let dz_dx = (z_r - z_l) * inv_2dx;
-            let dz_dy = (z_d - z_u) * inv_2dx;
+        // Geostrophic/surface pressure-gradient wind with Coriolis rotation & terrain drag.
+        let shelter_drag = 1.0 - 0.65 * p.enclosure_rain_shield.min(1.0);
+        p.air.wind_x_m_s = (p.air.wind_x_m_s * 0.7 + self.wx * shelter_drag * 0.3).clamp(-14.0, 14.0);
+        p.air.wind_y_m_s = (p.air.wind_y_m_s * 0.7 + self.wy * shelter_drag * 0.3).clamp(-14.0, 14.0);
 
-            let p = &mut patches[i];
-            // Vertical air velocity from wind blowing upslope (positive) vs downslope rain-shadow (negative)!
-            let w_oro = p.air.wind_x_m_s * dz_dx + p.air.wind_y_m_s * dz_dy;
-            // Only condense via adiabatic lift over genuine steep upslope terrain (`w_oro > 0.20`)
-            // or evolve existing cloud liquid water!
-            if w_oro > 0.20 || p.air.cloud_water_kg > 1e-6 {
-                let lift_m = (w_oro * 24.0).clamp(-100.0, 260.0);
-                let t_now = p.temp_k();
-                let t_lifted = (t_now - 0.0098 * f64::from(lift_m)).max(190.0);
-                let dry = p.air.o2_kg + p.air.co2_kg + p.air.inert_kg + p.air.smoke_kg;
-                let sat_lifted = dry * 0.622 * saturation_vapor_pressure_pa(t_lifted) / f64::from(p.air.pressure_pa).max(1.0);
+        // Local chimney / thermal stack-effect updraft over hot fires/kilns!
+        let fire_dt = (p.active_fire_temp_k - p.air.temp_k).max(0.0);
+        let stack_v = if fire_dt > 20.0 {
+            let chimney_h = if p.enclosure_insulation_r > 0.2 { 2.5 } else { 0.8 };
+            (2.0 * self.g * chimney_h * (fire_dt / p.air.temp_k.max(200.0))).sqrt()
+        } else {
+            0.0
+        };
+        p.air.draft_m_s = (stack_v + p.forced_airflow_m_s).clamp(0.0, 25.0);
 
-                if p.air.water_vapor_kg > sat_lifted {
-                    let cond = (p.air.water_vapor_kg - sat_lifted) * cond_frac;
-                    p.air.water_vapor_kg -= cond;
-                    p.air.cloud_water_kg += cond;
-                    p.heat_j += cond * latent_v;
-                } else if w_oro < -0.02 && p.air.cloud_water_kg > 0.0 {
-                    // Leeward rain shadow subsidence re-evaporates cloud droplets!
-                    let evap = (p.air.cloud_water_kg * evap_frac)
-                        .min(0.05 * p.heat_j / latent_v)
-                        .max(0.0);
-                    p.air.cloud_water_kg -= evap;
-                    p.air.water_vapor_kg += evap;
-                    p.heat_j -= evap * latent_v;
-                }
+        // 2. Orographic lift condensation & rain-shadow + snowpack freeze/melt (exact latent energy!).
+        let latent_v = chem::WATER_LATENT_J_PER_KG;
+        let latent_f = chem::WATER_FUSION_J_PER_KG;
+        let dz_dx = (z_r - z_l) * self.inv_2dx;
+        let dz_dy = (z_d - z_u) * self.inv_2dx;
+        // Vertical air velocity from wind blowing upslope (positive) vs downslope rain-shadow (negative)!
+        let w_oro = p.air.wind_x_m_s * dz_dx + p.air.wind_y_m_s * dz_dy;
+        // Only condense via adiabatic lift over genuine steep upslope terrain (`w_oro > 0.20`)
+        // or evolve existing cloud liquid water!
+        if w_oro > 0.20 || p.air.cloud_water_kg > 1e-6 {
+            let lift_m = (w_oro * 24.0).clamp(-100.0, 260.0);
+            let t_now = p.temp_k();
+            let t_lifted = (t_now - 0.0098 * f64::from(lift_m)).max(190.0);
+            let dry = p.air.o2_kg + p.air.co2_kg + p.air.inert_kg + p.air.smoke_kg;
+            let sat_lifted = dry * 0.622 * saturation_vapor_pressure_pa(t_lifted) / f64::from(p.air.pressure_pa).max(1.0);
 
-                // Cloud droplets precipitate when cloud liquid water exceeds autoconversion threshold.
-                let cloud_thresh = p.area_m2 * 1.2;
-                if p.air.cloud_water_kg > cloud_thresh {
-                    let precip = (p.air.cloud_water_kg - cloud_thresh) * precip_frac;
-                    p.air.cloud_water_kg -= precip;
-                    let mm_hr = (precip / (p.area_m2 * dt_s / 3600.0)) as f32;
-                    if p.temp_k() <= 273.15 {
-                        p.ground.snowpack_kg += precip;
-                        // Liquid cloud droplet freezing into snow releases latent heat of fusion (`L_f`)!
-                        p.heat_j += precip * latent_f;
-                        p.air.snow_mm_hr += mm_hr;
-                    } else {
-                        let soil_cap = p.area_m2 * crate::patch::SOIL_WATER_CAPACITY_KG_M2;
-                        let soak = precip.min((soil_cap - p.ground.soil_water_kg).max(0.0));
-                        p.ground.soil_water_kg += soak;
-                        p.ground.standing_water_kg += precip - soak;
-                        p.air.rain_mm_hr += mm_hr;
-                    }
-                }
+            if p.air.water_vapor_kg > sat_lifted {
+                let cond = (p.air.water_vapor_kg - sat_lifted) * self.cond_frac;
+                p.air.water_vapor_kg -= cond;
+                p.air.cloud_water_kg += cond;
+                p.heat_j += cond * latent_v;
+            } else if w_oro < -0.02 && p.air.cloud_water_kg > 0.0 {
+                // Leeward rain shadow subsidence re-evaporates cloud droplets!
+                let evap = (p.air.cloud_water_kg * self.evap_frac)
+                    .min(0.05 * p.heat_j / latent_v)
+                    .max(0.0);
+                p.air.cloud_water_kg -= evap;
+                p.air.water_vapor_kg += evap;
+                p.heat_j -= evap * latent_v;
             }
 
-            // Surface snowpack freeze / melt with exact latent heat of fusion (`ΔE = 0`)!
-            if p.ground.snowpack_kg > 1e-6 || (p.air.temp_k < 273.5 && p.ground.standing_water_kg > 1e-6) {
-                let t_surf = p.temp_k();
-                if t_surf > 273.65 && p.ground.snowpack_kg > 1e-6 {
-                    let c = p.heat_capacity_j_k();
-                    let avail_j = (t_surf - 273.15) * c * 0.5;
-                    let melt = (p.ground.snowpack_kg * melt_rate).min(avail_j / latent_f).max(0.0);
-                    p.ground.snowpack_kg -= melt;
-                    p.ground.standing_water_kg += melt;
-                    p.heat_j = (p.heat_j - melt * latent_f).max(0.0);
-                } else if t_surf < 272.65 && p.ground.standing_water_kg > 1e-6 {
-                    let c = p.heat_capacity_j_k();
-                    let freeze_room_j = (273.15 - t_surf) * c * 0.35;
-                    let freeze = (p.ground.standing_water_kg * freeze_rate).min(freeze_room_j / latent_f).max(0.0);
-                    p.ground.standing_water_kg -= freeze;
-                    p.ground.snowpack_kg += freeze;
-                    p.heat_j += freeze * latent_f;
+            // Cloud droplets precipitate when cloud liquid water exceeds autoconversion threshold.
+            let cloud_thresh = p.area_m2 * 1.2;
+            if p.air.cloud_water_kg > cloud_thresh {
+                let precip = (p.air.cloud_water_kg - cloud_thresh) * self.precip_frac;
+                p.air.cloud_water_kg -= precip;
+                let mm_hr = (precip / (p.area_m2 * self.dt_s / 3600.0)) as f32;
+                if p.temp_k() <= 273.15 {
+                    p.ground.snowpack_kg += precip;
+                    // Liquid cloud droplet freezing into snow releases latent heat of fusion (`L_f`)!
+                    p.heat_j += precip * latent_f;
+                    p.air.snow_mm_hr += mm_hr;
+                } else {
+                    let soil_cap = p.area_m2 * crate::patch::SOIL_WATER_CAPACITY_KG_M2;
+                    let soak = precip.min((soil_cap - p.ground.soil_water_kg).max(0.0));
+                    p.ground.soil_water_kg += soak;
+                    p.ground.standing_water_kg += precip - soak;
+                    p.air.rain_mm_hr += mm_hr;
                 }
+            }
+        }
+
+        // Surface snowpack freeze / melt with exact latent heat of fusion (`ΔE = 0`)!
+        if p.ground.snowpack_kg > 1e-6 || (p.air.temp_k < 273.5 && p.ground.standing_water_kg > 1e-6) {
+            let t_surf = p.temp_k();
+            if t_surf > 273.65 && p.ground.snowpack_kg > 1e-6 {
+                let c = p.heat_capacity_j_k();
+                let avail_j = (t_surf - 273.15) * c * 0.5;
+                let melt = (p.ground.snowpack_kg * self.melt_rate).min(avail_j / latent_f).max(0.0);
+                p.ground.snowpack_kg -= melt;
+                p.ground.standing_water_kg += melt;
+                p.heat_j = (p.heat_j - melt * latent_f).max(0.0);
+            } else if t_surf < 272.65 && p.ground.standing_water_kg > 1e-6 {
+                let c = p.heat_capacity_j_k();
+                let freeze_room_j = (273.15 - t_surf) * c * 0.35;
+                let freeze = (p.ground.standing_water_kg * self.freeze_rate).min(freeze_room_j / latent_f).max(0.0);
+                p.ground.standing_water_kg -= freeze;
+                p.ground.snowpack_kg += freeze;
+                p.heat_j += freeze * latent_f;
             }
         }
     }
+}
 
-    // 3. Conservative upwind advection of smoke & cloud droplets along local wind (only if any present!).
-    let any_advect = patches.iter().any(|p| p.air.smoke_kg > 1e-6 || p.air.cloud_water_kg > 1e-3);
-    if any_advect {
-        scratch.smoke_delta.resize(total, 0.0);
-        scratch.cloud_delta.resize(total, 0.0);
-        scratch.smoke_delta.fill(0.0);
-        scratch.cloud_delta.fill(0.0);
+/// What one patch sends downwind: suspended mass, and the fraction leaving along each axis
+/// (zero when nothing moves that way).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AdvectionCell {
+    smoke_kg: f64,
+    cloud_kg: f64,
+    frac_x: f64,
+    frac_y: f64,
+    east: bool,
+    south: bool,
+}
 
-        for gy in 0..size {
-            for gx in 0..size {
-                let i = gy * size + gx;
-                let sm = patches[i].air.smoke_kg;
-                let cl = patches[i].air.cloud_water_kg;
-                if sm <= 1e-6 && cl <= 1e-3 {
-                    continue;
-                }
-                let wx = patches[i].air.wind_x_m_s;
-                let wy = patches[i].air.wind_y_m_s;
-                let cx = ((wx.abs() as f64) * dt_s / patch_size_m).clamp(0.0, 0.35);
-                let cy = ((wy.abs() as f64) * dt_s / patch_size_m).clamp(0.0, 0.35);
-                if cx > 1e-4 {
-                    let nx = if wx > 0.0 { gx + 1 } else { gx.wrapping_sub(1) };
-                    if nx < size {
-                        let j = gy * size + nx;
-                        let dm_s = sm * cx;
-                        let dm_c = cl * cx;
-                        scratch.smoke_delta[i] -= dm_s;
-                        scratch.smoke_delta[j] += dm_s;
-                        scratch.cloud_delta[i] -= dm_c;
-                        scratch.cloud_delta[j] += dm_c;
-                    }
-                }
-                if cy > 1e-4 {
-                    let ny = if wy > 0.0 { gy + 1 } else { gy.wrapping_sub(1) };
-                    if ny < size {
-                        let j = ny * size + gx;
-                        let dm_s = sm * cy;
-                        let dm_c = cl * cy;
-                        scratch.smoke_delta[i] -= dm_s;
-                        scratch.smoke_delta[j] += dm_s;
-                        scratch.cloud_delta[i] -= dm_c;
-                        scratch.cloud_delta[j] += dm_c;
-                    }
-                }
-            }
+impl AdvectionCell {
+    #[inline]
+    pub(crate) fn from_patch(p: &WorldPatch, patch_size_m: f64, dt_s: f64) -> Self {
+        let (smoke_kg, cloud_kg) = (p.air.smoke_kg, p.air.cloud_water_kg);
+        if smoke_kg <= 1e-6 && cloud_kg <= 1e-3 {
+            return Self::default();
         }
-        // Apply exact zero-sum conservative smoke & cloud deltas (and carry cloud sensible heat!).
-        let cw = chem::WATER_SPECIFIC_HEAT;
-        let mut heat_sum_check = 0.0;
-        for (i, p) in patches.iter_mut().enumerate().take(total) {
-            p.air.smoke_kg = (p.air.smoke_kg + scratch.smoke_delta[i]).max(0.0);
-            let dc = scratch.cloud_delta[i];
-            if dc != 0.0 {
-                let q = dc * cw * 285.0; // constant reference temp preserves sum(q) == 0 exactly!
-                p.air.cloud_water_kg = (p.air.cloud_water_kg + dc).max(0.0);
-                p.heat_j = (p.heat_j + q).max(0.0);
-                heat_sum_check += q;
-            }
+        let frac = |wind: f32| {
+            let c = (f64::from(wind.abs()) * dt_s / patch_size_m).clamp(0.0, 0.35);
+            if c > 1e-4 { c } else { 0.0 }
+        };
+        Self {
+            smoke_kg,
+            cloud_kg,
+            frac_x: frac(p.air.wind_x_m_s),
+            frac_y: frac(p.air.wind_y_m_s),
+            east: p.air.wind_x_m_s > 0.0,
+            south: p.air.wind_y_m_s > 0.0,
         }
-        let _ = heat_sum_check;
+    }
+
+    /// Whether this patch holds enough smoke or cloud for the region to need an advection pass.
+    #[inline]
+    pub(crate) fn is_carrying(&self) -> bool {
+        self.smoke_kg > 1e-6 || self.cloud_kg > 1e-3
+    }
+}
+
+/// Conservative upwind advection: gather what reaches patch `(gx, gy)` from its neighbors, minus what
+/// it sends on, and apply it. Every transfer appears once as a gain and once as an equal loss.
+/// Terms are added in row-major order of the sending patch, so the result never depends on threads.
+#[inline]
+pub(crate) fn advect_patch(p: &mut WorldPatch, cells: &[AdvectionCell], size: usize, gx: usize, gy: usize) {
+    let i = gy * size + gx;
+    let mut d_smoke = 0.0f64;
+    let mut d_cloud = 0.0f64;
+    let mut gain = |c: &AdvectionCell, frac: f64| {
+        d_smoke += c.smoke_kg * frac;
+        d_cloud += c.cloud_kg * frac;
+    };
+    if gy > 0 && cells[i - size].south {
+        gain(&cells[i - size], cells[i - size].frac_y);
+    }
+    if gx > 0 && cells[i - 1].east {
+        gain(&cells[i - 1], cells[i - 1].frac_x);
+    }
+    let own = &cells[i];
+    if if own.east { gx + 1 < size } else { gx > 0 } {
+        gain(own, -own.frac_x);
+    }
+    if if own.south { gy + 1 < size } else { gy > 0 } {
+        gain(own, -own.frac_y);
+    }
+    if gx + 1 < size && !cells[i + 1].east {
+        gain(&cells[i + 1], cells[i + 1].frac_x);
+    }
+    if gy + 1 < size && !cells[i + size].south {
+        gain(&cells[i + size], cells[i + size].frac_y);
+    }
+    p.air.smoke_kg = (p.air.smoke_kg + d_smoke).max(0.0);
+    if d_cloud != 0.0 {
+        // A constant reference temperature keeps the cloud sensible heat moved region-wide at zero.
+        let q = d_cloud * chem::WATER_SPECIFIC_HEAT * 285.0;
+        p.air.cloud_water_kg = (p.air.cloud_water_kg + d_cloud).max(0.0);
+        p.heat_j = (p.heat_j + q).max(0.0);
     }
 }
 

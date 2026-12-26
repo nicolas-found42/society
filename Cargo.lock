@@ -2999,6 +2999,7 @@ dependencies = [
 name = "soc-biology"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "serde",
  "smallvec",
  "soc-core",

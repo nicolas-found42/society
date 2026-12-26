@@ -72,7 +72,7 @@ impl DirtyChunkHasher {
             .filter_map(|(i, &d)| d.then_some(i))
             .collect();
 
-        if parallel_threads > 1 && dirty_indices.len() >= 32 {
+        if parallel_threads > 1 && dirty_indices.len() > 1 {
             let computed: Vec<(usize, [u8; 32])> = dirty_indices
                 .par_iter()
                 .map(|&idx| {

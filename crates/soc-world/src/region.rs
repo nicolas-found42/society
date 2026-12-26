@@ -1,13 +1,13 @@
-use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
-use crate::hazards::{step_land_memory, step_smog_and_fallout, step_volcanic_lava_and_floods};
-use crate::hydrology::{HydrologyScratch, step_mace_hydrology, step_surface_ice};
+use crate::atmosphere::{AdvectionCell, AtmosphereStep, SynopticAtmosphere, advect_patch};
+use crate::hazards::{LandStep, step_volcanic_lava};
+use crate::hydrology::{HydrologyBoundaryFlux, HydrologyScratch, SeepageStep, route_surface_water, step_surface_ice};
 use crate::patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
     GROUND_HEAT_CAPACITY_J_K_M2, GroundState, SOIL_WATER_CAPACITY_KG_M2, WorldPatch,
 };
+use crate::rows::for_each_row;
 use crate::sky::SkyState;
 use crate::waves::WaveField;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use soc_core::{
     CanonicalHasher, ClimatePreset, ComputeBackend, CpuSimdBackend, Inventory, MassLedger, PatchId,
@@ -184,6 +184,58 @@ impl EnvFlux {
     }
 }
 
+/// What the passes after routing need to know to skip a patch without loading it.
+#[derive(Debug, Clone, Copy, Default)]
+struct SurfaceState {
+    can_freeze_or_thaw: bool,
+    has_lava: bool,
+}
+
+fn milli_kelvin(p: &WorldPatch) -> i32 {
+    (p.temp_k() * 1000.0).round() as i32
+}
+
+/// Per-patch working arrays of [`FineRegion::step_environment_with_backend`], kept between steps so
+/// the environment allocates nothing. Clones start empty: copying a world never copies these.
+#[derive(Debug, Default)]
+struct EnvScratch {
+    elevation_m: Vec<f32>,
+    fluxes: Vec<PatchFlux>,
+    advection: Vec<AdvectionCell>,
+    surface_water_kg: Vec<f64>,
+    river_source_kg: Vec<(u32, f64)>,
+    baseflow: Vec<HydrologyBoundaryFlux>,
+    surface: Vec<SurfaceState>,
+    temp_milli: Vec<i32>,
+    temp_out: Vec<i32>,
+    hydrology: HydrologyScratch,
+}
+
+impl EnvScratch {
+    fn resize(&mut self, cells: usize) {
+        self.elevation_m.resize(cells, 0.0);
+        self.fluxes.resize(cells, PatchFlux::default());
+        self.advection.resize(cells, AdvectionCell::default());
+        self.surface_water_kg.resize(cells, 0.0);
+        self.baseflow.resize(cells, HydrologyBoundaryFlux::default());
+        self.surface.resize(cells, SurfaceState::default());
+        self.temp_milli.resize(cells, 0);
+        self.temp_out.resize(cells, 0);
+    }
+}
+
+impl Clone for EnvScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for EnvScratch {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 const SKY_COUPLING_W_M2_K: f64 = 25.0;
 const SOLAR_ABSORPTANCE: f64 = 0.7;
 
@@ -218,15 +270,9 @@ pub struct FineRegion {
     pub cumulative_radiation_out_j: f64,
     /// Cumulative energy carried across the region boundary (J).
     pub cumulative_boundary_j: f64,
-    /// Reusable zero-allocation scratch buffers (derived, never hashed/saved).
+    /// Reusable scratch buffers (derived, never hashed, saved, compared, or cloned).
     #[serde(skip)]
-    scratch_temp_milli: Vec<i32>,
-    #[serde(skip)]
-    scratch_temp_out: Vec<i32>,
-    #[serde(skip)]
-    hydro_scratch: HydrologyScratch,
-    #[serde(skip)]
-    atmo_scratch: AtmosphereScratch,
+    scratch: EnvScratch,
 }
 
 impl FineRegion {
@@ -466,10 +512,7 @@ impl FineRegion {
             cumulative_solar_in_j: 0.0,
             cumulative_radiation_out_j: 0.0,
             cumulative_boundary_j: 0.0,
-            scratch_temp_milli: Vec::with_capacity(n * n),
-            scratch_temp_out: Vec::with_capacity(n * n),
-            hydro_scratch: HydrologyScratch::default(),
-            atmo_scratch: AtmosphereScratch::default(),
+            scratch: EnvScratch::default(),
         }
     }
 
@@ -562,7 +605,9 @@ impl FineRegion {
         backend: &dyn ComputeBackend,
     ) -> EnvFlux {
         let mut flux = EnvFlux::default();
-        if dt_s <= 0.0 {
+        let n = self.size as usize;
+        let total_cells = n * n;
+        if dt_s <= 0.0 || total_cells == 0 {
             return flux;
         }
         let (_lat, base_mean_temp_k, seasonal_amp_k, raw_hum, raw_rain_scale) = self.climate.climate_params();
@@ -574,8 +619,6 @@ impl FineRegion {
         let pressure_scale = f64::from(self.planet.surface_pressure_pa / 101_325.0);
         let o2_frac = f64::from(self.planet.o2_mass_fraction);
         let co2_frac = f64::from(self.planet.co2_mass_fraction);
-        let n = self.size as usize;
-        let total_cells = n * n;
         let lw = chem::WATER_SPECIFIC_HEAT;
         let latent_v = chem::WATER_LATENT_J_PER_KG;
         let latent_f = chem::WATER_FUSION_J_PER_KG;
@@ -621,6 +664,26 @@ impl FineRegion {
         let sun_w_m2 = sky.solar_irradiance_w_m2;
         let night_l = sky.night_light_0_1;
         let tide_m = sky.tide_level_m;
+
+        let parallel = threads > 1 && total_cells >= soc_core::PARALLEL_GRID_CROSSOVER;
+        let patch_size_m = self.patch_size_m;
+        let scratch = &mut self.scratch;
+        scratch.resize(total_cells);
+        // Both are read before the first pass changes anything. The mean is summed in patch order.
+        let mut temp_sum = 0.0f32;
+        for (z, p) in scratch.elevation_m.iter_mut().zip(&self.patches) {
+            *z = p.ground.elevation_m;
+            temp_sum += p.air.temp_k;
+        }
+        let atmosphere = AtmosphereStep::new(
+            n,
+            patch_size_m,
+            self.latitude_deg,
+            &self.planet,
+            &self.synoptic,
+            temp_sum / total_cells as f32,
+            dt_s,
+        );
 
         // 2. Per-patch radiative balance, frontal rain/snow, soil infiltration, evaporation, & gas boundary exchange.
         let step_patch = |p: &mut WorldPatch| -> PatchFlux {
@@ -749,87 +812,109 @@ impl FineRegion {
             cf
         };
 
+        // 3. The same patch then takes its pressure-gradient wind, Coriolis deflection, orographic
+        // condensation, rain shadow, and snowpack change, which read only neighbor elevations.
+        let elevation = &scratch.elevation_m[..];
+        for_each_row(
+            parallel,
+            n,
+            (
+                (&mut self.patches[..], &mut scratch.fluxes[..]),
+                (&mut scratch.advection[..], &mut scratch.surface_water_kg[..]),
+            ),
+            |gy, ((patches, fluxes), (advection, water))| {
+                let row = &elevation[gy * n..(gy + 1) * n];
+                let above = &elevation[gy.saturating_sub(1) * n..][..n];
+                let below = &elevation[(gy + 1).min(n - 1) * n..][..n];
+                for (gx, p) in patches.iter_mut().enumerate() {
+                    fluxes[gx] = step_patch(p);
+                    let around = [row[gx.saturating_sub(1)], row[(gx + 1).min(n - 1)], above[gx], below[gx]];
+                    atmosphere.update_patch(p, gx, gy, around);
+                    advection[gx] = AdvectionCell::from_patch(p, patch_size_m, dt_s);
+                    water[gx] = p.ground.total_water_kg();
+                }
+            },
+        );
         // Floating-point sums depend on their order, so fluxes are always added in patch order:
         // summing per-chunk subtotals would make the state hash depend on the thread count (INV-04).
-        if threads > 1 && total_cells >= soc_core::PARALLEL_GRID_CROSSOVER {
-            let mut patch_fluxes = Vec::with_capacity(total_cells);
-            self.patches
-                .par_iter_mut()
-                .with_min_len(256)
-                .map(step_patch)
-                .collect_into_vec(&mut patch_fluxes);
-            for pf in &patch_fluxes {
-                pf.add_to(&mut flux);
-            }
-        } else {
-            for p in &mut self.patches {
-                step_patch(p).add_to(&mut flux);
-            }
+        for pf in &scratch.fluxes {
+            pf.add_to(&mut flux);
         }
 
-        // 3. Pressure-gradient wind, Coriolis, orographic lift condensation/rain-shadow, snowpack freeze/melt, & smoke advection!
-        step_atmosphere_dynamics(
-            &mut self.patches,
-            n,
-            self.patch_size_m,
-            self.latitude_deg,
-            &self.planet,
-            &self.synoptic,
-            dt_s,
-            &mut self.atmo_scratch,
-        );
+        // 4. Smoke & cloud advection along the local wind.
+        if scratch.advection.iter().any(AdvectionCell::is_carrying) {
+            let cells = &scratch.advection[..];
+            for_each_row(parallel, n, &mut self.patches[..], |gy, patches| {
+                for (gx, p) in patches.iter_mut().enumerate() {
+                    advect_patch(p, cells, n, gx, gy);
+                }
+            });
+        }
 
-        // 4. Dynamic `MaCE` shallow-water & Darcy groundwater hydrology (zero `river_next`, real damming & canals!).
+        // 5. Dynamic `MaCE` shallow-water & Darcy groundwater hydrology (real damming & canals!).
         // During severe droughts, headwater inflow equilibrium diminishes proportionally.
-        let hflux = if drought_inten > 0.01 && !self.river_source_kg.is_empty() {
-            let scaled: Vec<(u32, f64)> = self
-                .river_source_kg
-                .iter()
-                .map(|&(idx, eq)| (idx, eq * (1.0 - 0.45 * drought_inten)))
-                .collect();
-            step_mace_hydrology(
-                &mut self.patches,
-                n,
-                self.patch_size_m,
-                f64::from(self.planet.gravity_m_s2),
-                &scaled,
-                seasonal_target_k,
-                dt_s,
-                &mut self.hydro_scratch,
-            )
-        } else {
-            step_mace_hydrology(
-                &mut self.patches,
-                n,
-                self.patch_size_m,
-                f64::from(self.planet.gravity_m_s2),
-                &self.river_source_kg,
-                seasonal_target_k,
-                dt_s,
-                &mut self.hydro_scratch,
-            )
-        };
+        let drought_inflow = if drought_inten > 0.01 { 1.0 - 0.45 * drought_inten } else { 1.0 };
+        scratch.river_source_kg.clear();
+        scratch.river_source_kg.extend(self.river_source_kg.iter().map(|&(i, kg)| (i, kg * drought_inflow)));
+        let mut hflux = route_surface_water(
+            &mut self.patches,
+            &mut scratch.surface_water_kg,
+            n,
+            patch_size_m,
+            f64::from(self.planet.gravity_m_s2),
+            &scratch.river_source_kg,
+            seasonal_target_k,
+            dt_s,
+            &mut scratch.hydrology,
+        );
+        let seepage = SeepageStep::new(patch_size_m, dt_s);
+        let routed = &scratch.hydrology;
+        for_each_row(
+            parallel,
+            n,
+            (&mut self.patches[..], (&mut scratch.baseflow[..], &mut scratch.surface[..])),
+            |gy, (patches, (baseflow, surface))| {
+                for (gx, p) in patches.iter_mut().enumerate() {
+                    baseflow[gx] = seepage.update_patch(p, gy * n + gx, routed);
+                    surface[gx] = SurfaceState {
+                        can_freeze_or_thaw: p.ground.total_water_kg() > 1.0 || p.ground.surface_ice_kg > 0.0,
+                        has_lava: p.ground.lava_kg > 1e-3,
+                    };
+                }
+            },
+        );
+        for b in &scratch.baseflow {
+            hflux.water_kg -= b.water_kg;
+            hflux.energy_j -= b.energy_j;
+        }
         flux.water_kg += hflux.water_kg;
         flux.boundary_energy_j += hflux.energy_j;
 
-        // 4b. Surface water freeze/thaw with hysteresis (shallow/shore water freezes below -3 °C, thaws above +0.5 °C).
-        step_surface_ice(&mut self.patches, n, dt_s);
+        // 5b. Surface water freeze/thaw with hysteresis (shallow/shore water freezes below -3 °C, thaws above +0.5 °C).
+        let icy = scratch.surface.iter().enumerate().filter_map(|(i, s)| s.can_freeze_or_thaw.then_some(i));
+        step_surface_ice(&mut self.patches, n, dt_s, icy);
 
-        // 4c. Volcanic lava eruptions/flow/cooling and floodplain drainage/alluvial silt fertility.
-        let geo_j = step_volcanic_lava_and_floods(
+        // 5c. Volcanic lava eruptions, flow, and cooling.
+        flux.boundary_energy_j += step_volcanic_lava(
             &mut self.patches,
             n,
             self.planet.tectonic_activity,
+            scratch.surface.iter().any(|s| s.has_lava),
             dt_s,
             weather_rng,
         );
-        flux.boundary_energy_j += geo_j;
 
-        // 4d. Atmospheric smog buildup/washout, soil acidification, toxic fallout, and fallow land memory.
-        step_smog_and_fallout(&mut self.patches, n, dt_s);
-        step_land_memory(&mut self.patches, n, dt_s);
+        // 5d. Floodplain drainage and silt, smog buildup/washout, soil acidification, toxic fallout, and
+        // fallow land memory.
+        let land = LandStep::new(dt_s);
+        for_each_row(parallel, n, (&mut self.patches[..], &mut scratch.temp_milli[..]), |_, (patches, temp_milli)| {
+            for (p, t) in patches.iter_mut().zip(temp_milli) {
+                land.update_patch(p);
+                *t = milli_kelvin(p);
+            }
+        });
 
-        // 4e. Rare conserved meteoritic iron infall during peak astronomical meteor showers.
+        // 5e. Rare conserved meteoritic iron infall during peak astronomical meteor showers.
         if sky.meteor_shower_0_1 > 0.72 {
             let p_fall = (0.008 * f64::from(sky.meteor_shower_0_1) * (dt_s / 3600.0)).clamp(0.0, 0.08);
             if f64::from(weather_rng.next_f32()) < p_fall {
@@ -840,42 +925,32 @@ impl FineRegion {
                 let impact_heat_j = kg * 18_000.0;
                 self.patches[idx].ground.add_deposit(METEORITE_IRON_MAT_ID, kg);
                 self.patches[idx].heat_j += impact_heat_j;
+                scratch.temp_milli[idx] = milli_kelvin(&self.patches[idx]);
                 flux.meteorite_iron_kg += kg;
                 flux.boundary_energy_j += chem_e + impact_heat_j;
             }
         }
 
-        // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
+        // 6. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4),
+        // then refresh each patch's derived fields.
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);
         let rate_q16 = ((a_heat * 0.25) * 65_536.0).round() as i32;
-        let c_ref = GROUND_HEAT_CAPACITY_J_K_M2 * self.patch_size_m * self.patch_size_m;
+        let c_ref = GROUND_HEAT_CAPACITY_J_K_M2 * patch_size_m * patch_size_m;
         if rate_q16 > 0 {
-            self.scratch_temp_milli.resize(total_cells, 0);
-            self.scratch_temp_out.resize(total_cells, 0);
-            for (dst, p) in self.scratch_temp_milli.iter_mut().zip(&self.patches) {
-                *dst = (p.temp_k() * 1000.0).round() as i32;
-            }
-            backend.diffuse_field_i32(n, &self.scratch_temp_milli, rate_q16, &mut self.scratch_temp_out);
-            for i in 0..total_cells {
-                let dm = self.scratch_temp_out[i] - self.scratch_temp_milli[i];
-                if dm != 0 {
-                    let dq = f64::from(dm) * 0.001 * c_ref;
-                    self.patches[i].heat_j += dq;
-                }
-            }
-        }
-
-        if threads > 1 && total_cells >= soc_core::PARALLEL_GRID_CROSSOVER {
-            self.patches.par_chunks_mut(256).for_each(|chunk| {
-                for p in chunk {
-                    p.sync();
-                }
-            });
+            backend.diffuse_field_i32(n, &scratch.temp_milli, rate_q16, &mut scratch.temp_out);
         } else {
-            for p in &mut self.patches {
+            scratch.temp_out.copy_from_slice(&scratch.temp_milli);
+        }
+        let (before, after) = (&scratch.temp_milli[..], &scratch.temp_out[..]);
+        for_each_row(parallel, n, &mut self.patches[..], |gy, patches| {
+            for (gx, p) in patches.iter_mut().enumerate() {
+                let dm = after[gy * n + gx] - before[gy * n + gx];
+                if dm != 0 {
+                    p.heat_j += f64::from(dm) * 0.001 * c_ref;
+                }
                 p.sync();
             }
-        }
+        });
 
         self.cumulative_solar_in_j += flux.solar_in_j;
         self.cumulative_radiation_out_j += flux.radiation_out_j;
@@ -900,8 +975,12 @@ impl FineRegion {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.patches.iter().all(WorldPatch::is_valid)
-            && self.synoptic.anomalies.is_valid()
+        self.patches.iter().all(WorldPatch::is_valid) && self.totals_are_valid()
+    }
+
+    /// Whether the region-wide totals are usable numbers ([`Self::is_valid`] without the patches).
+    pub fn totals_are_valid(&self) -> bool {
+        self.synoptic.anomalies.is_valid()
             && self.cumulative_solar_in_j.is_finite()
             && self.cumulative_radiation_out_j.is_finite()
             && self.cumulative_boundary_j.is_finite()

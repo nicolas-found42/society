@@ -22,14 +22,14 @@ pub const SURFACE_ICE_FREEZE_K: f64 = 270.15;
 pub const SURFACE_ICE_THAW_K: f64 = 273.65;
 
 /// Scratch buffers owned by `FineRegion` so `MaCE` hydrology allocates 0 bytes per step.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct HydrologyScratch {
-    pub active_wet: Vec<u32>,
+#[derive(Debug, Default)]
+pub(crate) struct HydrologyScratch {
+    active_wet: Vec<u32>,
     /// Directed flux edges `(from_idx, to_idx, water_kg, dir_x, dir_y, speed_m_s)`.
-    pub flux_edges: Vec<(usize, usize, f64, f32, f32, f32)>,
-    pub net_vel_x: Vec<f32>,
-    pub net_vel_y: Vec<f32>,
-    pub net_discharge: Vec<f32>,
+    flux_edges: Vec<(usize, usize, f64, f32, f32, f32)>,
+    net_vel_x: Vec<f32>,
+    net_vel_y: Vec<f32>,
+    net_discharge: Vec<f32>,
 }
 
 /// Boundary water & energy exchange across the outer edge of the `FineRegion`.
@@ -39,11 +39,15 @@ pub struct HydrologyBoundaryFlux {
     pub energy_j: f64,
 }
 
-/// Step the mass-conserving shallow-water (`MaCE`), sediment transport, and Darcy groundwater
-/// aquifer solver over `dt_s` using only pre-allocated `scratch` buffers.
+/// Route surface water and sediment over `dt_s` with the mass-conserving shallow-water (`MaCE`)
+/// solver, and leave the resulting flow in `scratch` for [`SeepageStep`].
+///
+/// `water_kg` holds the surface water of every patch on entry. Edges depend on each other, so this
+/// part runs in order on one thread, but it only visits wet patches and the region perimeter.
 #[allow(clippy::too_many_arguments)]
-pub fn step_mace_hydrology(
+pub(crate) fn route_surface_water(
     patches: &mut [WorldPatch],
+    water_kg: &mut [f64],
     size: usize,
     patch_size_m: f64,
     gravity_m_s2: f64,
@@ -54,7 +58,7 @@ pub fn step_mace_hydrology(
 ) -> HydrologyBoundaryFlux {
     let mut bflux = HydrologyBoundaryFlux::default();
     let total = size * size;
-    if dt_s <= 0.0 || patches.len() != total || size < 2 {
+    if size < 2 {
         return bflux;
     }
 
@@ -73,7 +77,7 @@ pub fn step_mace_hydrology(
         }
         // Steady-state headwater Dirichlet relaxation: replenishes outflow strictly up to
         // equilibrium channel depth (`eq_kg`) so the river never builds an artificial flood wall!
-        let cur = patches[i].ground.flowing_water_kg + patches[i].ground.standing_water_kg;
+        let cur = water_kg[i];
         let inflow_kg = if cur < eq_kg * 1.10 {
             ((eq_kg * 1.10 - cur) * inflow_frac * 0.55).max(0.0)
         } else {
@@ -83,6 +87,7 @@ pub fn step_mace_hydrology(
             let q = inflow_kg * cw * inflow_temp_k.max(274.0);
             patches[i].ground.flowing_water_kg += inflow_kg;
             patches[i].heat_j += q;
+            water_kg[i] = patches[i].ground.total_water_kg();
             bflux.water_kg += inflow_kg;
             bflux.energy_j += q;
         }
@@ -101,8 +106,8 @@ pub fn step_mace_hydrology(
     // Surface depression-storage runoff threshold (4 mm depth): light rain puddles infiltrate
     // into topsoil locally while rivers, ponds, canals, and heavy runoff route dynamically!
     let wet_thresh_kg = (area * 4.0).max(500.0);
-    for (i, p) in patches.iter().enumerate() {
-        if p.ground.standing_water_kg + p.ground.flowing_water_kg > wet_thresh_kg {
+    for (i, &kg) in water_kg.iter().enumerate() {
+        if kg > wet_thresh_kg {
             scratch.active_wet.push(i as u32);
         }
     }
@@ -116,7 +121,7 @@ pub fn step_mace_hydrology(
         let i = idx_u32 as usize;
         let gx = i % size;
         let gy = i / size;
-        let wi = patches[i].ground.total_water_kg();
+        let wi = water_kg[i];
         let zi = f64::from(patches[i].ground.elevation_m);
         let bi = f64::from(patches[i].ground.obstruction_m);
         let di = wi * inv_rho_area;
@@ -134,7 +139,7 @@ pub fn step_mace_hydrology(
             if !ok {
                 continue;
             }
-            let wj = patches[j].ground.total_water_kg();
+            let wj = water_kg[j];
             // Avoid double-visiting wet-wet undirected pairs: visit only when `i < j` or neighbor is below wet threshold!
             if wj > wet_thresh_kg && i > j {
                 continue;
@@ -286,61 +291,84 @@ pub fn step_mace_hydrology(
         drain_edge(patches, &mut scratch.net_vel_x, &mut scratch.net_vel_y, &mut scratch.net_discharge, &mut bflux, gy * size + (size - 1), 1.0, 0.0, true);
     }
 
-    // 6. Store derived flow velocity/discharge and step Darcy soil <-> groundwater aquifer seepage!
-    let darcy_dt = (dt_s / 86_400.0).clamp(0.0, 0.5);
-    let soil_cap = area * SOIL_WATER_CAPACITY_KG_M2;
-    let aq_cap = area * AQUIFER_CAPACITY_KG_M2;
-    let settle_frac = 1.0 - (-dt_s / 3600.0).exp();
-    let soil_hi = soil_cap * 0.85;
-    let soil_lo = soil_cap * 0.30;
-    for (i, p) in patches.iter_mut().enumerate().take(total) {
-        let vx = scratch.net_vel_x[i].clamp(-6.0, 6.0);
-        let vy = scratch.net_vel_y[i].clamp(-6.0, 6.0);
+    bflux
+}
+
+/// Per-step constants for storing the routed flow on one patch and stepping its Darcy
+/// soil <-> groundwater seepage. Touches only its own patch, so rows can run on any thread.
+pub(crate) struct SeepageStep {
+    darcy_dt: f64,
+    aq_cap: f64,
+    aq_eq: f64,
+    settle_frac: f64,
+    soil_hi: f64,
+    soil_lo: f64,
+}
+
+impl SeepageStep {
+    pub(crate) fn new(patch_size_m: f64, dt_s: f64) -> Self {
+        let area = patch_size_m * patch_size_m;
+        let soil_cap = area * SOIL_WATER_CAPACITY_KG_M2;
+        let aq_cap = area * AQUIFER_CAPACITY_KG_M2;
+        Self {
+            darcy_dt: (dt_s / 86_400.0).clamp(0.0, 0.5),
+            aq_cap,
+            aq_eq: aq_cap * 0.55,
+            settle_frac: 1.0 - (-dt_s / 3600.0).exp(),
+            soil_hi: soil_cap * 0.85,
+            soil_lo: soil_cap * 0.30,
+        }
+    }
+
+    /// Returns the regional baseflow leaving the patch (books exact conserved boundary water & heat).
+    #[inline]
+    pub(crate) fn update_patch(&self, p: &mut WorldPatch, i: usize, routed: &HydrologyScratch) -> HydrologyBoundaryFlux {
+        let vx = routed.net_vel_x[i].clamp(-6.0, 6.0);
+        let vy = routed.net_vel_y[i].clamp(-6.0, 6.0);
         p.ground.water_vel_x_m_s = vx;
         p.ground.water_vel_y_m_s = vy;
-        p.ground.discharge_m3_s = scratch.net_discharge[i].max(0.0);
+        p.ground.discharge_m3_s = routed.net_discharge[i].max(0.0);
         // Slow flowing water settles into standing water when dammed / pooled!
         if p.ground.flowing_water_kg > 0.0 && (vx * vx + vy * vy) < 0.0016 {
-            let settle = p.ground.flowing_water_kg * settle_frac;
+            let settle = p.ground.flowing_water_kg * self.settle_frac;
             p.ground.flowing_water_kg -= settle;
             p.ground.standing_water_kg += settle;
         }
         // Darcy vertical exchange between saturated topsoil and deep aquifer (exact water conservation!).
-        if p.ground.soil_water_kg > soil_hi && p.ground.aquifer_water_kg < aq_cap {
+        if p.ground.soil_water_kg > self.soil_hi && p.ground.aquifer_water_kg < self.aq_cap {
             let k_darcy = f64::from(p.ground.permeability_m_s) * 2.5e4;
-            let perc = ((p.ground.soil_water_kg - soil_hi) * k_darcy * darcy_dt)
-                .min(aq_cap - p.ground.aquifer_water_kg)
+            let perc = ((p.ground.soil_water_kg - self.soil_hi) * k_darcy * self.darcy_dt)
+                .min(self.aq_cap - p.ground.aquifer_water_kg)
                 .max(0.0);
             p.ground.soil_water_kg -= perc;
             p.ground.aquifer_water_kg += perc;
-        } else if p.ground.soil_water_kg < soil_lo && p.ground.aquifer_water_kg > 10.0 {
+        } else if p.ground.soil_water_kg < self.soil_lo && p.ground.aquifer_water_kg > 10.0 {
             let k_darcy = f64::from(p.ground.permeability_m_s) * 1e4;
-            let rise = ((soil_lo - p.ground.soil_water_kg) * 0.35 * k_darcy * darcy_dt)
+            let rise = ((self.soil_lo - p.ground.soil_water_kg) * 0.35 * k_darcy * self.darcy_dt)
                 .min(p.ground.aquifer_water_kg * 0.05)
                 .max(0.0);
             p.ground.aquifer_water_kg -= rise;
             p.ground.soil_water_kg += rise;
         }
-        // Regional subsurface groundwater baseflow outflow (books exact boundary flux `bflux`!).
-        let aq_eq = aq_cap * 0.55;
-        if p.ground.aquifer_water_kg > aq_eq {
-            let drain = ((p.ground.aquifer_water_kg - aq_eq) * 0.08 * darcy_dt).max(0.0);
+        // Regional subsurface groundwater baseflow outflow.
+        if p.ground.aquifer_water_kg > self.aq_eq {
+            let drain = ((p.ground.aquifer_water_kg - self.aq_eq) * 0.08 * self.darcy_dt).max(0.0);
             let q = p.water_heat_j(drain).min(p.heat_j);
             p.ground.aquifer_water_kg -= drain;
             p.heat_j -= q;
-            bflux.water_kg -= drain;
-            bflux.energy_j -= q;
+            return HydrologyBoundaryFlux { water_kg: drain, energy_j: q };
         }
+        HydrologyBoundaryFlux::default()
     }
-
-    bflux
 }
 
 /// Freeze shallow/shore surface water below `SURFACE_ICE_FREEZE_K` and thaw surface ice above
 /// `SURFACE_ICE_THAW_K` with a 3.5 K hysteresis dead-band. Deep open water far from land resists
 /// freezing, and all phase transitions conserve exact water mass (`0 µg`) and latent fusion heat
 /// (`0 µJ`).
-pub fn step_surface_ice(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
+///
+/// Visits `cells` in order. They must include every cell with ice or more than 1 kg of surface water.
+pub(crate) fn step_surface_ice(patches: &mut [WorldPatch], size: usize, dt_s: f64, cells: impl Iterator<Item = usize>) {
     let total = size * size;
     if dt_s <= 0.0 || patches.len() != total || size == 0 {
         return;
@@ -355,7 +383,7 @@ pub fn step_surface_ice(patches: &mut [WorldPatch], size: usize, dt_s: f64) {
         total_surf_kg / (1000.0 * p.area_m2.max(1.0)) < 0.05
     };
 
-    for i in 0..total {
+    for i in cells {
         let p = &patches[i];
         let avail_liquid = p.ground.standing_water_kg + p.ground.flowing_water_kg;
         let cur_ice = p.ground.surface_ice_kg;
@@ -451,7 +479,7 @@ mod tests {
         let energy_before = r.stored_energy_j(table);
 
         for _ in 0..12 {
-            step_surface_ice(&mut r.patches, n, 3600.0);
+            step_surface_ice(&mut r.patches, n, 3600.0, 0..n * n);
         }
         let shore_idx = 3 * n + 3;
         let deep_idx = 4 * n + 4;
@@ -474,7 +502,7 @@ mod tests {
         let ice_frozen = r.patches[shore_idx].ground.surface_ice_kg;
         let c_shore = r.patches[shore_idx].heat_capacity_j_k();
         r.patches[shore_idx].heat_j = c_shore * 272.0;
-        step_surface_ice(&mut r.patches, n, 3600.0);
+        step_surface_ice(&mut r.patches, n, 3600.0, 0..n * n);
         assert_eq!(
             r.patches[shore_idx].ground.surface_ice_kg, ice_frozen,
             "hysteresis dead-band [270.15 K, 273.65 K] must hold ice steady"
@@ -486,7 +514,7 @@ mod tests {
         r.patches[shore_idx].heat_j = c_shore * 285.0;
         let energy_warm = r.stored_energy_j(table);
         for _ in 0..24 {
-            step_surface_ice(&mut r.patches, n, 3600.0);
+            step_surface_ice(&mut r.patches, n, 3600.0, 0..n * n);
         }
         assert!(
             r.patches[shore_idx].ground.surface_ice_kg < ice_frozen * 0.1,
