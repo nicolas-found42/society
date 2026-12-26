@@ -11,6 +11,137 @@ use serde::{Deserialize, Serialize};
 use soc_core::{CanonicalHasher, PlanetPhysicsConfig, SplitMix64};
 use soc_matter::chem;
 
+/// Persistent regional climate anomalies: multi-week droughts (with rain-relief recovery
+/// and dry-end shoreline/aquifer scars) and multi-day heat waves.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClimateAnomalyState {
+    pub drought_active: bool,
+    pub drought_intensity_0_1: f32,
+    pub drought_elapsed_s: f64,
+    pub drought_duration_s: f64,
+    pub drought_rain_relief_s: f64,
+    pub drought_count: u32,
+    pub drought_scars_count: u32,
+    pub heat_wave_active: bool,
+    pub heat_wave_intensity_0_1: f32,
+    pub heat_wave_remaining_s: f64,
+    pub heat_wave_count: u32,
+}
+
+impl ClimateAnomalyState {
+    pub fn is_valid(&self) -> bool {
+        self.drought_intensity_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.drought_intensity_0_1)
+            && self.drought_elapsed_s.is_finite()
+            && self.drought_elapsed_s >= 0.0
+            && self.drought_duration_s.is_finite()
+            && self.drought_duration_s >= 0.0
+            && self.drought_rain_relief_s.is_finite()
+            && self.drought_rain_relief_s >= 0.0
+            && self.heat_wave_intensity_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.heat_wave_intensity_0_1)
+            && self.heat_wave_remaining_s.is_finite()
+            && self.heat_wave_remaining_s >= 0.0
+    }
+
+    /// Trigger a drought deterministically (also used by physics/integration tests).
+    pub fn start_drought(&mut self, duration_s: f64, intensity_0_1: f32) {
+        self.drought_active = true;
+        self.drought_intensity_0_1 = intensity_0_1.clamp(0.15, 1.0);
+        self.drought_elapsed_s = 0.0;
+        self.drought_duration_s = duration_s.max(86_400.0);
+        self.drought_rain_relief_s = 0.0;
+        self.drought_count = self.drought_count.saturating_add(1);
+    }
+
+    /// Trigger a heat wave deterministically.
+    pub fn start_heat_wave(&mut self, duration_s: f64, intensity_0_1: f32) {
+        self.heat_wave_active = true;
+        self.heat_wave_intensity_0_1 = intensity_0_1.clamp(0.15, 1.0);
+        self.heat_wave_remaining_s = duration_s.max(21_600.0);
+        self.heat_wave_count = self.heat_wave_count.saturating_add(1);
+    }
+
+    /// Advance drought & heat-wave state over `dt_s`. Rain relief hastens drought recovery and
+    /// prevents dry-end hydrologic scars.
+    pub fn step(
+        &mut self,
+        season_factor: f32,
+        frontal_mm_hr: f64,
+        rain_scale: f32,
+        dt_s: f64,
+        rng: &mut SplitMix64,
+    ) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        let dt_days = (dt_s / 86_400.0).clamp(0.0, 4.0);
+        let aridity = (1.25 / rain_scale.max(0.25)).clamp(0.4, 3.0);
+
+        if self.drought_active {
+            self.drought_elapsed_s += dt_s;
+            if frontal_mm_hr > 0.15 {
+                self.drought_rain_relief_s += dt_s;
+            }
+            let effective_elapsed = self.drought_elapsed_s + 1.5 * self.drought_rain_relief_s;
+            if effective_elapsed >= self.drought_duration_s {
+                if self.drought_rain_relief_s < 0.20 * self.drought_duration_s {
+                    self.drought_scars_count = self.drought_scars_count.saturating_add(1);
+                }
+                self.drought_active = false;
+                self.drought_intensity_0_1 = 0.0;
+                self.drought_elapsed_s = 0.0;
+                self.drought_duration_s = 0.0;
+                self.drought_rain_relief_s = 0.0;
+            } else {
+                let prog = (effective_elapsed / self.drought_duration_s.max(1.0)).clamp(0.0, 1.0) as f32;
+                let relief_damp = (1.0 - (self.drought_rain_relief_s / (self.drought_duration_s * 0.5).max(1.0)) as f32).clamp(0.25, 1.0);
+                let envelope = if prog < 0.2 { prog / 0.2 } else { (1.0 - prog) / 0.8 };
+                self.drought_intensity_0_1 = (0.35 + 0.65 * envelope.clamp(0.0, 1.0)) * relief_damp;
+            }
+        } else {
+            // ~1.2% chance per dry-season day (rarer in winter/wet climates) to enter a multi-week drought.
+            let season_mult = if season_factor > 0.15 { 1.8 } else { 0.45 };
+            let p_drought = (0.004 * dt_days * f64::from(aridity * season_mult)).clamp(0.0, 0.25);
+            if f64::from(rng.next_f32()) < p_drought {
+                let dur_days = 12.0 + 18.0 * f64::from(rng.next_f32());
+                let inten = 0.55 + 0.45 * rng.next_f32();
+                self.start_drought(dur_days * 86_400.0, inten);
+            }
+        }
+
+        if self.heat_wave_active {
+            self.heat_wave_remaining_s = (self.heat_wave_remaining_s - dt_s).max(0.0);
+            if self.heat_wave_remaining_s <= 0.0 {
+                self.heat_wave_active = false;
+                self.heat_wave_intensity_0_1 = 0.0;
+            }
+        } else if season_factor > 0.25 {
+            // Summer blocking ridge: ~1.5% chance per peak summer day for a 4–9 day heat wave.
+            let p_heat = (0.008 * dt_days * f64::from(season_factor) * f64::from(aridity.min(1.8))).clamp(0.0, 0.25);
+            if f64::from(rng.next_f32()) < p_heat {
+                let dur_days = 4.0 + 5.0 * f64::from(rng.next_f32());
+                let inten = 0.55 + 0.45 * rng.next_f32();
+                self.start_heat_wave(dur_days * 86_400.0, inten);
+            }
+        }
+    }
+
+    pub fn hash_into(&self, h: &mut CanonicalHasher) {
+        h.write_u8(u8::from(self.drought_active));
+        h.write_f32(self.drought_intensity_0_1);
+        h.write_f64(self.drought_elapsed_s);
+        h.write_f64(self.drought_duration_s);
+        h.write_f64(self.drought_rain_relief_s);
+        h.write_u32(self.drought_count);
+        h.write_u32(self.drought_scars_count);
+        h.write_u8(u8::from(self.heat_wave_active));
+        h.write_f32(self.heat_wave_intensity_0_1);
+        h.write_f64(self.heat_wave_remaining_s);
+        h.write_u32(self.heat_wave_count);
+    }
+}
+
 /// Regional synoptic baroclinic wave boundary forcing (replaces legacy `storm_0_1` scalar!).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SynopticAtmosphere {
@@ -23,6 +154,9 @@ pub struct SynopticAtmosphere {
     pub moisture_flux_factor: f32,
     /// Baroclinic phase angle (rad) smoothly rotating synoptic fronts.
     pub wave_phase_rad: f32,
+    /// Active multi-week droughts and multi-day heat waves.
+    #[serde(default)]
+    pub anomalies: ClimateAnomalyState,
 }
 
 impl Default for SynopticAtmosphere {
@@ -33,6 +167,7 @@ impl Default for SynopticAtmosphere {
             grad_y_pa_m: 0.008,
             moisture_flux_factor: 1.0,
             wave_phase_rad: 0.5,
+            anomalies: ClimateAnomalyState::default(),
         }
     }
 }
@@ -70,6 +205,7 @@ impl SynopticAtmosphere {
         h.write_f32(self.grad_y_pa_m);
         h.write_f32(self.moisture_flux_factor);
         h.write_f32(self.wave_phase_rad);
+        self.anomalies.hash_into(h);
     }
 }
 
@@ -307,5 +443,75 @@ pub fn step_atmosphere_dynamics(
             }
         }
         let _ = heat_sum_check;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::region::FineRegion;
+    use crate::sky::compute_sky;
+    use soc_core::{ClimatePreset, SimTime};
+    use soc_matter::MaterialTable;
+
+    #[test]
+    fn drought_rain_relief_hastens_end_and_dry_end_leaves_scar() {
+        let mut rng = SplitMix64::new(99);
+        let mut dry = ClimateAnomalyState::default();
+        dry.start_drought(10.0 * 86_400.0, 0.9);
+        for _ in 0..10 {
+            dry.step(0.5, 0.0, 1.0, 86_400.0, &mut rng);
+        }
+        assert!(!dry.drought_active, "dry drought ends at full duration");
+        assert_eq!(dry.drought_scars_count, 1, "dry end without rain relief leaves hydrologic scar");
+
+        let mut wet = ClimateAnomalyState::default();
+        wet.start_drought(10.0 * 86_400.0, 0.9);
+        for _ in 0..5 {
+            wet.step(0.5, 1.2, 1.0, 86_400.0, &mut rng);
+        }
+        assert!(!wet.drought_active, "rain relief hastens drought recovery");
+        assert_eq!(wet.drought_scars_count, 0, "rain-relieved drought avoids permanent scar");
+    }
+
+    #[test]
+    fn drought_and_heat_wave_deplete_shore_water_while_conserving_mass_and_energy() {
+        let table = MaterialTable::builtin().expect("table");
+        let mut rng = SplitMix64::new(42);
+        let mut base = FineRegion::generate(8, 10.0, ClimatePreset::WarmSavanna, 1.0, &mut rng);
+        let mut hot = base.clone();
+        hot.synoptic.anomalies.start_drought(20.0 * 86_400.0, 1.0);
+        hot.synoptic.anomalies.start_heat_wave(10.0 * 86_400.0, 1.0);
+
+        let mut wr_base = SplitMix64::new(7);
+        let mut wr_hot = SplitMix64::new(7);
+        let mass_hot_0 = hot.total_mass_kg();
+        let energy_hot_0 = hot.stored_energy_j(table);
+        let mut flux_w = 0.0;
+        let mut flux_e = 0.0;
+        let mut flux_g = 0.0;
+
+        for step in 0..48 {
+            let t = SimTime {
+                tick: step,
+                elapsed_s: (step as f64) * 3600.0,
+                start_day_of_year: 170,
+            };
+            let sky = compute_sky(&t, base.latitude_deg);
+            let _ = base.step_environment(&sky, 3600.0, &mut wr_base);
+            let f = hot.step_environment(&sky, 3600.0, &mut wr_hot);
+            flux_w += f.water_kg;
+            flux_g += f.o2_kg + f.co2_kg + f.soot_kg;
+            flux_e += f.solar_in_j - f.radiation_out_j + f.boundary_energy_j;
+        }
+        let mean_t_base: f64 = base.patches.iter().map(|p| p.temp_k()).sum::<f64>() / (base.patches.len() as f64);
+        let mean_t_hot: f64 = hot.patches.iter().map(|p| p.temp_k()).sum::<f64>() / (hot.patches.len() as f64);
+        let water_base: f64 = base.patches.iter().map(|p| p.ground.total_water_kg() + p.ground.soil_water_kg).sum();
+        let water_hot: f64 = hot.patches.iter().map(|p| p.ground.total_water_kg() + p.ground.soil_water_kg).sum();
+
+        assert!(mean_t_hot > mean_t_base + 3.0, "heat wave + drought must materially warm region ({mean_t_hot:.2} vs {mean_t_base:.2})");
+        assert!(water_hot < water_base, "drought + heat wave must deplete surface & soil water ({water_hot:.1} vs {water_base:.1})");
+        assert!((hot.total_mass_kg() - (mass_hot_0 + flux_w + flux_g)).abs() < 1e-4, "exact mass conservation");
+        assert!((hot.stored_energy_j(table) - (energy_hot_0 + flux_e)).abs() < 1e-1, "exact energy conservation");
     }
 }

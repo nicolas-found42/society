@@ -29,6 +29,7 @@ pub mod events {
     pub const STATE_TRANSITION: &str = "state.transition";
 
     pub const SIM_INITIALIZED: &str = "sim.initialized";
+    pub const WILDLIFE_CENSUS: &str = "sim.wildlife_census";
     pub const SIM_PROGRESS: &str = "sim.progress";
     pub const SIM_INVARIANT_VIOLATION: &str = "sim.invariant_violation";
     pub const SIM_STALL_DETECTED: &str = "sim.stall_detected";

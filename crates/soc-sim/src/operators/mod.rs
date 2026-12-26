@@ -79,7 +79,8 @@ pub(crate) fn carried_kg(sim: &Simulation, agent: AgentId) -> f64 {
 pub(crate) fn can_carry(sim: &Simulation, idx: usize, add_kg: f64) -> bool {
     let h = &sim.humans[idx];
     let limit = CARRY_KG * f64::from(h.traits.strength) * h.size_factor().min(1.2);
-    carried_kg(sim, h.id) + add_kg <= limit
+    let rolling_capacity: f64 = sim.held_indices(h.id).iter().map(|&i| sim.assemblies[i].axle_load_kg()).sum();
+    carried_kg(sim, h.id) + add_kg <= limit + rolling_capacity
 }
 
 /// Pay `work_j` of muscle work by oxidizing body tissue; return the work actually produced.
@@ -170,7 +171,14 @@ pub(crate) fn walk_heading(
     table: &MaterialTable,
 ) -> f64 {
     let pos = sim.humans[idx].pos;
-    let speed_scale = f64::from(sim.humans[idx].anatomy.locomotion_speed_scale());
+    let cur_pi = patch_index(sim, pos);
+    let cur_patch = &sim.region.patches[cur_pi];
+    let wading = cur_patch.ground.water_depth_m(cur_patch.area_m2) > 0.35
+        && !cur_patch.ground.is_frozen_passable(cur_patch.area_m2);
+    let terrain_speed_mult = if wading { 0.55 } else { 1.0 };
+    let path_wear = f64::from(cur_patch.ground.path_wear);
+    let terrain_energy_mult = if wading { 1.45 } else { 1.0 - 0.22 * path_wear };
+    let speed_scale = f64::from(sim.humans[idx].anatomy.locomotion_speed_scale()) * terrain_speed_mult;
     let mut want = WALK_M_S * speed_scale * f64::from(speed_frac.clamp(0.05, 1.0)) * max_s.max(0.0);
     if let Some(stop_m) = target_stop_m {
         want = want.min(stop_m.max(0.0));
@@ -178,15 +186,60 @@ pub(crate) fn walk_heading(
     if want < 1e-3 {
         return 0.0;
     }
-    let load = sim.humans[idx].total_kg() + carried_kg(sim, sim.humans[idx].id);
-    let need = WALK_J_PER_KG_M * load * want;
-    let got = exert_into_patch(sim, idx, need, table);
-    let step = if need > 0.0 { want * (got / need).clamp(0.0, 1.0) } else { 0.0 };
-    let dx = f64::from(dir_rad.cos()) * step;
-    let dy = f64::from(dir_rad.sin()) * step;
+    let to = WorldPos::new(
+        (pos.x_m + f64::from(dir_rad.cos()) * want).clamp(1.0, world_span - 1.0),
+        (pos.y_m + f64::from(dir_rad.sin()) * want).clamp(1.0, world_span - 1.0),
+        pos.layer,
+    );
+    if (cur_patch.ground.water_depth_m(cur_patch.area_m2) > 0.1 || cur_patch.ground.landings > 0)
+        && let Some(sailed) = crate::watercraft::travel(sim, idx, to, table)
+    {
+        return sailed;
+    }
+    let carried = carried_kg(sim, sim.humans[idx].id);
+    let deck_load = sim.humans[idx].total_kg() + carried;
+    let side = sim.region.patch_size_m;
+    let n = usize::from(sim.region.size);
+    let axle_capacity: f64 = sim.held_indices(sim.humans[idx].id).iter().map(|&i| sim.assemblies[i].axle_load_kg()).sum();
+    let guide = if axle_capacity > 0.0 && !wading {
+        sim.nearby_loose_assemblies(pos, side).into_iter()
+            .find_map(|i| sim.assemblies[i].guided_destination(pos, to))
+    } else { None };
+    let to = guide.unwrap_or(to);
+    let route = crate::navigation::route(&sim.region, pos, to, &|pi| {
+        let center = WorldPos::new((pi % n) as f64 * side + side * 0.5,
+            (pi / n) as f64 * side + side * 0.5, pos.layer);
+        sim.nearest_loose(center, side * 0.5, |a| a.deck_load_kg(side) >= deck_load).is_some()
+    });
+    if guide.is_some() && route.as_slice() != [to] { return 0.0; }
+    let (_, distance) = crate::navigation::advance(pos, &route, want);
+    if distance < 1e-3 { return 0.0; }
+    let cargo = carried;
+    let rolling = if wading { 0.0 } else { cargo.min(axle_capacity) };
+    let load = sim.humans[idx].total_kg() + cargo - rolling * if guide.is_some() { 0.95 } else { 0.5 + 0.4 * path_wear };
+    let cost = WALK_J_PER_KG_M * terrain_energy_mult * load;
+    let got = exert_into_patch(sim, idx, cost * distance, table);
+    let (end, step) = crate::navigation::advance(pos, &route, (got / cost).min(distance));
+    if !wading && step > 0.0 {
+        let mut from = pos;
+        let mut left = step;
+        for &waypoint in &route {
+            let leg = from.distance_2d_m(waypoint).min(left);
+            if leg <= 1e-8 { break; }
+            let n = (leg / (sim.region.patch_size_m * 0.5)).ceil() as usize;
+            for k in 0..n {
+                let f = leg * (k as f64 + 0.5) / (n as f64 * from.distance_2d_m(waypoint));
+                let pi = sim.region.patch_index_at_pos(from.x_m + f * (waypoint.x_m - from.x_m), from.y_m + f * (waypoint.y_m - from.y_m));
+                let p = &mut sim.region.patches[pi];
+                p.ground.path_wear = (p.ground.path_wear + (leg * (load + rolling) / (n as f64 * p.area_m2 * 1500.0)) as f32).min(1.0);
+                sim.mark_patch_changed(pi);
+            }
+            left -= leg;
+            from = waypoint;
+        }
+    }
     let h = &mut sim.humans[idx];
-    h.pos.x_m = (pos.x_m + dx).clamp(1.0, world_span - 1.0);
-    h.pos.y_m = (pos.y_m + dy).clamp(1.0, world_span - 1.0);
+    h.pos = end;
     let aid = h.id;
     sim.sync_held_positions(aid);
     step

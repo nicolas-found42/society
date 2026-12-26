@@ -1,5 +1,6 @@
 use crate::atmosphere::{AtmosphereScratch, SynopticAtmosphere, step_atmosphere_dynamics};
-use crate::hydrology::{HydrologyScratch, step_mace_hydrology};
+use crate::hazards::{step_land_memory, step_smog_and_fallout, step_volcanic_lava_and_floods};
+use crate::hydrology::{HydrologyScratch, step_mace_hydrology, step_surface_ice};
 use crate::patch::{
     AIR_COLUMN_KG_M2, AQUIFER_CAPACITY_KG_M2, AirState, FERTILE_ORGANIC_KG_M2,
     GROUND_HEAT_CAPACITY_J_K_M2, GroundState, SOIL_WATER_CAPACITY_KG_M2, WorldPatch,
@@ -14,7 +15,7 @@ use soc_core::{
 };
 use soc_matter::{
     FRACS_CARBON, FRACS_CO2, FRACS_O2, FRACS_WATER, MaterialTable, MicrobeGenome,
-    MicrobePopulation, chem,
+    MicrobePopulation, archetype_elem_sparse, chem,
 };
 
 /// Coarse planetary cell (`64 x 32` covering the whole planet).
@@ -107,7 +108,10 @@ impl CoarsePlanet {
     }
 }
 
-/// Water, energy, and gas exchanged with the world outside the fine region during one step.
+/// Material archetype ID for meteoritic wrought iron infall (`99.8% Fe, 0.2% C`).
+pub const METEORITE_IRON_MAT_ID: u16 = 86;
+
+/// Water, energy, gas, and rare meteorite matter exchanged with the outside world during one step.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EnvFlux {
     pub solar_in_j: f64,
@@ -117,6 +121,7 @@ pub struct EnvFlux {
     pub o2_kg: f64,
     pub co2_kg: f64,
     pub soot_kg: f64,
+    pub meteorite_iron_kg: f64,
 }
 
 /// Boundary fluxes of a single patch. Precipitation and vapor stay separate so that adding them to
@@ -150,12 +155,13 @@ impl PatchFlux {
 }
 
 impl EnvFlux {
-    pub fn mass_terms(&self) -> [(u16, f64); 4] {
+    pub fn mass_terms(&self) -> [(u16, f64); 5] {
         [
             (chem::pool::WATER, self.water_kg),
             (chem::pool::OXYGEN, self.o2_kg),
             (chem::pool::CARBON_DIOXIDE, self.co2_kg),
             (chem::pool::SOOT, self.soot_kg),
+            (METEORITE_IRON_MAT_ID, self.meteorite_iron_kg),
         ]
     }
 
@@ -165,6 +171,13 @@ impl EnvFlux {
         ledger.boundary_elements(&FRACS_O2, self.o2_kg);
         ledger.boundary_elements(&FRACS_CO2, self.co2_kg);
         ledger.boundary_elements(&FRACS_CARBON, self.soot_kg);
+        if self.meteorite_iron_kg != 0.0 {
+            let mut fracs = [0.0f64; 24];
+            for &(ei, f) in archetype_elem_sparse(METEORITE_IRON_MAT_ID) {
+                fracs[ei] = f;
+            }
+            ledger.boundary_elements(&fracs, self.meteorite_iron_kg);
+        }
         for (id, kg) in self.mass_terms() {
             ledger.boundary(id, kg);
         }
@@ -377,6 +390,7 @@ impl FineRegion {
                         rain_mm_hr: 0.0,
                         snow_mm_hr: 0.0,
                         draft_m_s: 0.0,
+                        smog_ppm: 0.0,
                     },
                     ground: GroundState {
                         elevation_m,
@@ -399,11 +413,22 @@ impl FineRegion {
                         deposits: Vec::new(),
                         standing_water_kg,
                         flowing_water_kg,
+                        surface_ice_kg: 0.0,
                         snowpack_kg: 0.0,
+                        lava_kg: 0.0,
+                        flood_depth_m: 0.0,
+                        flood_silt_bonus_0_1: 0.0,
+                        soil_acidity_0_1: 0.0,
+                        toxic_fallout_0_1: 0.0,
+                        soil_exhaustion_0_1: 0.0,
+                        crop_blight: 0.0,
+                        deforestation_0_1: 0.0,
                         water_vel_x_m_s: 0.0,
                         water_vel_y_m_s: init_vy,
                         discharge_m3_s: init_q,
                         obstruction_m: 0.0,
+                        path_wear: 0.0,
+                        landings: 0,
                         water_microbes,
                     },
                     sunlight_w_m2: 0.0,
@@ -559,16 +584,25 @@ impl FineRegion {
         self.solar_mean_w_m2 += (solar_abs - self.solar_mean_w_m2) * (1.0 - (-dt_s / (3.0 * 86_400.0)).exp());
         let solar_mean = self.solar_mean_w_m2;
 
-        // 1. Advance synoptic baroclinic atmosphere (replaces scalar storm random walk!).
+        // 1. Advance synoptic baroclinic atmosphere and climate anomalies (droughts & heat waves).
         self.synoptic.step(&self.planet, sky.season_factor, dt_s, weather_rng);
         // Advected frontal rainfall rate during deep synoptic baroclinic troughs
         // (temperate Earth mean ~750–950 mm/yr: light-to-moderate fronts 0.2–2.2 mm/hr, ~15% duty).
-        let frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -1150.0 {
+        let raw_frontal_mm_hr = if self.synoptic.pressure_anomaly_pa < -1150.0 {
             f64::from((-self.synoptic.pressure_anomaly_pa - 1150.0) / 500.0 * 0.35 * self.synoptic.moisture_flux_factor * rain_scale)
                 .clamp(0.0, 2.2)
         } else {
             0.0
         };
+        self.synoptic
+            .anomalies
+            .step(sky.season_factor, raw_frontal_mm_hr, rain_scale, dt_s, weather_rng);
+        let drought_inten = f64::from(self.synoptic.anomalies.drought_intensity_0_1);
+        let heat_inten = f64::from(self.synoptic.anomalies.heat_wave_intensity_0_1);
+        let frontal_mm_hr = raw_frontal_mm_hr * (1.0 - 0.85 * drought_inten);
+        let seasonal_target_k = seasonal_target_k + 8.5 * heat_inten + 2.5 * drought_inten;
+        let anomaly_evap_mult = 1.0 + 1.15 * drought_inten + 1.55 * heat_inten;
+        let anomaly_hum_mult = (1.0 - 0.45 * drought_inten - 0.22 * heat_inten).clamp(0.25, 1.0);
 
         #[inline(always)]
         fn fast_exp_neg(x: f64) -> f64 {
@@ -657,9 +691,9 @@ impl FineRegion {
                 p.ground.standing_water_kg += cond - dew_soak;
                 p.heat_j += cond * latent_v;
             } else {
-                // Solar + wind-driven evapotranspiration from surface & soil into air column
+                // Solar + wind + drought/heat-wave driven evapotranspiration from surface & soil into air column
                 // (conserving exact H2O mass and latent heat L_v!).
-                let wind_evap_boost = 1.0 + 0.35 * f64::from(p.air.wind_speed_m_s());
+                let wind_evap_boost = (1.0 + 0.35 * f64::from(p.air.wind_speed_m_s())) * anomaly_evap_mult;
                 let pot = (sat - p.air.water_vapor_kg) * (infil_exp * wind_evap_boost).min(0.95);
                 let avail = p.ground.standing_water_kg + p.ground.flowing_water_kg + 0.25 * p.ground.soil_water_kg;
                 let evap = pot.min(avail).min(0.05 * p.heat_j / latent_v).max(0.0);
@@ -694,7 +728,7 @@ impl FineRegion {
             // Incoming open-atmosphere air is bounded below local saturation (<= 92% RH at t_now)
             // so lateral boundary relaxation never acts as an infinite nighttime dew pump!
             let sat_local = p.air.saturation_vapor_kg(t_now);
-            let vapor_target = (f64::from(base_hum) * p.air.saturation_vapor_kg(t_now.min(t_sky)))
+            let vapor_target = (f64::from(base_hum) * anomaly_hum_mult * p.air.saturation_vapor_kg(t_now.min(t_sky)))
                 .min(sat_local * 0.92);
             let tau_v = 43_200.0 / (1.0 + wind * 0.5);
             let d_vap = ((vapor_target - p.air.water_vapor_kg) * (1.0 - fast_exp_neg(dt_s / tau_v)))
@@ -746,18 +780,70 @@ impl FineRegion {
         );
 
         // 4. Dynamic `MaCE` shallow-water & Darcy groundwater hydrology (zero `river_next`, real damming & canals!).
-        let hflux = step_mace_hydrology(
-            &mut self.patches,
-            n,
-            self.patch_size_m,
-            f64::from(self.planet.gravity_m_s2),
-            &self.river_source_kg,
-            seasonal_target_k,
-            dt_s,
-            &mut self.hydro_scratch,
-        );
+        // During severe droughts, headwater inflow equilibrium diminishes proportionally.
+        let hflux = if drought_inten > 0.01 && !self.river_source_kg.is_empty() {
+            let scaled: Vec<(u32, f64)> = self
+                .river_source_kg
+                .iter()
+                .map(|&(idx, eq)| (idx, eq * (1.0 - 0.45 * drought_inten)))
+                .collect();
+            step_mace_hydrology(
+                &mut self.patches,
+                n,
+                self.patch_size_m,
+                f64::from(self.planet.gravity_m_s2),
+                &scaled,
+                seasonal_target_k,
+                dt_s,
+                &mut self.hydro_scratch,
+            )
+        } else {
+            step_mace_hydrology(
+                &mut self.patches,
+                n,
+                self.patch_size_m,
+                f64::from(self.planet.gravity_m_s2),
+                &self.river_source_kg,
+                seasonal_target_k,
+                dt_s,
+                &mut self.hydro_scratch,
+            )
+        };
         flux.water_kg += hflux.water_kg;
         flux.boundary_energy_j += hflux.energy_j;
+
+        // 4b. Surface water freeze/thaw with hysteresis (shallow/shore water freezes below -3 °C, thaws above +0.5 °C).
+        step_surface_ice(&mut self.patches, n, dt_s);
+
+        // 4c. Volcanic lava eruptions/flow/cooling and floodplain drainage/alluvial silt fertility.
+        let geo_j = step_volcanic_lava_and_floods(
+            &mut self.patches,
+            n,
+            self.planet.tectonic_activity,
+            dt_s,
+            weather_rng,
+        );
+        flux.boundary_energy_j += geo_j;
+
+        // 4d. Atmospheric smog buildup/washout, soil acidification, toxic fallout, and fallow land memory.
+        step_smog_and_fallout(&mut self.patches, n, dt_s);
+        step_land_memory(&mut self.patches, n, dt_s);
+
+        // 4e. Rare conserved meteoritic iron infall during peak astronomical meteor showers.
+        if sky.meteor_shower_0_1 > 0.72 {
+            let p_fall = (0.008 * f64::from(sky.meteor_shower_0_1) * (dt_s / 3600.0)).clamp(0.0, 0.08);
+            if f64::from(weather_rng.next_f32()) < p_fall {
+                let idx = weather_rng.next_usize(total_cells);
+                let kg = 1.5 + 3.0 * f64::from(weather_rng.next_f32());
+                let table = MaterialTable::builtin().expect("builtin material table");
+                let chem_e = kg * chem::chemical_energy_j_per_kg(&table.get(METEORITE_IRON_MAT_ID).props);
+                let impact_heat_j = kg * 18_000.0;
+                self.patches[idx].ground.add_deposit(METEORITE_IRON_MAT_ID, kg);
+                self.patches[idx].heat_j += impact_heat_j;
+                flux.meteorite_iron_kg += kg;
+                flux.boundary_energy_j += chem_e + impact_heat_j;
+            }
+        }
 
         // 5. Conservative neighbor heat diffusion via ComputeBackend (bit-exact CPU SIMD / wgpu Metal 4).
         let a_heat = (dt_s / 7200.0).clamp(0.0, 0.2);
@@ -815,6 +901,7 @@ impl FineRegion {
 
     pub fn is_valid(&self) -> bool {
         self.patches.iter().all(WorldPatch::is_valid)
+            && self.synoptic.anomalies.is_valid()
             && self.cumulative_solar_in_j.is_finite()
             && self.cumulative_radiation_out_j.is_finite()
             && self.cumulative_boundary_j.is_finite()

@@ -141,6 +141,15 @@ pub struct AnimalIndividual {
     pub generation: u16,
     /// A carcass: no longer moves, eats or breeds; it rots or is eaten.
     pub dead: bool,
+    /// Persistent movement heading (rad) for directed scavenging, herding, flocking, and pack pursuit.
+    #[serde(default)]
+    pub heading_rad: f32,
+    /// Days elapsed since death (carcass aging / microbial decomposition tracking).
+    #[serde(default)]
+    pub carcass_age_days: f32,
+    /// Cumulative carcass biomass (kg) consumed by scavengers.
+    #[serde(default)]
+    pub scavenged_kg: f64,
 }
 
 impl AnimalIndividual {
@@ -194,6 +203,9 @@ impl AnimalIndividual {
         hasher.write_f32(self.age_days);
         hasher.write_u16(self.generation);
         hasher.write_u8(u8::from(self.dead));
+        hasher.write_f32(self.heading_rad);
+        hasher.write_f32(self.carcass_age_days);
+        hasher.write_f64(self.scavenged_kg);
     }
 }
 
@@ -239,6 +251,9 @@ fn new_animal(
         age_days,
         generation,
         dead: false,
+        heading_rad: 0.0,
+        carcass_age_days: 0.0,
+        scavenged_kg: 0.0,
     };
     a.sync();
     a
@@ -363,9 +378,14 @@ pub struct EcologyState {
     /// Pure observer telemetry counters for emergent agricultural selection & herding lineage births.
     pub cultivated_harvests: u32,
     pub tamed_births: u32,
+    pub hunting_pressure: crate::wildlife::HuntingPressure,
 }
 
 impl EcologyState {
+    pub fn wildlife_census(&self) -> crate::wildlife::WildlifeCensus {
+        crate::wildlife::WildlifeCensus::count(&self.animals)
+    }
+
     pub fn generate(region: &FineRegion, resource_richness: f32, predator_density: f32, rng: &mut SplitMix64) -> Self {
         let mut next_id = 1u64;
         let world_span = f64::from(region.size) * region.patch_size_m;
@@ -458,6 +478,7 @@ impl EcologyState {
             coarse_fauna_biomass_t: (km2 as f32 * 8.5 * resource_richness).max(1.0),
             cultivated_harvests: 0,
             tamed_births: 0,
+            hunting_pressure: Default::default(),
         }
     }
 
@@ -641,6 +662,20 @@ impl EcologyState {
         table: &MaterialTable,
         mass_ledger: &mut MassLedger,
     ) -> f64 {
+        self.step_ecology_in_habitat(region, dt_s, plant_rng, animal_rng, table, mass_ledger, &Default::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_ecology_in_habitat(
+        &mut self,
+        region: &mut FineRegion,
+        dt_s: f64,
+        plant_rng: &mut SplitMix64,
+        animal_rng: &mut SplitMix64,
+        table: &MaterialTable,
+        mass_ledger: &mut MassLedger,
+        habitat: &crate::habitat::FaunaHabitat,
+    ) -> f64 {
         let dt_days = dt_s / 86_400.0;
         if dt_days <= 0.0 {
             return 0.0;
@@ -718,9 +753,16 @@ impl EcologyState {
                             any_rx = true;
                         }
                     }
-                    // Natural seed dispersal scales continuously with the `shattering_0_1` gene!
+                    // Natural seed dispersal scales continuously with the `shattering_0_1` gene,
+                    // with boosted pioneer regrowth onto recovering deforested land!
                     let seed_kg = 0.02_f64.min(p.harvest_kg * 0.1);
-                    let shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+                    let mut shatter_rate = 0.005 + 0.015 * f64::from(p.genome.shattering_0_1());
+                    if p.genome.lignin_alloc() >= 0.35
+                        && patch.ground.deforestation_0_1 > 0.05
+                        && patch.ground.deforestation_0_1 < 0.70
+                    {
+                        shatter_rate *= 2.2;
+                    }
                     if p.maturity_0_1 > 0.90
                         && p.harvest_kg > 0.2
                         && plant_len + new_plants.len() < cap
@@ -730,6 +772,9 @@ impl EcologyState {
                         let ny = (p.pos.y_m + plant_rng.range_f64(-24.0, 24.0)).clamp(4.0, world_span - 4.0);
                         let child_genome = FloraGenome::inherit(&p.genome, &p.genome, 1.0, plant_rng);
                         p.harvest_kg -= seed_kg;
+                        if p.genome.lignin_alloc() >= 0.35 {
+                            patch.ground.deforestation_0_1 = (patch.ground.deforestation_0_1 - 0.08).max(0.0);
+                        }
                         let mut child = PlantIndividual {
                             id: self.next_entity_id,
                             pos: WorldPos::new(nx, ny, 0),
@@ -809,7 +854,8 @@ impl EcologyState {
         }
 
         let mut flux = EcoFlux::default();
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux);
+        crate::habitat::crop_losses(&mut self.plants, region, dt_days, table, &mut flux);
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, habitat);
         for mut r in flux.reactions {
             chem::book_reaction(mass_ledger, &mut r);
         }
@@ -977,7 +1023,8 @@ impl EcologyState {
             self.reindex(region);
         }
 
-        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux);
+        crate::habitat::crop_losses(&mut self.plants, region, dt_days, table, &mut flux);
+        self.step_animals(region, dt_s, dt_days, world_span, animal_rng, table, &mut flux, &Default::default());
         flux
     }
 
@@ -991,7 +1038,9 @@ impl EcologyState {
         animal_rng: &mut SplitMix64,
         table: &MaterialTable,
         flux: &mut EcoFlux,
+        habitat: &crate::habitat::FaunaHabitat,
     ) {
+        let neighbors = crate::collective::Neighbors::observe(&self.animals, region);
         let n_animals = self.animals.len();
         let mut births = Vec::new();
         for ai in 0..n_animals {
@@ -1002,6 +1051,7 @@ impl EcologyState {
             if self.animals[ai].dead {
                 let patch = &mut region.patches[pi];
                 let a = &mut self.animals[ai];
+                a.carcass_age_days += dt_days as f32;
                 let warm = f64::from(((patch.air.temp_k - 273.0) / 30.0).clamp(0.0, 1.5));
                 let kg = a.body_kg * (0.08 * warm * dt_days).min(0.5);
                 if kg > 1e-9 {
@@ -1018,18 +1068,69 @@ impl EcologyState {
                 }
                 continue;
             }
+            // Scavenger attraction: living carnivores, omnivores, and small carrion birds detect
+            // nearby carcasses within 85 m and steer directly toward them to feed.
+            let scavenge_target: Option<(usize, f64, f64, f64)> = if self.animals[ai].genome.is_scavenger() {
+                let (ax, ay) = (self.animals[ai].pos.x_m, self.animals[ai].pos.y_m);
+                let mut best: Option<(usize, f64, f64, f64)> = None;
+                for (bi, b) in self.animals.iter().enumerate() {
+                    if bi == ai || !b.dead || b.body_kg < 0.05 {
+                        continue;
+                    }
+                    let d2 = (b.pos.x_m - ax).powi(2) + (b.pos.y_m - ay).powi(2);
+                    if d2 <= 85.0 * 85.0 && best.is_none_or(|(_, bd2, _, _)| d2 < bd2) {
+                        best = Some((bi, d2, b.pos.x_m, b.pos.y_m));
+                    }
+                }
+                best
+            } else {
+                None
+            };
             {
                 let a = &mut self.animals[ai];
+                let previous = a.pos;
                 a.age_days += dt_days as f32;
                 let step_m = f64::from(a.genome.speed_m_s()) * dt_s.min(180.0) * 0.15;
                 // Emergent grazing restraint from continuous sensorimotor neural reflex calm!
                 let calm = a.reflex.calm_trust_0_1();
                 let roam_scale = if calm > 0.5 { 0.14 } else { 1.0 - 0.35 * f64::from(calm) };
-                let dx = animal_rng.range_f64(-step_m, step_m) * roam_scale;
-                let dy = animal_rng.range_f64(-step_m, step_m) * roam_scale;
-                a.pos.x_m = (a.pos.x_m + dx).clamp(4.0, world_span - 4.0);
-                a.pos.y_m = (a.pos.y_m + dy).clamp(4.0, world_span - 4.0);
+                if let Some((_, d2, cx, cy)) = scavenge_target
+                    && d2 > 4.0 * 4.0
+                {
+                    let dist = d2.sqrt();
+                    let dir = (cy - a.pos.y_m).atan2(cx - a.pos.x_m);
+                    a.heading_rad = dir as f32;
+                    let move_m = (step_m * 1.15).min(dist - 2.0).max(0.0);
+                    a.pos.x_m = (a.pos.x_m + dir.cos() * move_m).clamp(4.0, world_span - 4.0);
+                    a.pos.y_m = (a.pos.y_m + dir.sin() * move_m).clamp(4.0, world_span - 4.0);
+                } else if let Some((dx, dy)) = neighbors.steer_in_season(a, habitat.migration_y_m) {
+                    let distance = dx.hypot(dy);
+                    if distance > 0.01 {
+                        let fraction = (step_m * roam_scale / distance).min(0.8);
+                        let x = (a.pos.x_m + dx * fraction).clamp(4.0, world_span - 4.0);
+                        let y = (a.pos.y_m + dy * fraction).clamp(4.0, world_span - 4.0);
+                        let dest = &region.patches[region.patch_index_at_pos(x, y)];
+                        let origin = &region.patches[pi];
+                        let schooling = a.genome.aquatic_tolerance_0_1() > 0.65
+                            && origin.ground.water_depth_m(origin.area_m2) > 0.25;
+                        if !schooling || dest.ground.water_depth_m(dest.area_m2) > 0.25 {
+                            a.heading_rad = dy.atan2(dx) as f32;
+                            a.pos.x_m = x;
+                            a.pos.y_m = y;
+                        }
+                    }
+                } else {
+                    let dx = animal_rng.range_f64(-step_m, step_m) * roam_scale;
+                    let dy = animal_rng.range_f64(-step_m, step_m) * roam_scale;
+                    if dx.abs() + dy.abs() > 1e-4 {
+                        a.heading_rad = dy.atan2(dx) as f32;
+                    }
+                    a.pos.x_m = (a.pos.x_m + dx).clamp(4.0, world_span - 4.0);
+                    a.pos.y_m = (a.pos.y_m + dy).clamp(4.0, world_span - 4.0);
+                }
+                habitat.constrain(previous, &mut a.pos);
             }
+            let pi = region.patch_index_at_pos(self.animals[ai].pos.x_m, self.animals[ai].pos.y_m);
 
             // Metabolism: Kleiber's law burns body tissue with the patch's oxygen.
             {
@@ -1061,6 +1162,33 @@ impl EcologyState {
                 if a.health_0_1 <= 0.0 || a.age_days > 3650.0 || a.body_kg < 0.05 {
                     a.dead = true;
                     continue;
+                }
+            }
+
+            // Opportunistic carcass feeding by non-predator scavengers (carrion birds / omnivores) within 8 m.
+            if !self.animals[ai].is_predator
+                && let Some((ci, d2, _, _)) = scavenge_target
+                && d2 <= 8.0 * 8.0
+                && self.animals[ci].dead
+                && self.animals[ci].body_kg > 0.05
+            {
+                let adult = f64::from(self.animals[ai].genome.adult_mass_kg());
+                let bite = (0.12 * adult * dt_days.max(0.05)).min(self.animals[ci].body_kg);
+                if bite > 1e-6 {
+                    let food: Vec<(u16, f64)> =
+                        self.animals[ci].take_body(bite).into_iter().map(|(id, m)| (id, -m)).collect();
+                    let mut a = self.animals[ai].clone();
+                    match digest(&mut a, &food, &mut region.patches[pi], table) {
+                        Some(t) => {
+                            flux.reactions.push(t);
+                            self.animals[ai] = a;
+                            self.animals[ci].scavenged_kg += bite;
+                        }
+                        None => {
+                            self.animals[ci].body_kg += bite;
+                            self.animals[ci].sync();
+                        }
+                    }
                 }
             }
 
@@ -1105,6 +1233,7 @@ impl EcologyState {
                                 Some(t) => {
                                     flux.reactions.push(t);
                                     self.animals[ai] = a;
+                                    self.animals[bi].scavenged_kg += take;
                                 }
                                 None => {
                                     self.animals[bi].body_kg += take;
@@ -1169,6 +1298,8 @@ impl EcologyState {
                 child.health_0_1 = 1.0;
                 child.age_days = 0.0;
                 child.generation = a.generation.saturating_add(1);
+                child.carcass_age_days = 0.0;
+                child.scavenged_kg = 0.0;
                 child.sync();
                 births.push(child);
                 self.next_entity_id += 1;
@@ -1254,6 +1385,7 @@ impl EcologyState {
         hasher.write_f32(self.coarse_fauna_biomass_t);
         hasher.write_u32(self.cultivated_harvests);
         hasher.write_u32(self.tamed_births);
+        self.hunting_pressure.hash_into(hasher);
     }
 }
 
@@ -1305,6 +1437,171 @@ mod tests {
         assert!((e1 - (e0 + ext)).abs() < 1e-9 * e0, "energy drift {}", e1 - (e0 + ext));
         assert!(eco.animals.iter().any(|a| !a.dead));
         assert!(eco.plants.iter().map(PlantIndividual::biomass_kg).sum::<f64>() > 0.0);
+    }
+
+    #[test]
+    fn collective_motion_uses_living_neighbors_and_local_habitat() {
+        let mut rng = SplitMix64::new(41);
+        let mut region = FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        for patch in &mut region.patches {
+            patch.ground.standing_water_kg = 0.0;
+            patch.ground.flowing_water_kg = 0.0;
+        }
+        let animal = |id, x, mass, trophic| {
+            let mut genome = FaunaGenome::default();
+            genome.genes[0] = mass;
+            genome.genes[2] = trophic;
+            genome.genes[18] = 1.0;
+            genome.genes[27] = 0.8;
+            new_animal(id, WorldPos::new(x, 40.0, 0), genome,
+                FaunaNeuralReflex::from_genome(&genome), 1.0, 30.0, 0)
+        };
+        let mut herd = vec![animal(8, 30.0, 0.65, 0.1), animal(2, 45.0, 0.65, 0.1)];
+        let steer = |a: &[AnimalIndividual], r: &FineRegion| {
+            crate::collective::Neighbors::observe(a, r).steer(&a[0])
+        };
+        assert!(steer(&herd, &region).unwrap().0 > 15.0);
+        let snapshot = crate::collective::Neighbors::observe(&herd, &region);
+        assert_eq!(snapshot.steer_in_season(&herd[1], -12.0), Some((0.0, -12.0)));
+        assert_eq!(snapshot.steer_in_season(&herd[1], 12.0), Some((0.0, 12.0)));
+        herd[1].dead = true;
+        assert_eq!(steer(&herd, &region), None);
+        let mut flock = vec![animal(1, 30.0, 0.1, 0.2), animal(2, 35.0, 0.1, 0.2)];
+        flock[1].heading_rad = std::f32::consts::FRAC_PI_2;
+        assert!(steer(&flock, &region).unwrap().1 > 7.0);
+        for p in &mut region.patches { p.ground.standing_water_kg = p.area_m2 * 1000.0; }
+        assert_eq!(steer(&flock, &region), Some((5.0, 0.0)));
+        let pack = vec![animal(1, 30.0, 0.5, 0.8), animal(2, 35.0, 0.5, 0.8), animal(3, 67.0, 0.5, 0.1)];
+        let snapshot = crate::collective::Neighbors::observe(&pack, &region);
+        assert_eq!(snapshot.steer(&pack[0]), Some((37.0, 0.0)));
+        assert_eq!(snapshot.steer(&pack[1]), Some((32.0, 0.0)));
+    }
+
+    #[test]
+    fn irrigation_protects_crop_yield_and_ruined_grain_returns_to_soil() {
+        let mut rng = SplitMix64::new(31);
+        let region = FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let eco = EcologyState::generate(&region, 1.0, 0.0, &mut rng);
+        let mut crop = eco.plants.into_iter().find(|p| p.genome.harvest_is_edible()).unwrap();
+        crop.generation = 1;
+        crop.harvest_kg = 2.0;
+        let table = MaterialTable::builtin().unwrap();
+        let simulate = |moisture: f32, humidity: f32, neighboring_blight: f32| {
+            let mut region = region.clone();
+            let mut plant = crop.clone();
+            region.synoptic.anomalies.drought_intensity_0_1 = 1.0;
+            let pi = region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
+            let neighbor = if pi.is_multiple_of(usize::from(region.size)) { pi + 1 } else { pi - 1 };
+            region.patches[neighbor].ground.crop_blight = neighboring_blight;
+            let patch = &mut region.patches[pi];
+            patch.ground.soil_moisture_0_1 = moisture;
+            patch.ground.flood_depth_m = 0.0;
+            patch.air.humidity_0_1 = humidity;
+            patch.air.temp_k = 298.0;
+            let soil = patch.ground.soil_organic_kg;
+            let energy = region.stored_energy_j(table) + plant.chemical_energy_j(table);
+            crate::habitat::crop_losses(std::slice::from_mut(&mut plant), &mut region, 4.0, table, &mut Default::default());
+            let end = region.stored_energy_j(table) + plant.chemical_energy_j(table);
+            assert!((end - energy).abs() < 1.0);
+            (plant.harvest_kg, region.patches[pi].ground.soil_organic_kg - soil)
+        };
+        assert_eq!(simulate(0.6, 0.5, 0.0), (2.0, 0.0));
+        assert!(simulate(0.6, 0.85, 0.7).0 < simulate(0.6, 0.85, 0.0).0);
+        for (remaining, humus) in [simulate(0.0, 0.5, 0.0), simulate(0.95, 0.95, 0.0)] {
+            assert!(remaining < 1.9 && humus > 0.0);
+        }
+    }
+
+    #[test]
+    fn only_enclosed_animals_are_kept_within_the_wall() {
+        let center = WorldPos::new(30.0, 40.0, 0);
+        let pen = crate::habitat::FaunaHabitat { pens: vec![(center, 5.0)], migration_y_m: 0.0 };
+        let mut destination = WorldPos::new(50.0, 40.0, 0);
+        pen.constrain(center, &mut destination);
+        assert!((4.9..5.0).contains(&destination.distance_2d_m(center)));
+        let outside = WorldPos::new(36.0, 40.0, 0);
+        destination = WorldPos::new(50.0, 40.0, 0);
+        pen.constrain(outside, &mut destination);
+        assert_eq!(destination.x_m, 50.0);
+    }
+
+    #[test]
+    fn hunted_ground_startles_living_game_then_recovers() {
+        let mut rng = SplitMix64::new(16);
+        let region = FineRegion::generate(16, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let mut eco = EcologyState::generate(&region, 1.0, 0.0, &mut rng);
+        eco.animals.truncate(2);
+        let origin = WorldPos::new(60.0, 60.0, 0);
+        let hunter = WorldPos::new(57.0, 60.0, 0);
+        eco.animals[0].pos = origin;
+        eco.animals[1].pos = origin;
+        eco.animals[1].dead = true;
+        let baseline = eco.wildlife_census();
+        assert_eq!(baseline.carcasses, 1);
+        eco.hunting_pressure.disturb(origin, &region, 1.0);
+        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 25.0, &Default::default());
+        assert!(eco.animals[0].pos.x_m > 60.0);
+        assert_eq!(eco.animals[1].pos, origin);
+        eco.animals[0].pos = origin;
+        eco.hunting_pressure.respond(&mut eco.animals, &region, [hunter].into_iter(), 1.0, &Default::default());
+        assert_eq!(eco.animals[0].pos, origin);
+        assert_eq!(baseline, eco.wildlife_census());
+    }
+
+    #[test]
+    fn carcasses_attract_scavengers_and_decompose_into_soil_conserving_mass() {
+        let table = MaterialTable::builtin().unwrap();
+        let mut rng = SplitMix64::new(14);
+        let mut region = FineRegion::generate(12, 10.0, ClimatePreset::Mild, 1.0, &mut rng);
+        let mut eco = EcologyState::generate(&region, 1.0, 1.0, &mut rng);
+        eco.animals.clear();
+
+        // Place a dead 40 kg carcass at (60, 60) and a small carrion scavenger at (30, 60).
+        let mut prey_g = FaunaGenome::default();
+        prey_g.genes[0] = 0.6;
+        let mut carcass = new_animal(1, WorldPos::new(60.0, 60.0, 0), prey_g, FaunaNeuralReflex::from_genome(&prey_g), 40.0, 200.0, 0);
+        carcass.dead = true;
+        carcass.health_0_1 = 0.0;
+
+        let mut bird_g = FaunaGenome::default();
+        bird_g.genes[0] = 0.02; // small ~2 kg carrion bird
+        bird_g.genes[1] = 0.85; // fast
+        bird_g.genes[2] = 0.35; // omnivore scavenger
+        let bird = new_animal(2, WorldPos::new(30.0, 60.0, 0), bird_g, FaunaNeuralReflex::from_genome(&bird_g), 1.6, 100.0, 0);
+
+        eco.animals.push(carcass);
+        eco.animals.push(bird);
+
+        let pi = region.patch_index_at_pos(60.0, 60.0);
+        let soil_org_before = region.patches[pi].ground.soil_organic_kg;
+        let mut inv0 = Inventory::new();
+        region.add_to_inventory(&mut inv0);
+        eco.add_to_inventory(&mut inv0);
+        let mut ledger = MassLedger::from_start(&inv0);
+
+        let mut prng = SplitMix64::new(1);
+        let mut arng = SplitMix64::new(2);
+        for _ in 0..8 {
+            let ef = eco.step_ecology(&mut region, 3600.0 * 4.0, &mut prng, &mut arng, table);
+            for mut r in ef.reactions {
+                chem::book_reaction(&mut ledger, &mut r);
+            }
+            for (id, kg) in ef.boundary {
+                ledger.boundary_elements(&soc_matter::archetype_elem_fracs(id), kg);
+                ledger.boundary(id, kg);
+            }
+        }
+        let mut inv1 = Inventory::new();
+        region.add_to_inventory(&mut inv1);
+        eco.add_to_inventory(&mut inv1);
+        assert!(ledger.check(&inv1, 1e-4).is_none(), "{:?}", ledger.check(&inv1, 1e-4));
+        assert!(eco.animals[1].pos.x_m > 42.0, "scavenger must steer toward carcass (x={:.1})", eco.animals[1].pos.x_m);
+        assert!(eco.animals[0].carcass_age_days > 1.0, "carcass ages");
+        assert!(eco.animals[0].scavenged_kg > 0.0, "scavenger fed on carcass ({:.3} kg)", eco.animals[0].scavenged_kg);
+        assert!(
+            region.patches[pi].ground.soil_organic_kg > soil_org_before,
+            "microbial carcass decay enriches soil organic humus"
+        );
     }
 
     /// Timber trees have the same material in stem and harvest. Frost must still take each loss from

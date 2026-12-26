@@ -417,6 +417,7 @@ pub struct AgentMind {
     pub world_model: LatentWorldModel,
     pub cpc: CpcCodec,
     pub peers: PeerFamiliarity,
+    pub affect: crate::affect::AffectMemory,
     pub last_think_s: f64,
     pub last_motor: MotorPrimitive,
     pub last_layer: PolicyLayer,
@@ -444,6 +445,7 @@ impl Default for AgentMind {
             world_model: LatentWorldModel::default(),
             cpc: CpcCodec::default(),
             peers: PeerFamiliarity::default(),
+            affect: Default::default(),
             last_think_s: -1.0,
             last_motor: MotorPrimitive::default(),
             last_layer: PolicyLayer::FastHabit,
@@ -694,7 +696,8 @@ impl AgentMind {
             (1u8, 0.80, 0.42 * i.surplus_margin + 0.18 * i.thermal_cold_error, true)
         } else if f.nearest_fauna.is_some_and(|a| a.dist_m <= 5.0) {
             // Target slot 2 = gentle tactile feeding/contact with reachable non-predator fauna
-            (2u8, 0.40, 0.32 * i.surplus_margin, true)
+            (2u8, (0.40 + 0.65 * i.energy_deficit).min(1.0),
+                0.32 * i.surplus_margin + 1.1 * i.energy_deficit, true)
         } else if f.holding_seed && i.surplus_margin > 0.35 && f.held_count >= 2 {
             // Release a held seed onto soil (grip_force_frac = 0.0 -> natural drop/germination!)
             (3u8, 0.0, 0.28 * i.surplus_margin, true)
@@ -718,8 +721,12 @@ impl AgentMind {
         // 5. TransferMatter: scoop water into vessel, stack parts into shelter/hearth, plant seed, share food.
         let (tx_src, tx_dst, tx_aff, tx_ok) = if f.surface_water_underfoot && f.held_count >= 1 && !f.holding_liquid {
             (MatterEndpoint::SurfaceWater, MatterEndpoint::LeftHand, 0.45 * i.hydration_deficit + 0.25, true)
+        } else if f.nearest_peer.is_some_and(|p| p.dist_m <= 3.5) && !f.holding_edible && i.energy_deficit > 0.4 {
+            (MatterEndpoint::NearbyPeer, MatterEndpoint::LeftHand, 1.2 * i.energy_deficit, true)
         } else if f.holding_edible && f.nearest_peer.is_some_and(|p| p.dist_m <= 3.5) && i.energy_deficit < 0.10 {
             (MatterEndpoint::LeftHand, MatterEndpoint::NearbyPeer, 0.38 * i.social_affiliation_drive, true)
+        } else if f.holding_liquid && f.dry_ground_with_plants && i.hydration_deficit < 0.10 && i.surplus_margin > 0.25 {
+            (MatterEndpoint::LeftHand, MatterEndpoint::GroundPatch, 0.45 * i.surplus_margin, true)
         } else if f.held_count >= 1 && f.nearest_loose_solid.is_some_and(|l| l.dist_m <= 3.5) {
             (MatterEndpoint::LeftHand, MatterEndpoint::NearbyCavity, 0.34 * i.surplus_margin + 0.35 * i.thermal_cold_error, true)
         } else if f.holding_seed && i.surplus_margin > 0.25 {
@@ -868,6 +875,7 @@ impl AgentMind {
         self.world_model.hash_into(h);
         self.cpc.hash_into(h);
         self.peers.hash_into(h);
+        self.affect.hash_into(h);
         h.write_f64(self.last_think_s);
         self.last_motor.hash_into(h);
         h.write_u8(self.last_layer as u8);

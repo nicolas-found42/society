@@ -59,6 +59,9 @@ enum Commands {
         save_out: Option<PathBuf>,
         #[arg(long)]
         telemetry_jsonl: Option<PathBuf>,
+        /// Print recent causal events, including household, exchange, and inter-band history.
+        #[arg(long)]
+        chronicle: bool,
         #[arg(long, default_value_t = false)]
         stop_on_stall: bool,
     },
@@ -346,6 +349,7 @@ fn main() -> ExitCode {
             threads,
             save_out,
             telemetry_jsonl,
+            chronicle,
             stop_on_stall,
         } => {
             let t0 = Instant::now();
@@ -539,6 +543,23 @@ fn main() -> ExitCode {
                     "samples_collected": sim.samples.len(),
                 }),
             );
+            if chronicle {
+                for ev in &sim.causal_log {
+                    println!("#{} tick {} — {}", ev.event_id, ev.tick, ev.summary);
+                }
+            }
+            for (&id, band) in &sim.civic.bands {
+                println!("Band {id} at last census: {} people, {} occupied shelters, tier {}, Gini {:.3}, unrest {:.2}",
+                    band.population, band.occupied_shelters, band.tier, band.wealth_gini, band.unrest);
+            }
+            println!("Exchanges {}, reused shelters {}, federations {:?}",
+                sim.civic.market_exchanges, sim.civic.reused_shelters, sim.civic.federations());
+            println!("Shore landings {}, active ports {}",
+                sim.region.patches.iter().map(|p| u64::from(p.ground.landings)).sum::<u64>(),
+                soc_sim::watercraft::ports(&sim));
+            let wildlife = sim.ecology.wildlife_census();
+            println!("Wildlife: {} large grazers, {} small game, {} predators, {} carcasses",
+                wildlife.large_grazers, wildlife.small_game, wildlife.predators, wildlife.carcasses);
             println!("Deaths by cause: {deaths:?}");
             println!(
                 "Run seed={} outcome={:?} days={:.1} living={} births={} v1=[fire={},edge={},shelter={},winter={},gen2={}] maxT={:.0}K minEdge={:.2}um maxV={:.2}V maxFreq={:.0}Hz maxRange={:.0}m hash={} wall={:.2}s",

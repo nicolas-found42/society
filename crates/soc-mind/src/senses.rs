@@ -182,6 +182,7 @@ pub struct PerceptualField {
     pub held_count: u8,
     pub holding_edible: bool,
     pub holding_liquid: bool,
+    pub dry_ground_with_plants: bool,
     pub holding_insulating_wrap: bool,
     pub holding_seed: bool,
     pub holding_hard_stylus: bool,

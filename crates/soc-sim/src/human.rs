@@ -64,6 +64,7 @@ pub struct InheritedTraits {
     pub strength: f32,
     pub disease_resistance: f32,
     pub inbreeding_coeff: f32,
+    pub emotional_sensitivity: f32,
 }
 
 impl InheritedTraits {
@@ -78,6 +79,7 @@ impl InheritedTraits {
             strength: (1.0 + rng.range_f32(-0.15, 0.15) * s).clamp(0.50, 1.40),
             disease_resistance: (0.575 + rng.range_f32(-0.175, 0.175) * s).clamp(0.10, 0.95),
             inbreeding_coeff: 0.0,
+            emotional_sensitivity: (1.0 + rng.range_f32(-0.25, 0.25) * s).clamp(0.25, 1.75),
         }
     }
 
@@ -90,6 +92,8 @@ impl InheritedTraits {
                 - penalty * 0.40)
                 .clamp(0.10, 0.95),
             inbreeding_coeff: relatedness.clamp(0.0, 1.0),
+            emotional_sensitivity: ((a.emotional_sensitivity + b.emotional_sensitivity) * 0.5
+                + rng.next_normal_f32() * 0.03).clamp(0.25, 1.75),
         }
     }
 
@@ -98,6 +102,7 @@ impl InheritedTraits {
         hasher.write_f32(self.strength);
         hasher.write_f32(self.disease_resistance);
         hasher.write_f32(self.inbreeding_coeff);
+        hasher.write_f32(self.emotional_sensitivity);
     }
 }
 
@@ -189,6 +194,8 @@ pub struct HumanAgent {
     /// Days pregnant (real 270-day gestation).
     pub pregnant_days: Option<f32>,
     pub partner_id: Option<AgentId>,
+    pub guardian: Option<AgentId>,
+    pub bond: Option<AgentId>,
     /// Muscle work done in the last action (J), for fatigue.
     pub last_work_j: f32,
     /// Seconds since the last meal reached the gut (for diagnostics only).
@@ -236,6 +243,8 @@ impl HumanAgent {
             anatomy: HumanAnatomy::new(0.0),
             pregnant_days: None,
             partner_id: None,
+            guardian: None,
+            bond: None,
             last_work_j: 0.0,
             since_meal_s: 0.0,
             paced_to_s: 0.0,
@@ -491,6 +500,8 @@ impl HumanAgent {
         self.anatomy.hash_into(hasher);
         hasher.write_f32(self.pregnant_days.unwrap_or(-1.0));
         hasher.write_u64(self.partner_id.map_or(0, AgentId::raw));
+        hasher.write_u64(self.guardian.map_or(0, AgentId::raw));
+        hasher.write_u64(self.bond.map_or(0, AgentId::raw));
         self.intero.hash_into(hasher);
         self.mind.hash_into(hasher);
         hasher.write_u64(self.rng.state());

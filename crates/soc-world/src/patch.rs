@@ -67,6 +67,9 @@ pub struct AirState {
     /// Vertical convective/chimney/bellows updraft velocity (m/s).
     #[serde(default)]
     pub draft_m_s: f32,
+    /// Suspended industrial/combustion/volcanic smog particulate load (ppm, `>= 0`).
+    #[serde(default)]
+    pub smog_ppm: f32,
 }
 
 impl AirState {
@@ -95,6 +98,8 @@ impl AirState {
             && self.snow_mm_hr >= 0.0
             && self.draft_m_s.is_finite()
             && self.draft_m_s >= 0.0
+            && self.smog_ppm.is_finite()
+            && self.smog_ppm >= 0.0
     }
 
     pub fn wind_speed_m_s(&self) -> f32 {
@@ -135,6 +140,7 @@ impl AirState {
         hasher.write_f32(self.rain_mm_hr);
         hasher.write_f32(self.snow_mm_hr);
         hasher.write_f32(self.draft_m_s);
+        hasher.write_f32(self.smog_ppm);
     }
 }
 
@@ -171,11 +177,37 @@ pub struct GroundState {
     pub loose_matter: Option<Box<MatterSample>>,
     /// Loose raw mineral/organic deposits by archetype ID.
     pub deposits: Vec<(u16, f64)>,
-    /// Stratum 4: surface water, flowing channel water, snowpack, dynamic MaCE velocity & dam obstruction!
+    /// Stratum 4: surface water, flowing channel water, surface ice sheet, snowpack, dynamic MaCE velocity & dam obstruction!
     pub standing_water_kg: f64,
     pub flowing_water_kg: f64,
     #[serde(default)]
+    pub surface_ice_kg: f64,
+    #[serde(default)]
     pub snowpack_kg: f64,
+    /// Molten basalt lava mass (kg, archetype ID `3`), flowing downhill and cooling to rock.
+    #[serde(default)]
+    pub lava_kg: f64,
+    /// Floodplain inundation depth tracker (m) for drainage & post-flood alluvial silt deposition.
+    #[serde(default)]
+    pub flood_depth_m: f32,
+    /// Mineral alluvial silt bioavailability bonus `[0..1]` deposited by receding floodwaters.
+    #[serde(default)]
+    pub flood_silt_bonus_0_1: f32,
+    /// Soil acidification `[0..1]` from sustained smog/acid-rain deposition (reduces effective fertility).
+    #[serde(default)]
+    pub soil_acidity_0_1: f32,
+    /// Lingering toxic fallout/ash contamination `[0..1]` that degrades soil fertility and harms organisms.
+    #[serde(default)]
+    pub toxic_fallout_0_1: f32,
+    /// Soil exhaustion `[0..1]` from repeated harvesting/tillage (recovers smoothly when left fallow).
+    #[serde(default)]
+    pub soil_exhaustion_0_1: f32,
+    /// Fractional crop blight pressure remaining on this ground.
+    #[serde(default)]
+    pub crop_blight: f32,
+    /// Cleared woodland canopy memory `[0..1]` (recovers via pioneer forest regrowth from adjacent woods).
+    #[serde(default)]
+    pub deforestation_0_1: f32,
     #[serde(default)]
     pub water_vel_x_m_s: f32,
     #[serde(default)]
@@ -185,6 +217,8 @@ pub struct GroundState {
     /// Effective hydraulic barrier height (m) of solid structures/dams built on this patch.
     #[serde(default)]
     pub obstruction_m: f32,
+    pub path_wear: f32,
+    pub landings: u32,
     /// Authoritative waterborne continuous-genome microbial colony (replaces linear `water_foulness_0_1`!).
     #[serde(default)]
     pub water_microbes: MicrobePopulation,
@@ -209,7 +243,9 @@ impl GroundState {
                 self.bedrock_kg,
                 self.standing_water_kg,
                 self.flowing_water_kg,
+                self.surface_ice_kg,
                 self.snowpack_kg,
+                self.lava_kg,
                 self.aquifer_water_kg,
                 self.soil_water_kg,
                 self.soil_organic_kg,
@@ -226,10 +262,24 @@ impl GroundState {
             && self.water_vel_y_m_s.is_finite()
             && self.discharge_m3_s.is_finite()
             && self.discharge_m3_s >= 0.0
+            && self.path_wear.is_finite() && (0.0..=1.0).contains(&self.path_wear)
             && self.obstruction_m.is_finite()
             && self.obstruction_m >= 0.0
             && self.permeability_m_s.is_finite()
             && self.permeability_m_s >= 0.0
+            && self.flood_depth_m.is_finite()
+            && self.flood_depth_m >= 0.0
+            && self.flood_silt_bonus_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.flood_silt_bonus_0_1)
+            && self.soil_acidity_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.soil_acidity_0_1)
+            && self.toxic_fallout_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.toxic_fallout_0_1)
+            && (0.0..=1.0).contains(&self.crop_blight)
+            && self.soil_exhaustion_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.soil_exhaustion_0_1)
+            && self.deforestation_0_1.is_finite()
+            && (0.0..=1.0).contains(&self.deforestation_0_1)
             && self.water_microbes.is_valid()
             && (1..=200).contains(&self.bedrock_mat_id)
             && (1..=200).contains(&self.surface_mat_id)
@@ -251,6 +301,18 @@ impl GroundState {
     #[inline]
     pub fn water_depth_m(&self, area_m2: f64) -> f64 {
         self.total_water_kg() / (1000.0 * area_m2.max(1.0))
+    }
+
+    /// Surface ice sheet thickness in meters (`surface_ice_kg / (917 * area_m2)`).
+    #[inline]
+    pub fn surface_ice_thickness_m(&self, area_m2: f64) -> f64 {
+        self.surface_ice_kg / (917.0 * area_m2.max(1.0))
+    }
+
+    /// True when the surface ice sheet is thick enough (`>= 8 cm`) to carry human/fauna foot traffic.
+    #[inline]
+    pub fn is_frozen_passable(&self, area_m2: f64) -> bool {
+        self.surface_ice_thickness_m(area_m2) >= 0.08
     }
 
     /// Hydraulic water-surface elevation (m): `elevation_m + water_depth_m`.
@@ -335,6 +397,7 @@ impl GroundState {
     pub fn add_to_inventory(&self, inv: &mut Inventory) {
         let all_water = self.standing_water_kg
             + self.flowing_water_kg
+            + self.surface_ice_kg
             + self.snowpack_kg
             + self.soil_water_kg
             + self.aquifer_water_kg;
@@ -354,6 +417,7 @@ impl GroundState {
         add_sparse(self.surface_mat_id, self.surface_kg + self.sediment_kg);
         add_sparse(self.subsoil_mat_id, self.subsoil_kg);
         add_sparse(self.deep_ore_mat_id, self.deep_ore_mass_kg);
+        add_sparse(crate::hazards::LAVA_MAT_ID, self.lava_kg);
         for &(id, kg) in &self.deposits {
             add_sparse(id, kg);
         }
@@ -369,6 +433,7 @@ impl GroundState {
             + e(self.surface_mat_id, self.surface_kg + self.sediment_kg)
             + e(self.subsoil_mat_id, self.subsoil_kg)
             + e(self.deep_ore_mat_id, self.deep_ore_mass_kg)
+            + e(crate::hazards::LAVA_MAT_ID, self.lava_kg)
             + self.loose_matter.as_ref().map_or(0.0, |m| m.chemical_energy_j())
             + self.deposits.iter().map(|&(id, kg)| e(id, kg)).sum::<f64>()
     }
@@ -381,7 +446,16 @@ impl GroundState {
         hasher.write_f32(self.soil_fertility_0_1);
         hasher.write_f64(self.standing_water_kg);
         hasher.write_f64(self.flowing_water_kg);
+        hasher.write_f64(self.surface_ice_kg);
         hasher.write_f64(self.snowpack_kg);
+        hasher.write_f64(self.lava_kg);
+        hasher.write_f32(self.flood_depth_m);
+        hasher.write_f32(self.flood_silt_bonus_0_1);
+        hasher.write_f32(self.soil_acidity_0_1);
+        hasher.write_f32(self.toxic_fallout_0_1);
+        hasher.write_f32(self.soil_exhaustion_0_1);
+        hasher.write_f32(self.crop_blight);
+        hasher.write_f32(self.deforestation_0_1);
         hasher.write_f64(self.aquifer_water_kg);
         hasher.write_f64(self.soil_water_kg);
         hasher.write_f64(self.soil_organic_kg);
@@ -390,6 +464,8 @@ impl GroundState {
         hasher.write_f32(self.water_vel_y_m_s);
         hasher.write_f32(self.discharge_m3_s);
         hasher.write_f32(self.obstruction_m);
+        hasher.write_f32(self.path_wear);
+        hasher.write_u32(self.landings);
         hasher.write_f32(self.permeability_m_s);
         self.water_microbes.hash_into(hasher);
         hasher.write_u16(self.surface_mat_id);
@@ -455,6 +531,7 @@ impl WorldPatch {
             + chem::WATER_SPECIFIC_HEAT
                 * (self.ground.standing_water_kg
                     + self.ground.flowing_water_kg
+                    + self.ground.surface_ice_kg
                     + self.ground.snowpack_kg
                     + self.ground.soil_water_kg
                     + self.ground.aquifer_water_kg
@@ -474,8 +551,13 @@ impl WorldPatch {
         self.air.humidity_0_1 = (self.air.water_vapor_kg / sat).clamp(0.0, 1.0) as f32;
         self.ground.soil_moisture_0_1 =
             (self.ground.soil_water_kg / (self.area_m2 * SOIL_WATER_CAPACITY_KG_M2)).clamp(0.0, 1.0) as f32;
-        self.ground.soil_fertility_0_1 =
-            (self.ground.soil_organic_kg / (self.area_m2 * FERTILE_ORGANIC_KG_M2)).clamp(0.0, 1.0) as f32;
+        let raw_fert = (self.ground.soil_organic_kg / (self.area_m2 * FERTILE_ORGANIC_KG_M2)
+            + 0.25 * f64::from(self.ground.flood_silt_bonus_0_1))
+        .clamp(0.0, 1.0);
+        let env_penalty = (1.0 - 0.50 * f64::from(self.ground.soil_acidity_0_1))
+            * (1.0 - 0.85 * f64::from(self.ground.toxic_fallout_0_1))
+            * (1.0 - 0.55 * f64::from(self.ground.soil_exhaustion_0_1));
+        self.ground.soil_fertility_0_1 = (raw_fert * env_penalty).clamp(0.0, 1.0) as f32;
     }
 
     pub fn add_heat(&mut self, q_j: f64) {
@@ -516,10 +598,10 @@ impl WorldPatch {
         self.ground.chemical_energy_j(table)
     }
 
-    /// Net phase latent energy relative to liquid water (J): vapor holds `+L_v`, snowpack holds `-L_f`.
+    /// Net phase latent energy relative to liquid water (J): vapor holds `+L_v`, ice & snowpack hold `-L_f`.
     pub fn latent_energy_j(&self) -> f64 {
         self.air.water_vapor_kg * chem::WATER_LATENT_J_PER_KG
-            - self.ground.snowpack_kg * chem::WATER_FUSION_J_PER_KG
+            - (self.ground.snowpack_kg + self.ground.surface_ice_kg) * chem::WATER_FUSION_J_PER_KG
     }
 
     pub fn stored_energy_j(&self, table: &MaterialTable) -> f64 {

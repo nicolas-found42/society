@@ -339,7 +339,7 @@ impl ActionObjects {
     // grid was built. Narrow queries require current positions for all eligible peers.
     fn peer_positions_current(&self, peers: &[Peer]) -> bool {
         self.indexed_humans.iter().all(|&(i, x, y)| {
-            let (_, pos, eligible) = peers[i as usize];
+            let (_, pos, eligible, _) = peers[i as usize];
             !eligible || (pos.x_m == x && pos.y_m == y)
         })
     }
@@ -410,38 +410,65 @@ impl ForageSearch {
     }
 }
 
-type Peer = (AgentId, WorldPos, bool);
+/// A person as others perceive them: `(id, position, living and past infancy, visible distress 0..1)`.
+type Peer = (AgentId, WorldPos, bool, f32);
 
-fn nearest_peer(
+/// Distance within which another person's distress is felt (m).
+const DISTRESS_RADIUS_M: f64 = 8.0;
+/// How much nearer a household member seems than anyone else at the same distance.
+const HOUSEHOLD_PEER_WEIGHT: f64 = 0.4;
+
+/// The company `h` turns to within `sight_m`, and the strongest distress felt from people close by.
+/// The nearest person is chosen, with household members counted as nearer than they are; ties go to
+/// the first in grid order. `narrow` allows a short search first and needs current grid positions.
+fn perceive_peers(
     grid: Option<&FlatSpatialGrid>,
     peers: &[Peer],
-    id: AgentId,
-    pos: WorldPos,
+    h: &HumanAgent,
+    sight_m: f64,
     narrow: bool,
-) -> Option<WorldPos> {
-    let distance = |(other, at, eligible): Peer| {
-        (eligible && other != id).then(|| (pos.distance_2d_m(at), at))
+) -> (Option<WorldPos>, f32) {
+    let look = |nearby: &mut dyn Iterator<Item = Peer>| {
+        let mut distress = 0.0_f32;
+        let mut best: Option<(f64, WorldPos)> = None;
+        for (id, pos, eligible, felt) in nearby {
+            if !eligible || id == h.id {
+                continue;
+            }
+            let dist = h.pos.distance_2d_m(pos);
+            if dist < DISTRESS_RADIUS_M {
+                distress = distress.max(felt * (1.0 - dist as f32 / DISTRESS_RADIUS_M as f32));
+            }
+            let weight = if crate::households::preferred_peer(h, id) { HOUSEHOLD_PEER_WEIGHT } else { 1.0 };
+            let priority = dist * weight;
+            if dist <= sight_m && best.is_none_or(|(b, _)| priority < b) {
+                best = Some((priority, pos));
+            }
+        }
+        (best, distress)
     };
-    let by_distance = |a: &(f64, WorldPos), b: &(f64, WorldPos)| a.0.total_cmp(&b.0);
     let Some(grid) = grid else {
-        return peers.iter().copied().filter_map(distance).min_by(by_distance).map(|(_, at)| at);
+        let (best, distress) = look(&mut peers.iter().copied());
+        return (best.map(|(_, pos)| pos), distress);
     };
 
-    // Cells are visited in row order at every radius. A strict interior hit
-    // preserves the full query's first-in-traversal tie break.
-    let sight = crate::operators::COMPANY_SIGHT_M.max(40.0);
-    let radii: &[f64] = if narrow { &[2.0, 12.0, sight] } else { &[sight] };
+    // Cells are visited in row order at every radius, and nobody outside the short radius can score
+    // below `radius * weight`. A strictly better hit inside it is therefore the full search's answer,
+    // including its first-in-traversal tie break. The short radius also covers all felt distress.
+    const SHORT_M: f64 = 12.0;
     let mut nearby = Vec::new();
-    for &radius in radii {
-        grid.query_radius(pos.x_m, pos.y_m, radius, &mut nearby);
-        let best = nearby.iter().filter_map(|&i| distance(peers[i as usize])).min_by(by_distance);
-        if let Some((dist, at)) = best
-            && (radius == sight || dist < radius)
+    if narrow && SHORT_M < sight_m {
+        grid.query_radius(h.pos.x_m, h.pos.y_m, SHORT_M, &mut nearby);
+        let (best, distress) = look(&mut nearby.iter().map(|&i| peers[i as usize]));
+        if let Some((priority, pos)) = best
+            && priority < SHORT_M * HOUSEHOLD_PEER_WEIGHT
         {
-            return Some(at);
+            return (Some(pos), distress);
         }
     }
-    None
+    grid.query_radius(h.pos.x_m, h.pos.y_m, sight_m, &mut nearby);
+    let (best, distress) = look(&mut nearby.iter().map(|&i| peers[i as usize]));
+    (best.map(|(_, pos)| pos), distress)
 }
 
 /// Complete deterministic world state.
@@ -456,6 +483,7 @@ pub struct Simulation {
     pub humans: Vec<HumanAgent>,
     pub assemblies: Vec<AssemblyInstance>,
     pub settlements: Vec<SummarizedSettlement>,
+    pub civic: crate::civic::CivicState,
     pub next_agent_id: u64,
     pub next_part_id: u64,
     pub next_assembly_id: u64,
@@ -490,7 +518,7 @@ pub struct Simulation {
     pub flight_recorder: FlightRecorder,
     pub stall_detector: StallDetector,
     pub samples: Vec<WorldEnvelopeSample>,
-    pub causal_log: Vec<CausalEvent>,
+    pub causal_log: std::collections::VecDeque<CausalEvent>,
     /// Runtime thread count (never affects state hash, INV-04).
     #[serde(skip)]
     pub threads: usize,
@@ -722,6 +750,7 @@ impl Simulation {
             humans,
             assemblies,
             settlements: Vec::new(),
+            civic: Default::default(),
             next_agent_id,
             next_part_id,
             next_assembly_id,
@@ -745,7 +774,7 @@ impl Simulation {
             flight_recorder: FlightRecorder::default(),
             stall_detector: StallDetector::default(),
             samples: Vec::new(),
-            causal_log: Vec::new(),
+            causal_log: Default::default(),
             threads: 1,
             compute_backend: Some(ComputeBackendKind::Auto),
             dirty_hasher: DirtyChunkHasher::new(HASH_TOTAL_CHUNKS),
@@ -863,6 +892,15 @@ impl Simulation {
     /// The resolved world seed.
     pub fn seed(&self) -> u64 {
         self.config.seed_value()
+    }
+
+    pub(crate) fn mark_patch_changed(&mut self, pi: usize) {
+        let count = self.region.patches.len();
+        self.dirty_hasher.mark_dirty(1 + ((pi + 1) * HASH_PATCH_CHUNKS - 1) / count);
+    }
+
+    pub(crate) fn mark_fauna_changed(&mut self) {
+        self.dirty_hasher.mark_dirty(17);
     }
 
     pub fn set_threads(&mut self, threads: usize) {
@@ -1074,6 +1112,7 @@ impl Simulation {
                     h.write_f64(s);
                 }
                 self.capabilities.hash_into(h);
+                self.civic.hash_into(h);
                 self.stall_detector.hash_into(h);
             }
             1..=HASH_PATCH_CHUNKS => {
@@ -1222,6 +1261,7 @@ impl Simulation {
         self.dirty_hasher.mark_dirty(0);
 
         // === STAGE 1: Sky & outside inputs ===
+        let was_daylight = self.sky.sun_elevation_rad >= 0.0;
         let was_lean = self.sky.season_factor < LEAN_SEASON_THRESHOLD;
         self.sky = compute_sky_with_planet(&self.time, self.region.latitude_deg, &self.config.planet);
         if self.config.hazards.climate_drift_enabled {
@@ -1322,6 +1362,10 @@ impl Simulation {
 
         // === STAGE 6: Life, structures, enclosures, caches ===
         self.stage6_life_and_structures(dt_s, table);
+        if was_daylight && self.sky.sun_elevation_rad < 0.0 {
+            crate::civic::gather_at_dusk(self);
+            self.dirty_hasher.mark_dirty(19);
+        }
         self.observe_storage(was_lean, table);
         if build_index {
             self.action_objects = None;
@@ -1463,7 +1507,10 @@ impl Simulation {
             return;
         }
         for p in &mut self.region.patches {
-            if p.active_fire_temp_k > 0.0 || p.active_fire_fuel_kg > 0.0 {
+            if p.ground.lava_kg > 10.0 {
+                p.active_fire_temp_k = 1250.0;
+                p.active_fire_fuel_kg = 0.0;
+            } else if p.active_fire_temp_k > 0.0 || p.active_fire_fuel_kg > 0.0 {
                 p.active_fire_temp_k = 0.0;
                 p.active_fire_fuel_kg = 0.0;
             }
@@ -1490,8 +1537,12 @@ impl Simulation {
         nearby.sort_unstable();
         let enclosures = nearby.into_iter().filter_map(|i| {
             let a = &self.assemblies[i];
+            if a.is_ruined() {
+                return None;
+            }
             let c = a.cavity.filter(|c| a.holder.is_none() && c.can_shelter_person())?;
-            Some((a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1)))
+            let cond = a.structural_condition_0_1;
+            Some((a.pos, (c.insulation_r * cond, c.overhead_cover_0_1 * cond, c.lateral_enclosure_0_1 * cond)))
         });
         best_enclosure_near(enclosures, pos)
     }
@@ -1500,8 +1551,13 @@ impl Simulation {
     fn enclosures(&self) -> Vec<(WorldPos, (f32, f32, f32))> {
         self.assemblies
             .iter()
-            .filter(|a| a.holder.is_none())
-            .filter_map(|a| a.cavity.map(|c| (a.pos, (c.insulation_r, c.overhead_cover_0_1, c.lateral_enclosure_0_1))))
+            .filter(|a| a.holder.is_none() && !a.is_ruined())
+            .filter_map(|a| {
+                a.cavity.map(|c| {
+                    let cond = a.structural_condition_0_1;
+                    (a.pos, (c.insulation_r * cond, c.overhead_cover_0_1 * cond, c.lateral_enclosure_0_1 * cond))
+                })
+            })
             .collect()
     }
 
@@ -1797,10 +1853,10 @@ impl Simulation {
         };
 
         // Infants ride with their living mother using O(1) ID-hint lookup (zero O(N^2) scan).
-        if self.births_cum > 0 {
+        if self.births_cum > 0 || self.humans.iter().any(|h| h.guardian.is_some()) {
             for (idx, &dt_i) in dts.iter().enumerate() {
                 if dt_i > 0.0 && self.humans[idx].alive && self.humans[idx].is_infant()
-                    && let Some(mom_id) = self.humans[idx].parent_a
+                    && let Some(mom_id) = self.humans[idx].guardian.or(self.humans[idx].parent_a)
                 {
                     let fast = mom_id.raw().saturating_sub(1) as usize;
                     let mpos = if self.humans.get(fast).is_some_and(|m| m.alive && m.id == mom_id) {
@@ -1954,8 +2010,12 @@ impl Simulation {
                 }
             }
 
-            // Radiant warmth of nearby fires and hot objects; held objects by contact.
-            let mut burn_pain = 0.0f32;
+            // Radiant warmth of nearby fires and hot objects; held objects by contact; molten lava hazards.
+            let mut burn_pain = if self.region.patches[pi].ground.lava_kg > 10.0 {
+                1.0f32
+            } else {
+                0.0f32
+            };
             let held_after = self.held_indices(id);
             let h_temp = self.humans[idx].body_temp_k;
             nearby_warm.clear();
@@ -2006,6 +2066,21 @@ impl Simulation {
                 h.anatomy.torso_organs.organ_function_0_1 =
                     (h.anatomy.torso_organs.organ_function_0_1 - p * 0.02).max(0.0);
                 h.sync_anatomy_scalars();
+            }
+
+            // Atmospheric smog & toxic fallout respiratory/systemic harm.
+            {
+                let smog_ppm = self.region.patches[pi].air.smog_ppm;
+                let fallout = self.region.patches[pi].ground.toxic_fallout_0_1;
+                if smog_ppm > 80.0 || fallout > 0.05 {
+                    let smog_dose = ((smog_ppm - 80.0).max(0.0) / 400.0).min(1.5) * 0.025 * dt_days;
+                    let fallout_dose = fallout * 0.06 * dt_days;
+                    let h = &mut self.humans[idx];
+                    h.anatomy.torso_organs.organ_function_0_1 =
+                        (h.anatomy.torso_organs.organ_function_0_1 - smog_dose - fallout_dose).max(0.0);
+                    h.fatigue_0_1 = (h.fatigue_0_1 + (smog_dose + fallout_dose) * 0.8).min(1.0);
+                    h.sync_anatomy_scalars();
+                }
             }
 
             // --- Nursing and pregnancy ---
@@ -2316,6 +2391,8 @@ impl Simulation {
                 break;
             }
             self.ecology.plants[pli].harvest_kg -= take_kg;
+            let p_pi = self.region.patch_index_at_pos(self.ecology.plants[pli].pos.x_m, self.ecology.plants[pli].pos.y_m);
+            soc_world::record_harvest_exhaustion(&mut self.region.patches[p_pi], take_kg);
             let c_spec = chem::specific_heat_j_kg_k(props);
             let q = crate::operators::heat_from_patch(self, pi_here, take_kg * c_spec);
             let meal = self.eat_food_with_room(idx, pi_here, &[(mat, take_kg)], 0.0, q, 0.0, take_kg, table);
@@ -2525,7 +2602,7 @@ impl Simulation {
         if !self.humans[idx].is_infant() {
             return;
         }
-        let Some(mom_id) = self.humans[idx].parent_a else {
+        let Some(mom_id) = self.humans[idx].guardian.or(self.humans[idx].parent_a) else {
             return;
         };
         let my_pos = self.humans[idx].pos;
@@ -2538,7 +2615,15 @@ impl Simulation {
             };
             pos_i
         };
-        if self.humans[mi].pos.distance_2d_m(my_pos) > REACH_M || self.humans[mi].sex != HumanSex::Female {
+        if self.humans[mi].pos.distance_2d_m(my_pos) > REACH_M {
+            return;
+        }
+        if self.humans[idx].guardian.is_some() {
+            let food = self.held_indices(mom_id);
+            self.reflex_mouthing(idx, &food, dt_s, table);
+            return;
+        }
+        if self.humans[mi].sex != HumanSex::Female {
             return;
         }
         let (nt, _) = self.humans[idx].nominal_kg();
@@ -2617,7 +2702,7 @@ impl Simulation {
         let peer_snap: Vec<Peer> = self
             .humans
             .iter()
-            .map(|h| (h.id, h.pos, h.alive && !h.is_infant()))
+            .map(|h| (h.id, h.pos, h.alive && !h.is_infant(), h.intero.threat_arousal.max(h.injury_0_1)))
             .collect();
         let action_objects = self.action_objects.as_ref();
         let region = &self.region;
@@ -2812,7 +2897,9 @@ impl Simulation {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, p)| bearing_to(h.pos, p));
 
-            let best_peer = nearest_peer(action_objects.map(|o| &o.human_grid), &peer_snap, h.id, h.pos, narrow);
+            let sight_r = crate::operators::COMPANY_SIGHT_M.max(40.0);
+            let (best_peer, local_distress) =
+                perceive_peers(action_objects.map(|o| &o.human_grid), &peer_snap, h, sight_r, narrow);
 
             let nearest_marked_entry = marked_items
                 .iter()
@@ -2843,8 +2930,10 @@ impl Simulation {
                 None
             };
 
+            let resting = sky.solar_irradiance_w_m2 < 5.0 && h.last_work_j < 1.0;
+            h.mind.affect.update((d / 86_400.0) as f32, local_distress, resting);
             let field = PerceptualField {
-                intero: h.intero,
+                intero: h.mind.affect.anticipate(h.intero, h.traits.emotional_sensitivity),
                 at_hand,
                 nearest_edible,
                 nearest_water,
@@ -2863,6 +2952,7 @@ impl Simulation {
                 has_uncovered_zone,
                 near_fire_ember: patch.active_fire_temp_k > 420.0,
                 surface_water_underfoot,
+                dry_ground_with_plants: patch.ground.soil_moisture_0_1 < 0.25 && nearest_edible.is_some_and(|b| b.dist_m <= 2.0),
                 ambient_temp_k: patch.air.temp_k,
                 ambient_wind_m_s: patch.air.wind_speed_m_s(),
                 ambient_light_0_1: (sky.solar_irradiance_w_m2 / 800.0).clamp(0.0, 1.0),
@@ -2991,23 +3081,141 @@ impl Simulation {
         if self.time.elapsed_s - self.last_macro_s >= MACRO_ECOLOGY_INTERVAL_S {
             let macro_dt = self.time.elapsed_s - self.last_macro_s;
             self.last_macro_s = self.time.elapsed_s;
-            let boundary_energy_j = self.ecology.step_ecology_into_ledger(
-                &mut self.region,
-                macro_dt,
-                &mut self.plant_rng,
-                &mut self.wildlife_rng,
-                table,
-                &mut self.mass_ledger,
+            let census_before = self.op_ctx.as_ref().map(|_| self.ecology.wildlife_census());
+            let habitat = soc_biology::habitat::FaunaHabitat {
+                pens: self.assemblies.iter().filter_map(|a| {
+                    let c = a.cavity.as_ref()?;
+                    (!a.is_carried_or_worn() && a.structural_condition_0_1 > 0.4
+                        && c.lateral_enclosure_0_1 >= 0.75 && c.footprint_radius_m >= 1.0)
+                        .then_some((a.pos, f64::from(c.footprint_radius_m)))
+                }).collect(),
+                migration_y_m: -12.0 * (self.time.day_of_year() * std::f64::consts::TAU / 365.0).cos()
+                    * self.region.latitude_deg.signum() * macro_dt / 86_400.0,
+            };
+            self.ecology.hunting_pressure.respond(
+                &mut self.ecology.animals, &self.region,
+                self.humans.iter().filter(|h| h.alive).map(|h| h.pos), macro_dt / 86_400.0, &habitat,
             );
+            let boundary_energy_j = self.ecology.step_ecology_in_habitat(
+                &mut self.region, macro_dt, &mut self.plant_rng, &mut self.wildlife_rng,
+                table, &mut self.mass_ledger, &habitat,
+            );
+            if let (Some(ctx), Some(before)) = (&self.op_ctx, census_before) {
+                let after = self.ecology.wildlife_census();
+                if after != before {
+                    record_event(ctx, events::WILDLIFE_CENSUS, EventLevel::Info,
+                        json!({"day": self.time.total_days(), "before": before, "after": after}));
+                }
+            }
+            // Woodland canopy smog scrubbing: woody flora biomass absorbs airborne smog particulates.
+            if self.region.patches.iter().any(|p| p.air.smog_ppm > 1.0) {
+                for plant in &self.ecology.plants {
+                    if plant.body_kg <= 5.0 {
+                        continue;
+                    }
+                    let pi = self.region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
+                    soc_world::apply_canopy_smog_scrub(&mut self.region.patches[pi], plant.body_kg, macro_dt);
+                }
+            }
             self.energy_ledger.add_boundary_j(boundary_energy_j);
+            // Structural weathering of grounded built assemblies & emergent band maintenance repairs.
+            let mut any_asm_changed = false;
+            let mut damaged_ids: Vec<usize> = Vec::new();
+            for (ai, a) in self.assemblies.iter_mut().enumerate() {
+                if a.is_carried_or_worn()
+                    || (a.parts.len() < 2 && !a.cavity.as_ref().is_some_and(|c| c.can_shelter_person()))
+                {
+                    continue;
+                }
+                let pi = self.region.patch_index_at_pos(a.pos.x_m, a.pos.y_m);
+                let p = &self.region.patches[pi];
+                let wear = soc_objects::step_structural_weathering(
+                    a,
+                    p.air.wind_speed_m_s(),
+                    p.ground.flood_depth_m,
+                    p.ground.lava_kg,
+                    p.ground.snowpack_kg,
+                    p.active_fire_temp_k,
+                    p.area_m2,
+                    macro_dt,
+                );
+                if wear > 0.0 {
+                    any_asm_changed = true;
+                }
+                if a.structural_condition_0_1 < 0.85 {
+                    damaged_ids.push(ai);
+                }
+            }
+            // O(A + D*H) repair matching: pre-index held solid repair materials once only when damaged structures exist.
+            if !damaged_ids.is_empty() {
+                let held_repair_mats: Vec<(AgentId, usize)> = self
+                    .assemblies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(hi, held)| {
+                        let owner = held.holder?;
+                        let p0 = held.parts.first()?;
+                        if p0.cached_dry_kg() > 0.25 {
+                            let pr = p0.base_props();
+                            if pr.hardness_mohs >= 1.0 && pr.bio_utility <= 0.1 {
+                                return Some((owner, hi));
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                if !held_repair_mats.is_empty() {
+                    for ai in damaged_ids {
+                        let apos = self.assemblies[ai].pos;
+                        let worker_held = held_repair_mats.iter().find_map(|&(owner, hi)| {
+                            let h = self.humans.iter().find(|h| h.id == owner)?;
+                            (h.alive && h.is_adult() && h.pos.distance_2d_m(apos) <= 8.0 && hi != ai).then_some(hi)
+                        });
+                        if let Some(hi) = worker_held {
+                            let next_pid = self.next_part();
+                            let (lo, hi_idx) = if ai < hi { (ai, hi) } else { (hi, ai) };
+                            let (left, right) = self.assemblies.split_at_mut(hi_idx);
+                            let (target, src) = if ai < hi {
+                                (&mut left[lo], &mut right[0])
+                            } else {
+                                (&mut right[0], &mut left[lo])
+                            };
+                            if soc_objects::repair_assembly_with_part(target, &mut src.parts[0], 0.35, next_pid) > 0.0 {
+                                any_asm_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (self.time.total_days() / 7.0).floor() != ((self.time.elapsed_s - macro_dt) / (7.0 * 86_400.0)).floor()
+                || self.civic.bands.is_empty()
+            {
+                crate::civic::census(self, if self.civic.bands.is_empty() { 1.0 } else { 7.0 });
+            }
+            crate::households::update(self);
+            if self.sky.season_factor < -0.5 && (self.time.total_days().floor() as u64).is_multiple_of(7) {
+                let exposed = self.humans.iter().filter(|h| h.alive && h.intero.thermal_cold_error > 0.4
+                    && h.intero.energy_deficit > 0.3).count();
+                if exposed > 0 {
+                    self.push_causal_event(None, None, None,
+                        format!("Hard winter brought cold and hunger to {exposed} {}", if exposed == 1 { "person" } else { "people" }));
+                }
+            }
+            let separated = crate::navigation::separate(self);
+            if separated {
+                self.dirty_hasher.mark_dirty(18);
+            }
             let births_before = self.births_cum;
             self.reproduction((macro_dt / 86_400.0) as f32, table);
-            if self.births_cum != births_before
+            if (separated || self.births_cum != births_before)
                 && let Some(objects) = &mut self.action_objects
             {
                 objects.rebuild_human_grid(&self.region, &self.humans);
             }
             self.dirty_hasher.mark_dirty(17);
+            if any_asm_changed {
+                self.dirty_hasher.mark_dirty(18);
+            }
             self.dirty_hasher.mark_dirty(19);
             for ci in 1..=HASH_PATCH_CHUNKS {
                 self.dirty_hasher.mark_dirty(ci);
@@ -3173,6 +3381,8 @@ impl Simulation {
             let mut infant = HumanAgent::new_infant(
                 cid, pos, child_sex, mother_id, father_id, child_gen, child_traits, tissue, water, heat, child_rng, table,
             );
+            infant.band_id = m.band_id;
+            infant.mind.affect.caution = 0.12 * m.mind.affect.caution;
             infant.paced_to_s = self.time.elapsed_s;
             infant.mind.peers.record_kinship(mother_id, 0.5);
             infant.mind.peers.record_kinship(father_id, 0.5);
@@ -3318,8 +3528,17 @@ impl Simulation {
                 agent_id: aid,
                 cause: format!("{c:?}"),
             });
+            for witness in &mut self.humans {
+                if witness.alive && witness.pos.distance_2d_m(pos) < 8.0 {
+                    let closeness = witness.mind.peers.get(aid)
+                        .map_or(0.0, |r| r.kinship_0_1.max(r.familiarity_0_1));
+                    witness.mind.affect.witness_loss(closeness);
+                }
+            }
             let age = self.humans[idx].age_days / 365.0;
-            self.push_causal_event(None, Some(aid), None, format!("Agent {} died of {c:?} at age {age:.1} yr", aid.raw()));
+            self.push_causal_event(None, Some(aid), Some(AssemblyId(self.next_assembly_id - 1)),
+                format!("Agent {} died of {c:?} at age {age:.1} yr", aid.raw()));
+            crate::households::mark_resting_place(self, aid, pos, table);
         }
     }
 
@@ -4160,7 +4379,7 @@ impl Simulation {
 
     pub(crate) fn push_causal_event(&mut self, parent: Option<u64>, agent: Option<AgentId>, assembly: Option<AssemblyId>, summary: String) {
         if self.causal_log.len() >= 4096 {
-            return;
+            self.causal_log.pop_front();
         }
         let resolved_parent = parent.or_else(|| {
             self.causal_log
@@ -4171,7 +4390,7 @@ impl Simulation {
         });
         let id = self.next_causal_event_id;
         self.next_causal_event_id += 1;
-        self.causal_log.push(CausalEvent {
+        self.causal_log.push_back(CausalEvent {
             event_id: id,
             tick: self.time.tick,
             parent_event_id: resolved_parent,
@@ -4276,23 +4495,36 @@ mod tests {
 
     #[test]
     fn progressive_peer_search_preserves_grid_order_and_sight_boundaries() {
+        let sim = Simulation::new(cfg(42)).unwrap();
+        let mut h = sim.humans[0].clone();
         let pos = WorldPos::new(128.0, 128.0, 0);
-        let id = AgentId::new(1);
+        h.pos = pos;
+        let (left_id, right_id) = (AgentId::new(900), AgentId::new(901));
+        let sight = 100.0;
         let mut grid = FlatSpatialGrid::new(16, 16.0);
+        let mut check = |h: &HumanAgent, peers: &[Peer], expected: Option<WorldPos>| {
+            let items: Vec<_> = peers.iter().enumerate().map(|(i, p)| (i as u32, p.1.x_m, p.1.y_m)).collect();
+            grid.rebuild(16, 16.0, &items);
+            let full = perceive_peers(Some(&grid), peers, h, sight, false);
+            assert_eq!(full.0, expected);
+            assert_eq!(perceive_peers(Some(&grid), peers, h, sight, true), full);
+        };
         for offset in [0.5, 2.0, 7.0, 12.0, 30.0, 100.0, 100.1] {
             let left = WorldPos::new(pos.x_m - offset, pos.y_m, 0);
             let right = WorldPos::new(pos.x_m + offset, pos.y_m, 0);
-            let peers = [
-                (id, pos, true),
-                (AgentId::new(2), pos, false),
-                (AgentId::new(3), right, true),
-                (AgentId::new(4), left, true),
+            let mut peers = [
+                (h.id, pos, true, 1.0),
+                (AgentId::new(902), pos, false, 1.0),
+                (right_id, right, true, 0.3),
+                (left_id, left, true, 0.9),
             ];
-            let items: Vec<_> = peers.iter().enumerate().map(|(i, (_, p, _))| (i as u32, p.x_m, p.y_m)).collect();
-            grid.rebuild(16, 16.0, &items);
-            let expected = (offset <= 100.0).then_some(left);
-            assert_eq!(nearest_peer(Some(&grid), &peers, id, pos, false), expected);
-            assert_eq!(nearest_peer(Some(&grid), &peers, id, pos, true), expected);
+            h.bond = None;
+            check(&h, &peers, (offset <= sight).then_some(left));
+            // A partner wins from further off, even from beyond the short search.
+            h.bond = Some(right_id);
+            peers[2].1 = WorldPos::new(pos.x_m + offset * 2.4, pos.y_m, 0);
+            let partner_in_sight = offset * 2.4 <= sight;
+            check(&h, &peers, if partner_in_sight { Some(peers[2].1) } else { (offset <= sight).then_some(left) });
         }
     }
 
@@ -4300,7 +4532,7 @@ mod tests {
     fn newly_eligible_passenger_requires_full_peer_search() {
         let sim = Simulation::new(cfg(42)).unwrap();
         let objects = ActionObjects::new(&sim.region, &[], &sim.humans, sim.next_agent_id, 0);
-        let mut peers: Vec<_> = sim.humans.iter().map(|h| (h.id, h.pos, true)).collect();
+        let mut peers: Vec<_> = sim.humans.iter().map(|h| (h.id, h.pos, true, 0.0)).collect();
         peers[0].1.x_m += 20.0;
         peers[0].2 = false;
         assert!(objects.peer_positions_current(&peers));
