@@ -11,6 +11,7 @@ use crate::invariants::{InvariantKind, InvariantViolation};
 use crate::operators::{MotorContext, execute_motor_primitive};
 use crate::settlement::SummarizedSettlement;
 use crate::telemetry::{CausalEvent, FlightEvent, FlightRecorder, StallDetector, StallSignature, WorldEnvelopeSample};
+use crate::touch;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1961,25 +1962,19 @@ impl Simulation {
             };
             let wind = if sheltered { 0.0 } else { wind };
             let wet = rain > 0.5 && enc.is_none_or(|e| e.1 < 0.5);
-            let huddle = if self.humans[idx].body_temp_k < 309.85 {
+            let touching = if touch::seeks_warmth(&self.humans[idx]) {
+                near_h.clear();
                 if let Some(objects) = &self.action_objects {
-                    near_h.clear();
                     objects.human_grid.query_radius(pos.x_m, pos.y_m, 4.0, &mut near_h);
-                    body::huddle_resistance(
-                        pos,
-                        near_h
-                            .iter()
-                            .map(|&oi| &self.humans[oi as usize])
-                            .filter(|o| o.alive && o.id != id)
-                            .map(|o| o.pos),
-                    )
                 } else {
-                    body::huddle_resistance(pos, living.iter().filter(|(other, _)| *other != id).map(|(_, pos)| *pos))
+                    near_h.extend(0..self.humans.len() as u32);
                 }
+                touch::touching(&self.humans, idx, near_h.iter().map(|&i| i as usize))
             } else {
-                0.0
+                touch::Touching::new()
             };
-            let shelter_r = enc.map_or(0.0, |e| f64::from(e.0) * 0.5) + huddle;
+            let bare = touch::bare_share(&self.humans[idx], &touching);
+            let shelter_r = enc.map_or(0.0, |e| f64::from(e.0) * 0.5);
             let held = self.held_indices(id);
             // Wearable protection comes strictly from assemblies attached to SkinZones (never held items!).
             let (cover_r, cover_frac, wind_block, rain_block) = self.humans[idx].anatomy.effective_skin_protection();
@@ -2016,6 +2011,7 @@ impl Simulation {
                     cover_r,
                     cover_frac,
                     shelter_r,
+                    bare,
                     basal_w,
                     insensible_kg_s,
                     dt_s,
@@ -2027,6 +2023,10 @@ impl Simulation {
                     if sheltered { 0.0 } else { rain },
                     dt_days,
                 );
+            }
+            for &(other, area_m2) in &touching {
+                let [h, other] = self.humans.get_disjoint_mut([idx, other]).expect("two different people");
+                touch::share_warmth(h, other, area_m2, eff_wet, dt_s, table);
             }
             {
                 let patch = &mut self.region.patches[pi];

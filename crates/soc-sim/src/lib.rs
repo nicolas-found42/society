@@ -10,6 +10,7 @@ pub mod physics_lab;
 pub mod save;
 pub mod settlement;
 pub mod telemetry;
+pub mod touch;
 pub mod watercraft;
 
 pub use engine::{CapabilityRecords, MAX_THREADS, RunOutcome, Simulation, StepResult, default_threads};

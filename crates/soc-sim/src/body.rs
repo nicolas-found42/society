@@ -316,15 +316,19 @@ pub fn drink_from_part(h: &mut HumanAgent, part: &mut PhysicalPart, kg: f64, tab
     kg
 }
 
+/// Resistance of the flesh between core and skin (m^2 K / W). Skin vessels are open when warm
+/// (~0.04) and clamp shut as the core cools (~0.13), before shivering starts.
+pub fn flesh_resistance(h: &HumanAgent) -> f64 {
+    let constrict = ((CORE_SET_POINT_K - f64::from(h.body_temp_k)) / 0.3).clamp(0.0, 1.0);
+    0.04 + 0.09 * constrict
+}
+
 /// Effective thermal conductance (W/K) from the body core to the surrounding air.
 /// Skin and fat give a resting conductance near 11 W/K for a nominal adult; wind and wet skin
 /// raise it; worn covers and walls add series resistance (m^2 K / W).
 pub fn core_to_air_conductance_w_k(h: &HumanAgent, wind_m_s: f64, wet: bool, cover_r: f64, cover_frac: f64, shelter_r: f64) -> f64 {
     let area = h.surface_area_m2();
-    // Tissue resistance (core to skin): skin vessels open when warm (~0.04 m^2 K/W) and clamp shut
-    // as the core cools (~0.13), before shivering starts.
-    let constrict = ((CORE_SET_POINT_K - f64::from(h.body_temp_k)) / 0.3).clamp(0.0, 1.0);
-    let r_tissue = 0.04 + 0.09 * constrict;
+    let r_tissue = flesh_resistance(h);
     let h_film = (9.0 + 4.5 * wind_m_s.max(0.0)) * if wet { 1.8 } else { 1.0 };
     let r_film = 1.0 / h_film;
     let r_bare = r_tissue + r_film + shelter_r;
@@ -333,12 +337,6 @@ pub fn core_to_air_conductance_w_k(h: &HumanAgent, wind_m_s: f64, wet: bool, cov
     let g_cov = area / r_covered;
     let f = cover_frac.clamp(0.0, 1.0);
     g_bare * (1.0 - f) + g_cov * f
-}
-
-/// Approximate the reduced exposure to outside air while sitting close to others.
-pub(crate) fn huddle_resistance(pos: soc_core::WorldPos, others: impl Iterator<Item = soc_core::WorldPos>) -> f64 {
-    let touching = others.filter(|other| other.layer == pos.layer && other.distance_2d_m(pos) <= 0.8).take(2).count();
-    0.04 * touching as f64
 }
 
 /// Exchange heat between the body and the patch through conductance `g`.
@@ -385,6 +383,7 @@ pub fn thermoregulation(h: &HumanAgent) -> (f64, f64) {
 
 /// Zero-allocation version of [`step_thermal_coupled`] that books metabolic and digestive
 /// reactions directly into `mass_ledger` from stack buffers (zero heap `malloc`/`free` per human).
+/// Other bodies cover all but the `bare` share of the skin.
 #[allow(clippy::too_many_arguments)]
 pub fn step_thermal_coupled_into_ledger(
     h: &mut HumanAgent,
@@ -395,6 +394,7 @@ pub fn step_thermal_coupled_into_ledger(
     cover_r: f64,
     cover_frac: f64,
     shelter_r: f64,
+    bare: f64,
     basal_w: f64,
     insensible_kg_s: f64,
     dt_s: f64,
@@ -488,6 +488,7 @@ pub fn step_thermal_coupled_into_ledger(
         cover_r,
         cover_frac,
         shelter_r,
+        bare,
         basal_w + dig_heat_w,
         insensible_kg_s,
         dt_s,
@@ -582,6 +583,7 @@ pub fn step_thermal_coupled(
         cover_r,
         cover_frac,
         shelter_r,
+        1.0,
         basal_w + dig_heat_w,
         insensible_kg_s,
         dt_s,
@@ -626,12 +628,13 @@ pub fn thermoregulation_closed_form(
     cover_r: f64,
     cover_frac: f64,
     shelter_r: f64,
+    bare: f64,
     basal_w: f64,
     insensible_kg_s: f64,
     dt_s: f64,
     table: &MaterialTable,
 ) -> (f64, f64, f64) {
-    let area = h.surface_area_m2();
+    let area = h.surface_area_m2() * bare;
     let size = h.size_factor();
     let c_b = h.heat_capacity_j_k(table).max(1.0);
     let t0 = f64::from(h.body_temp_k);
