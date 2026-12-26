@@ -4,6 +4,7 @@ pub mod elements;
 pub mod gibbs;
 pub mod microbes;
 pub mod mix;
+pub mod molecules;
 pub mod rules;
 pub mod table;
 

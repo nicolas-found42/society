@@ -28,6 +28,7 @@
 //! 24. Decentralized CPC acoustic mutual intelligibility strictly via physical `AcousticPacket`s
 //! 25. `16×16` `SurfaceMarkGrid` incising vs. charcoal pigment, rain weathering & CPC glyph decoding
 //! 26. Two-timescale `FastHabitNet` (`i8×i8->i32`) + Active-Inference EFE + `INV-05` audit
+//! 27. Air between bodies simulated molecule by molecule against laboratory measurements
 
 use crate::engine::Simulation;
 use crate::operators::{MotorContext, execute_motor_primitive};
@@ -39,7 +40,7 @@ use soc_core::{
 };
 use soc_matter::{
     BondTopology, Element, MaterialMix, MaterialTable, MatterSample, MicrobeGenome,
-    MicrobePopulation, TransmissionVector, archetype_sample, gibbs,
+    MicrobePopulation, TransmissionVector, archetype_sample, gibbs, molecules::StillAir,
 };
 use soc_mind::{
     CpcCodec, HandSide, HandsMode, IngestMode, Interoception, MatterEndpoint, MotorAction,
@@ -76,7 +77,7 @@ impl PhysicsLabReport {
     }
 }
 
-/// Execute the full 26-case headless Primitive Physics, Biology & Cognition Lab suite.
+/// Execute the full 27-case headless Primitive Physics, Biology & Cognition Lab suite.
 pub fn run_physics_lab() -> PhysicsLabReport {
     let table = MaterialTable::builtin().expect("builtin elemental basis");
     let cases = vec![
@@ -106,6 +107,7 @@ pub fn run_physics_lab() -> PhysicsLabReport {
         case_decentralized_cpc_acoustic_intelligibility(),
         case_surface_mark_grid_incising_and_weathering(),
         case_active_inference_homeostatic_and_inv05(),
+        case_molecules_between_bodies(),
     ];
     PhysicsLabReport { cases }
 }
@@ -1081,6 +1083,24 @@ fn case_active_inference_homeostatic_and_inv05() -> PhysicsLabCase {
     }
 }
 
+fn case_molecules_between_bodies() -> PhysicsLabCase {
+    let (air, measured) = (StillAir::get(), StillAir::MEASURED);
+    let cm2_s = |air: &StillAir| {
+        format!("CO2 {:.3}, water {:.3} cm2/s", air.carbon_dioxide_m2_s * 1e4, air.water_m2_s * 1e4)
+    };
+    PhysicsLabCase {
+        name: "molecules_between_bodies",
+        passed: air.largest_error() < 0.12,
+        detail: format!(
+            "simulated molecules conduct {:.4} W/(m K) (measured {:.4}) and spread at {} (measured {})",
+            air.conductivity_w_m_k,
+            measured.conductivity_w_m_k,
+            cm2_s(air),
+            cm2_s(&measured),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1111,6 @@ mod tests {
         for c in &report.cases {
             assert!(c.passed, "physics-lab case '{}' failed: {}", c.name, c.detail);
         }
-        assert_eq!(report.cases.len(), 26);
+        assert_eq!(report.cases.len(), 27);
     }
 }
