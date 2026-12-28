@@ -1,12 +1,12 @@
-//! Pixel-art plants.
+//! Chunky borderless pixel-art plants.
 //!
-//! A plant is drawn from one of a few hand-drawn grids, picked from what it is in the simulation:
-//! how woody and tall it grows, what it yields, how toxic it is, and how much cold it survives.
-//! Letters in a grid name a tone. The plant's genes, the frost around it, and whether it carries
-//! anything to harvest decide the color of each tone.
+//! Each plant is drawn from one of eight compact, borderless grids selected by its genome
+//! (woodiness, canopy height, harvest archetype, toxicity, and frost tolerance) and blitted at
+//! strict integer `texel × texel` screen pixels so plants share the exact pixel grid of people,
+//! animals, items, and shelters.
 
 use crate::render::{lerp_rgb, scale_rgb};
-use crate::sprites::{blit_scaled, draw_pixel_shadow};
+use crate::sprites::{blit_texel_grid, draw_pixel_shadow_texel};
 use image::RgbImage;
 use soc_biology::{FloraGenome, PlantIndividual};
 
@@ -20,6 +20,8 @@ const FRUIT_TREE_HEIGHT_M: f32 = 3.6;
 const VISIBLE_HARVEST_KG: f64 = 0.12;
 /// Plants below this share of their full size are drawn as seedlings.
 const SEEDLING_MATURITY: f32 = 0.18;
+/// Saplings between seedling and mature threshold use the compact icon grid at integer texel scale.
+const SAPLING_MATURITY: f32 = 0.55;
 /// Below this zoom an icon would cover its neighbors, so a plant is a single pixel.
 const ICON_MIN_PX_PER_PATCH: f32 = 5.0;
 
@@ -54,6 +56,7 @@ impl PlantLook {
         }
     }
 
+    /// Mature chunky borderless grid (Tier 3 & full-grown Tier 2).
     fn grid(self) -> Grid {
         match self {
             Self::Broadleaf => BROADLEAF,
@@ -67,16 +70,17 @@ impl PlantLook {
         }
     }
 
+    /// Compact borderless grid used for saplings, dense settlement zoom, and regional map icons.
     fn icon(self) -> Grid {
         match self {
-            Self::Broadleaf => &[".LLM.", "LLMMD", "LMMDD", ".MDD.", "..t..", "..t.."],
-            Self::Conifer => &["..L..", ".LMD.", ".LMD.", "LMMDD", "LMMDD", "..t.."],
-            Self::FruitTree => &[".LLM.", "LFMMD", "LMMFD", ".FDD.", "..t.."],
-            Self::BerryShrub => &[".LM.", "LFMF", "FMFD"],
-            Self::Grain => &["F.F", "FFF", "M.M", "MMM"],
-            Self::Reed => &["P.P", "P.P", "M.M", "MMM", "MDM"],
-            Self::BitterHerb => &["P.P", "DPD", ".D."],
-            Self::Brushwood => &["T.T", ".TT", ".d."],
+            Self::Broadleaf => &[".LM.", "LMMD", "MMDD", ".td."],
+            Self::Conifer => &[".L.", "LMD", "MMD", ".d."],
+            Self::FruitTree => &["LFM", "MFf", ".t."],
+            Self::BerryShrub => &["LFM", "DFD"],
+            Self::Grain => &[".F.", "FfF", "DMD"],
+            Self::Reed => &["P..", "P.P", "M.M", "DMD"],
+            Self::BitterHerb => &["P.P", "pFp", ".D."],
+            Self::Brushwood => &["T.T", ".Td", ".d."],
         }
     }
 
@@ -98,7 +102,6 @@ impl PlantLook {
 /// Colors for the tones a grid can name.
 struct Tones {
     leaf: [[u8; 3]; 3],
-    outline: [u8; 3],
     bark: [[u8; 3]; 3],
     /// Fruit or grain; leaf tones while there is nothing to pick.
     harvest: [[u8; 3]; 2],
@@ -131,7 +134,6 @@ impl Tones {
         };
         Self {
             leaf: [lit, mid, shade],
-            outline: scale_rgb(mid, 0.42),
             bark: [[142, 102, 66], [110, 77, 48], [78, 54, 34]],
             harvest,
             accent,
@@ -140,7 +142,6 @@ impl Tones {
 
     fn of(&self, symbol: u8) -> Option<[u8; 3]> {
         Some(match symbol {
-            b'O' => self.outline,
             b'L' => self.leaf[0],
             b'M' => self.leaf[1],
             b'D' => self.leaf[2],
@@ -156,33 +157,40 @@ impl Tones {
     }
 }
 
-fn blit(img: &mut RgbImage, grid: Grid, tones: &Tones, foot: (i32, i32), scale: f32, flip: bool) {
+fn blit(img: &mut RgbImage, grid: Grid, tones: &Tones, foot: (i32, i32), texel: u32, flip: bool) {
     let (width, height) = (grid[0].len(), grid.len());
-    blit_scaled(img, foot, (width as u32, height as u32), height as u32, scale, |x, y| {
-        let x = if flip { width - 1 - x as usize } else { x as usize };
-        match tones.of(grid[y as usize].as_bytes()[x]) {
-            Some([r, g, b]) => [r, g, b, 255],
-            None => [0; 4],
-        }
+    blit_texel_grid(img, foot, (width, height), texel, flip, |x, y| {
+        tones.of(grid[y].as_bytes()[x])
     });
 }
 
-/// Draw a plant standing at `foot`, with `scale` screen pixels per sprite pixel at full size.
-pub fn draw_pixel_plant(img: &mut RgbImage, plant: &PlantIndividual, foot: (f32, f32), scale: f32, temp_k: f32) {
+/// Draw a plant standing at `foot` with strict integer `texel × texel` screen-pixel blocks.
+/// When `compact` is true (Settlement zoom), uses the tighter borderless icon grid so groves stay
+/// proportional to `3×5` villagers and `5×5` shelters.
+pub fn draw_pixel_plant(
+    img: &mut RgbImage,
+    plant: &PlantIndividual,
+    foot: (f32, f32),
+    texel: u32,
+    compact: bool,
+    temp_k: f32,
+) {
     let look = PlantLook::of(&plant.genome);
     let tones = Tones::new(look, plant, temp_k);
     let foot = (foot.0.round() as i32, foot.1.round() as i32);
-    let (grid, scale) = if plant.maturity_0_1 < SEEDLING_MATURITY {
-        (SEEDLING, scale)
+    let grid = if plant.maturity_0_1 < SEEDLING_MATURITY {
+        SEEDLING
+    } else if compact || plant.maturity_0_1 < SAPLING_MATURITY {
+        look.icon()
     } else {
-        (look.grid(), scale * (0.6 + 0.4 * plant.maturity_0_1.min(1.0)))
+        look.grid()
     };
-    let shadow = (grid[0].len() as f32 * 0.32 * scale).round().max(1.0) as i32;
-    draw_pixel_shadow(img, foot.0, foot.1, shadow, scale.round() as i32);
-    blit(img, grid, &tones, foot, scale, plant.id & 1 == 1);
+    let half_texels = ((grid[0].len() as i32) / 2 - 1).max(1);
+    draw_pixel_shadow_texel(img, foot.0, foot.1, half_texels, texel);
+    blit(img, grid, &tones, foot, texel, plant.id & 1 == 1);
 }
 
-/// Mark a plant on the zoomed-out map.
+/// Mark a plant on the zoomed-out regional map at strict 1×1 integer pixels.
 pub fn draw_plant_icon(img: &mut RgbImage, plant: &PlantIndividual, foot: (f32, f32), px_per_patch: f32, temp_k: f32) {
     let look = PlantLook::of(&plant.genome);
     let tones = Tones::new(look, plant, temp_k);
@@ -192,182 +200,73 @@ pub fn draw_plant_icon(img: &mut RgbImage, plant: &PlantIndividual, foot: (f32, 
     } else {
         look.icon()
     };
-    blit(img, grid, &tones, foot, 1.0, false);
+    blit(img, grid, &tones, foot, 1, false);
 }
 
 const SEEDLING: Grid = &[
-    ".LL.LL.",
-    "LMMLMMD",
-    ".DDMDD.",
-    "...M...",
-    "...M...",
-    "..DMD..",
+    "L.L",
+    "DMD",
 ];
 
 const BROADLEAF: Grid = &[
-    ".......OOOOOO.......",
-    ".....OOLLLLMMOO.....",
-    "....OLLLLLMMMMMO....",
-    "...OLLLLMMMMLLMMO...",
-    "..OLLLMMMMLLLLMMDO..",
-    "..OLLMMMMLLLLMMMDO..",
-    ".OLLMMMMMMLLMMMMDDO.",
-    ".OLMMLLLMMMMMMDMDDO.",
-    "OLLMLLLLLMMMMDDMMDDO",
-    "OLMMLLLLMMMMDDMMMDDO",
-    "OMMMMLLMMMMMMMMMDDDO",
-    "OMMMMMMMMDDMMMMDDDDO",
-    ".OMMDDMMMDDDMMDDDDO.",
-    ".ODMMDDMMMDDDDDDDDO.",
-    "..ODDDDDMMMDDDDDDO..",
-    "...OODDDDtDDDDDOO...",
-    ".....OOOTtdOOOO.....",
-    "........Ttd.........",
-    "........Ttd.........",
-    "........Ttd.........",
-    "........Ttd.........",
-    "........Ttd.........",
-    ".......TTtdd........",
-    "......TT.t.dd.......",
+    ".LLM.",
+    "LLMMD",
+    "LMMDD",
+    ".MDD.",
+    "..t..",
+    "..d..",
 ];
 
 const CONIFER: Grid = &[
-    ".......O.......",
-    "......OLO......",
-    "......OLO......",
-    ".....OLMDO.....",
-    ".....OLMDO.....",
-    "....OLLMDDO....",
-    "...OLLMMMDDO...",
-    "....OLLMDDO....",
-    "...OLLMMMDDO...",
-    "..OLLLMMMDDDO..",
-    ".OLLLMMMMMDDDO.",
-    "...OLLMMMDDO...",
-    "..OLLLMMMDDDO..",
-    ".OLLLMMMMMDDDO.",
-    "OLLLMMMMMMMDDDO",
-    "...OLLMMMDDO...",
-    "..OLLMMMMMDDO..",
-    ".OLLLMMMMMDDDO.",
-    "OLLLMMMMMMMDDDO",
-    "OOODDDDDDDDDOOO",
-    "......Ttd......",
-    "......Ttd......",
-    "......Ttd......",
+    "..L..",
+    ".LMD.",
+    ".LMD.",
+    "LMMDD",
+    "LMMDD",
+    "..d..",
 ];
 
 const FRUIT_TREE: Grid = &[
-    "......OOOOOO......",
-    "....OOLLLLMMOO....",
-    "...OLLLLMMMMMMO...",
-    "..OLLFfLMMMFfMDO..",
-    ".OLLLffMMMMffMMDO.",
-    ".OLLMMMMFfMMMMDDO.",
-    "OLLMMMMMffMMMFfDDO",
-    "OLMFfMMMMMMMMffDDO",
-    "OMMffMMMMFfMMMDDDO",
-    "OMMMMMMMMffMMDDDDO",
-    ".OMMFfMMMMMMDDDDO.",
-    ".ODMffMMMFfDDDDDO.",
-    "..ODDMMMMffDDDDO..",
-    "...OODDDDtDDDOO...",
-    ".....OOOTtdOO.....",
-    "........Ttd.......",
-    "........Ttd.......",
-    "........Ttd.......",
-    ".......TTtdd......",
+    ".LLM.",
+    "LFMMD",
+    "LMMFD",
+    ".tFt.",
+    "..d..",
 ];
 
 const BERRY_SHRUB: Grid = &[
-    ".....OOOOOO.....",
-    "...OOLLLLMMOO...",
-    "..OLLFfLMMMMMO..",
-    ".OLLLffMMMFfMDO.",
-    ".OLLMMMMMMffMDO.",
-    "OLLMMFfMMMMMMDDO",
-    "OLMMMffMMFfMMDDO",
-    "OMFfMMMMMffMDDDO",
-    "OMffMMMMMMMMDDDO",
-    "ODMMMMFfMMDDDDDO",
-    ".ODDMMffMDDDDDO.",
-    "..OODDDttDDDOO..",
-    "....OOOTdOOO....",
+    ".LM.",
+    "LFMF",
+    "DFfD",
 ];
 
 const GRAIN: Grid = &[
-    "..F...F...F..",
-    ".FfF.FfF.FfF.",
-    ".FfF.FfF.FfF.",
-    ".FfF.FfF.FfF.",
-    "..f...f...f..",
-    "..M...M...M..",
-    "..M.L.M.L.M..",
-    ".LM.L.M.L.ML.",
-    ".LML.LML.LML.",
-    "..ML.LML.LM..",
-    "..MLLLMLLLM..",
-    "...MLLMLLM...",
-    "...DMLMLMD...",
-    "....DDMDD....",
+    ".F.F",
+    "FfFf",
+    "M.MM",
+    "DMMD",
 ];
 
 const REED: Grid = &[
-    "...P........",
-    "..PPp....P..",
-    "..PPp...PPp.",
-    "..PPp...PPp.",
-    "..PPp...PPp.",
-    "...M....PPp.",
-    "...M.....M..",
-    "...M..L..M..",
-    "L..M..L..M.L",
-    "L..M.LL..M.L",
-    "LL.M.L...MLL",
-    ".L.M.L.L.ML.",
-    ".LLM.L.L.ML.",
-    "..LMLL.LLML.",
-    "..LML..LML..",
-    "..DMLL.LML..",
-    "...MDL.LMD..",
-    "...DMDLDMD..",
-    "....DMDMD...",
-    "....DDDDD...",
+    "P...",
+    "Pp.P",
+    "M.Pp",
+    "LM.M",
+    "DMDM",
 ];
 
 const BITTER_HERB: Grid = &[
-    "......P......",
-    ".....PpP.....",
-    "..P...P...P..",
-    ".PpP..O..PpP.",
-    "..P...D...P..",
-    "..O.O.D.O.O..",
-    "..D.MODOM.D..",
-    "O.DOMMDMMOD.O",
-    "MODMMDDDMMDOM",
-    ".MMDFfDFfDMM.",
-    "..MMffDffMM..",
-    "O..MMDDDMM..O",
-    "MMOMMDDDMMOMM",
-    ".DDMMMDMMMDD.",
-    "...DDDdDDD...",
+    ".PP.",
+    "PpPP",
+    "DFfD",
+    ".DD.",
 ];
 
 const BRUSHWOOD: Grid = &[
-    ".T....L....T...",
-    ".dT..LMD..Td.L.",
-    "..dT..T..Td.LMD",
-    "L..dT.d.Td...T.",
-    "MD..dTdTd...Td.",
-    ".T...dTd...Td..",
-    ".dT...T..TTd...",
-    "..dTT.T.Td.....",
-    "....dTTTd..L...",
-    "..L..dTd..LMD..",
-    ".LMTT.T.TTTd...",
-    "....dTTTd......",
-    ".....TTd.......",
-    ".....Ttd.......",
+    "T..T",
+    ".TdL",
+    "Tdt.",
+    ".dd.",
 ];
 
 #[cfg(test)]
@@ -404,6 +303,7 @@ mod tests {
     fn every_grid_is_rectangular_and_uses_known_tones() {
         let tones = Tones::new(PlantLook::Broadleaf, &plant(FloraGenome::default(), 1.0), 295.0);
         for grid in LOOKS.iter().flat_map(|l| [l.grid(), l.icon()]).chain([SEEDLING]) {
+            assert!(grid[0].len() <= 5 && grid.len() <= 6, "chunky plant grid exceeded 5x6");
             for row in grid {
                 assert_eq!(row.len(), grid[0].len(), "{row}");
                 for symbol in row.bytes().filter(|s| *s != b'.') {
@@ -429,8 +329,8 @@ mod tests {
                 continue;
             }
             let p = plant(genome, 1.0);
-            let (mut near, mut far) = (RgbImage::new(40, 40), RgbImage::new(9, 9));
-            draw_pixel_plant(&mut near, &p, (20.0, 34.0), 1.0, 295.0);
+            let (mut near, mut far) = (RgbImage::new(32, 32), RgbImage::new(9, 9));
+            draw_pixel_plant(&mut near, &p, (16.0, 26.0), 3, false, 295.0);
             draw_plant_icon(&mut far, &p, (4.0, 7.0), 10.0, 295.0);
             drawn.push((look, near, far));
         }
