@@ -539,12 +539,12 @@ impl RunningView {
                 let rgb = render_viewport_rgb(&self.sim, self.camera, self.overlay, self.layer, rw, rh, highlights);
                 let color_img = egui::ColorImage::from_rgb([rw as usize, rh as usize], rgb.as_raw());
                 match &mut self.viewport_tex {
-                    Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                    Some(tex) => tex.set(color_img, egui::TextureOptions::NEAREST),
                     None => {
                         self.viewport_tex = Some(ctx.load_texture(
                             "society_2d_canvas",
                             color_img,
-                            egui::TextureOptions::LINEAR,
+                            egui::TextureOptions::NEAREST,
                         ));
                     }
                 }

@@ -1,16 +1,15 @@
-//! Method B native integer-grid sprite renderer for `society-viewer`.
+//! Chunky borderless integer-grid pixel sprite renderer for `society-viewer`.
 //!
-//! - **Humans (Verbatim, Zero Procedural Drawing):** Directly embeds `1homsi/thehumanbox`'s
-//!   MIT-licensed `people.png` (`1280 × 1920`, 40 cols × 60 rows of `32 × 32` RGBA cells,
-//!   feet anchored at row `25`, Copyright (c) 2026 Mohamad Homsi — see
-//!   `crates/soc-viewer/assets/humanbox/LICENSE-thehumanbox.txt`). Cells are blitted verbatim
-//!   using strict nearest-neighbor integer scaling with zero procedural body/head/limb drawing.
-//! - **Animals (32 `thehumanbox` Real-Life Models + 5 Generated Real-Life Animals = 37 Total):**
-//!   Starts from all 32 real-life animal sprites in `1homsi/thehumanbox` (`fauna-layout.ts` +
-//!   `pixel-fauna.ts`, MIT) and extends them with the 5 new real-life animals synthesized by
-//!   [`crate::fauna_gen`] (`moose`, `bison`, `otter`, `giraffe`, `rhino`). Continuous 32-gene
-//!   `FaunaGenome` individuals select their closest morphological match without introducing fixed
-//!   species IDs into `soc-biology`.
+//! - **Live Map Sprites (Chunky Borderless Integer Pixel Blocks):** Every living actor on the
+//!   2D map — humans (`3×3` infant, `3×4` child, `3×5` teen/adult, `4×5` elder with walking stick)
+//!   and all 37 real-life animals (`3×2` songbird up to `6×5` moose/camel/horse and `5×7` giraffe)
+//!   — is drawn without dark outer borders using strict integer `texel × texel` screen-pixel
+//!   blocks (`1×1`, `2×2`, `3×3`, `4×4` by zoom tier) and zero fractional scaling.
+//! - **Showcase / Reference Catalog (`--export-method-b-plates`):** Retains `1homsi/thehumanbox`'s
+//!   MIT-licensed `people.png` atlas (`crates/soc-viewer/assets/humanbox/LICENSE-thehumanbox.txt`)
+//!   and [`crate::fauna_gen`] (`moose`, `bison`, `otter`, `giraffe`, `rhino`) for deck plate
+//!   exports, while continuous 32-gene `FaunaGenome` matching maps every animal individual to its
+//!   closest morphological species without fixed species IDs in `soc-biology`.
 
 use crate::fauna_gen::{
     FaunaTraitSignature, GeneratedFauna, INK_RGB, generate_five_new_animals, humanbox_pixel_color,
@@ -25,7 +24,6 @@ use std::sync::OnceLock;
 
 /// Exact `thehumanbox` `people.png` atlas layout constants (`character-visuals.ts`).
 pub const HUMAN_ATLAS_CELL: u32 = 32;
-pub const HUMAN_ATLAS_FRAMES: u32 = 4;
 pub const HUMAN_APPEARANCES: u32 = 6;
 pub const HUMAN_FEET_ROW: i32 = 25;
 pub const HUMAN_STAGE_COUNT: u32 = 5;
@@ -109,33 +107,6 @@ pub fn human_clothing_era(sim: &Simulation, agent: &HumanAgent) -> u32 {
     }
 }
 
-/// Exact `thehumanbox` atlas `(col, row)` for a `HumanAgent`.
-pub fn human_atlas_cell(sim: &Simulation, agent: &HumanAgent) -> (u32, u32) {
-    let sex_idx: u32 = match agent.sex {
-        HumanSex::Male => 0,
-        HumanSex::Female => 1,
-    };
-    let stage_idx = human_age_stage(agent);
-    let appearance = deterministic_appearance_index(agent.id.raw());
-    let row = sex_idx * HUMAN_STAGE_COUNT * HUMAN_APPEARANCES
-        + stage_idx * HUMAN_APPEARANCES
-        + appearance;
-
-    let era_idx = human_clothing_era(sim, agent).min(4);
-    let facing_left = agent.mind.gaze_yaw_rad.cos() < 0.0;
-    let is_moving = matches!(agent.mind.last_motor, MotorPrimitive::Locomote { .. });
-    let walk_frame = if is_moving {
-        ((sim.time.tick / 2 + agent.id.raw()) % u64::from(HUMAN_ATLAS_FRAMES)) as u32
-    } else {
-        0
-    };
-    // Facing 0 looks right, facing 1 looks left — both independently shaded from top-left!
-    let col = era_idx * 2 * HUMAN_ATLAS_FRAMES
-        + if facing_left { HUMAN_ATLAS_FRAMES } else { 0 }
-        + walk_frame;
-    (col, row)
-}
-
 #[inline]
 fn blend_pixel(img: &mut RgbImage, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
     if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
@@ -153,6 +124,24 @@ fn blend_pixel(img: &mut RgbImage, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
     px.0[2] = (f32::from(px.0[2]) * inv + f32::from(rgb[2]) * a).round() as u8;
 }
 
+/// Fill one `texel × texel` screen-pixel block with optional alpha blending.
+#[inline]
+pub(crate) fn draw_texel_block(
+    img: &mut RgbImage,
+    x0: i32,
+    y0: i32,
+    texel: u32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let t = texel.max(1) as i32;
+    for dy in 0..t {
+        for dx in 0..t {
+            blend_pixel(img, x0 + dx, y0 + dy, rgb, alpha);
+        }
+    }
+}
+
 /// Blit a flat integer-aligned translucent shadow rectangle beneath an upright pixel sprite.
 pub fn draw_pixel_shadow(img: &mut RgbImage, foot_x: i32, foot_y: i32, half_w: i32, scale: i32) {
     let sh_h = scale.max(1);
@@ -163,8 +152,75 @@ pub fn draw_pixel_shadow(img: &mut RgbImage, foot_x: i32, foot_y: i32, half_w: i
     }
 }
 
-/// Sample the original sprite at destination pixel centers, anchored to its feet.
-pub(crate) fn blit_scaled(
+/// Blit a crisp texel-aligned grounded contact shadow beneath a chunky pixel sprite.
+pub(crate) fn draw_pixel_shadow_texel(
+    img: &mut RgbImage,
+    foot_x: i32,
+    foot_y: i32,
+    half_texels: i32,
+    texel: u32,
+) {
+    let t = texel.max(1) as i32;
+    let half_w = (half_texels.max(1) * t).max(1);
+    let sh_h = if t >= 2 { (t / 2).max(1) } else { 1 };
+    draw_pixel_shadow(img, foot_x, foot_y, half_w, sh_h);
+}
+
+/// Draw crisp pixel-snapped selection corner brackets around a `(x0, y0, w_px, h_px)` rectangle.
+pub(crate) fn draw_pixel_brackets(
+    img: &mut RgbImage,
+    rect: (i32, i32, i32, i32),
+    texel: u32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let (x0, y0, w_px, h_px) = rect;
+    let t = texel.max(1) as i32;
+    let x1 = x0 + w_px - t;
+    let y1 = y0 + h_px - t;
+    // Four L-shaped pixel corners (2 texels per leg)
+    for (cx, cy, dx, dy) in [
+        (x0, y0, t, t),
+        (x1, y0, -t, t),
+        (x0, y1, t, -t),
+        (x1, y1, -t, -t),
+    ] {
+        draw_texel_block(img, cx, cy, texel, rgb, alpha);
+        draw_texel_block(img, cx + dx, cy, texel, rgb, alpha);
+        draw_texel_block(img, cx, cy + dy, texel, rgb, alpha);
+    }
+}
+
+/// Blit a rectangular sprite at strict integer `texel × texel` screen-pixel blocks, bottom-center
+/// anchored at `foot`. Zero fractional scaling or mixels.
+pub(crate) fn blit_texel_grid(
+    img: &mut RgbImage,
+    foot: (i32, i32),
+    size: (usize, usize),
+    texel: u32,
+    flip_left: bool,
+    pixel: impl Fn(usize, usize) -> Option<[u8; 3]>,
+) {
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let t = texel.max(1) as i32;
+    let x0 = foot.0 - (w as i32 * t) / 2;
+    let y0 = foot.1 - h as i32 * t;
+    for y in 0..h {
+        let by = y0 + y as i32 * t;
+        for x in 0..w {
+            let sx = if flip_left { w - 1 - x } else { x };
+            if let Some(rgb) = pixel(sx, y) {
+                draw_texel_block(img, x0 + x as i32 * t, by, texel, rgb, 1.0);
+            }
+        }
+    }
+}
+
+/// Sample a sprite at destination pixel centers, anchored to its feet (used by deck plate exports).
+fn blit_scaled(
     img: &mut RgbImage,
     foot: (i32, i32),
     size: (u32, u32),
@@ -210,8 +266,104 @@ pub fn blit_humanbox_cell_nn(
     });
 }
 
-/// Draw a `HumanAgent` using `1homsi/thehumanbox`'s verbatim `people.png` sprite — ZERO procedural
-/// human body/head/limb drawing.
+/// Scale an RGB color linearly by `factor`.
+#[inline]
+fn shade_rgb(c: [u8; 3], factor: f32) -> [u8; 3] {
+    [
+        (f32::from(c[0]) * factor).round().clamp(0.0, 255.0) as u8,
+        (f32::from(c[1]) * factor).round().clamp(0.0, 255.0) as u8,
+        (f32::from(c[2]) * factor).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Six earthy skin & hair pairs sampled from `people.png` for per-agent appearance variety.
+const HUMAN_APPEARANCE_PALETTES: [([u8; 3], [u8; 3]); 6] = [
+    ([216, 168, 124], [85, 58, 40]),   // warm skin, chestnut hair
+    ([237, 198, 160], [152, 82, 46]),  // light skin, auburn hair
+    ([183, 125, 86], [47, 38, 32]),    // tan skin, dark umber hair
+    ([144, 96, 64], [38, 30, 25]),     // deep warm skin, espresso hair
+    ([226, 184, 142], [186, 144, 72]), // fair warm skin, flaxen hair
+    ([198, 146, 104], [112, 74, 48]),  // golden tan skin, warm brown hair
+];
+
+/// Five clothing era lit/shade pairs matching `thehumanbox`'s era progression.
+fn human_era_tunic(era: u32, female: bool, appearance: u32) -> ([u8; 3], [u8; 3], [u8; 3]) {
+    let legs = match era {
+        0 => [96, 84, 68],
+        1 => [86, 66, 52],
+        2 => [68, 72, 66],
+        3 => [58, 68, 86],
+        _ => [136, 144, 148],
+    };
+    let (lit, sh) = match era {
+        0 => {
+            if appearance % 3 == 2 {
+                ([198, 152, 112], [148, 108, 76]) // warm rawhide
+            } else {
+                ([222, 214, 198], [170, 158, 138]) // pale hide/fur
+            }
+        }
+        1 => {
+            if female && appearance.is_multiple_of(2) {
+                ([204, 118, 82], [148, 78, 52]) // terracotta robe
+            } else {
+                ([206, 164, 86], [156, 118, 54]) // ochre woven tunic
+            }
+        }
+        2 => {
+            if female {
+                ([168, 124, 156], [120, 84, 112]) // plum woven coat
+            } else {
+                ([142, 178, 158], [94, 124, 108]) // sage coat
+            }
+        }
+        3 => ([98, 134, 180], [66, 92, 128]), // slate-blue uniform
+        _ => ([236, 238, 228], [183, 193, 192]), // ivory light suit
+    };
+    (lit, sh, legs)
+}
+
+/// Chunky borderless grid for a `HumanAgent` (`3×3` infant, `3×4` child, `3×5` teen/adult,
+/// `4×5` elder with walking stick). Faces right by default.
+fn chunky_human_grid(stage: u32, female: bool, walk_stride: bool) -> &'static [&'static str] {
+    match stage {
+        0 => &[
+            "HHh",
+            "SSs",
+            ".T.",
+        ],
+        1 => {
+            if walk_stride {
+                &["HHh", "SSs", "TTt", ".Lk"]
+            } else {
+                &["HHh", "SSs", "TTt", "L.k"]
+            }
+        }
+        4 => {
+            if walk_stride {
+                &["HHh.", "SSs.", "TTtw", "TttW", ".LkW"]
+            } else {
+                &["HHh.", "SSs.", "TTtw", "TttW", "L.kW"]
+            }
+        }
+        _ => {
+            if female {
+                if walk_stride {
+                    &["HHh", "hSs", "hTt", "Ttt", ".Lk"]
+                } else {
+                    &["HHh", "hSs", "hTt", "Ttt", "L.k"]
+                }
+            } else if walk_stride {
+                &["HHh", "hSs", "TTt", "Ttt", ".Lk"]
+            } else {
+                &["HHh", "hSs", "TTt", "Ttt", "L.k"]
+            }
+        }
+    }
+}
+
+/// Draw a `HumanAgent` using chunky borderless integer-grid pixel art (`3×5` adult, `4×5` elder,
+/// `3×4` child, `3×3` infant) at strict `texel × texel` screen pixels.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_humanbox_human(
     img: &mut RgbImage,
@@ -219,16 +371,29 @@ pub fn draw_humanbox_human(
     agent: &HumanAgent,
     sx: f32,
     sy: f32,
-    scale: f32,
+    texel: u32,
     band_accent: [u8; 3],
     is_selected: bool,
     full_tactical: bool,
 ) {
+    let t = texel.max(1);
+    let ti = t as i32;
     let fx = sx.round() as i32;
     let fy = sy.round() as i32;
-    let px = |distance: i32| ((distance as f32 * scale).round() as i32).max(1);
 
-    // Subtle acoustic wave arc when speaking (Tier 3 or selected)
+    let stage = human_age_stage(agent);
+    let era = human_clothing_era(sim, agent).min(4);
+    let appearance = deterministic_appearance_index(agent.id.raw());
+    let female = matches!(agent.sex, HumanSex::Female);
+    let facing_left = agent.mind.gaze_yaw_rad.cos() < 0.0;
+    let is_moving = matches!(agent.mind.last_motor, MotorPrimitive::Locomote { .. });
+    let walk_stride = is_moving && ((sim.time.tick / 2 + agent.id.raw()) & 1 == 1);
+
+    let grid = chunky_human_grid(stage, female, walk_stride);
+    let gw = grid[0].len();
+    let gh = grid.len();
+
+    // Crisp stepped pixel acoustic wave arc when speaking (Tier 3 or selected)
     if (full_tactical || is_selected)
         && let Some((_, emitted_s)) = agent.mind.last_emitted_acoustic
     {
@@ -236,81 +401,96 @@ pub fn draw_humanbox_human(
         if (0.0..=1800.0).contains(&age)
             || matches!(agent.mind.last_motor, MotorPrimitive::EmitAcoustic { .. })
         {
-            let hy = fy - px(14);
-            for k in 1..=2 {
-                let rr = px(6 + k * 4);
-                draw_pixel_arc_top(img, fx, hy, rr, [120, 224, 255], 0.65 / (k as f32));
+            draw_pixel_acoustic_arc(img, fx, fy - gh as i32 * ti - ti, t);
+        }
+    }
+
+    // Flat grounded contact shadow snapped to texel grid
+    let sh_half = if gw >= 4 { 2 } else { 1 };
+    draw_pixel_shadow_texel(img, fx, fy, sh_half, t);
+
+    // Crisp band ground tick directly beneath shadow at Tier 2 & 3
+    if t >= 2 {
+        let tick_y = fy + (ti / 2).max(1);
+        let tick_h = (ti / 2).max(1);
+        for dy in 0..tick_h {
+            for dx in -ti..ti {
+                blend_pixel(img, fx + dx, tick_y + dy, band_accent, 0.78);
             }
         }
     }
 
-    // Flat grounded contact shadow (exact `thehumanbox` shadow tone)
-    draw_pixel_shadow(img, fx, fy, px(4), px(1));
+    // Resolve palette tones for this individual's appearance, age stage & clothing era
+    let (skin_lit, base_hair) = HUMAN_APPEARANCE_PALETTES[appearance as usize % HUMAN_APPEARANCE_PALETTES.len()];
+    let skin_sh = shade_rgb(skin_lit, 0.80);
+    let hair_lit = if stage == 4 { [210, 206, 196] } else { base_hair };
+    let hair_sh = if stage == 4 { [172, 168, 160] } else { shade_rgb(base_hair, 0.72) };
+    let (tunic_lit, tunic_sh, leg_lit) = human_era_tunic(era, female, appearance);
+    let leg_sh = [60, 53, 46];
+    let staff_lit = [110, 77, 48];
+    let staff_sh = [78, 54, 34];
 
-    // Subtle 1-pixel band ground tick beneath feet at Tier 2/3 when multiple bands exist
-    if scale >= 0.9 {
-        for dx in -px(2)..=px(2) {
-            blend_pixel(img, fx + dx, fy + px(1), band_accent, 0.72);
-        }
-    }
+    blit_texel_grid(img, (fx, fy), (gw, gh), t, facing_left, |x, y| {
+        Some(match grid[y].as_bytes()[x] {
+            b'H' => hair_lit,
+            b'h' => hair_sh,
+            b'S' => skin_lit,
+            b's' => skin_sh,
+            b'T' => tunic_lit,
+            b't' => tunic_sh,
+            b'L' => leg_lit,
+            b'k' => leg_sh,
+            b'w' => staff_lit,
+            b'W' => staff_sh,
+            _ => return None,
+        })
+    });
 
-    // Verbatim `people.png` human sprite blit!
-    let (col, row) = human_atlas_cell(sim, agent);
-    blit_humanbox_cell_nn(img, col, row, fx, fy, scale);
+    let sprite_x0 = fx - (gw as i32 * ti) / 2;
+    let sprite_y0 = fy - gh as i32 * ti;
 
-    // Minimal diegetic status pips only when injured/thermal at close zoom or selected
+    // Minimal diegetic texel pips when injured/thermal at Tier 3 or selected
     if full_tactical || is_selected {
-        let pip_size = px(2);
-        let head_y = fy - px(18);
         if agent.injury_0_1 > 0.08
             || agent.anatomy.left_manipulator.wound_0_1 > 0.1
             || agent.anatomy.right_manipulator.wound_0_1 > 0.1
         {
-            // Small crisp 2×2 crimson cross pip above right shoulder
-            let pip_x = fx + px(5);
-            let py = head_y + px(2);
-            for dy in 0..pip_size {
-                for dx in 0..pip_size {
-                    blend_pixel(img, pip_x + dx, py + dy, [224, 52, 52], 0.95);
-                }
-            }
+            draw_texel_block(img, sprite_x0 + gw as i32 * ti + ti / 2, sprite_y0 + ti, t, [224, 52, 52], 0.95);
         }
         if agent.body_temp_k < 308.0 {
-            draw_pixel_ring(img, fx, fy - px(8), px(9), [112, 206, 255], 0.72);
+            draw_pixel_brackets(
+                img,
+                (sprite_x0 - ti, sprite_y0 - ti, (gw as i32 + 2) * ti, (gh as i32 + 2) * ti),
+                t,
+                [112, 206, 255],
+                0.78,
+            );
         } else if agent.body_temp_k > 311.5 {
-            let pip_x = fx - px(5);
-            let py = head_y + px(2);
-            for dy in 0..pip_size {
-                for dx in 0..pip_size {
-                    blend_pixel(img, pip_x + dx, py + dy, [242, 194, 62], 0.92);
-                }
-            }
+            draw_texel_block(img, sprite_x0 - ti - ti / 2, sprite_y0 + ti, t, [242, 194, 62], 0.92);
         }
     }
 
-    // Crisp selection bracket around feet
+    // Crisp pixel corner selection brackets
     if is_selected {
-        draw_pixel_ring(img, fx, fy - px(8), px(10), [255, 86, 86], 0.95);
+        draw_pixel_brackets(
+            img,
+            (sprite_x0 - ti, sprite_y0 - ti, (gw as i32 + 2) * ti, (gh as i32 + 2) * ti),
+            t,
+            [255, 86, 86],
+            0.95,
+        );
     }
 }
 
-fn draw_pixel_ring(img: &mut RgbImage, cx: i32, cy: i32, r: i32, rgb: [u8; 3], alpha: f32) {
-    let steps = (r * 8).max(24);
-    for i in 0..steps {
-        let ang = (i as f32 / steps as f32) * std::f32::consts::TAU;
-        let x = cx + (ang.cos() * r as f32).round() as i32;
-        let y = cy + (ang.sin() * r as f32).round() as i32;
-        blend_pixel(img, x, y, rgb, alpha);
+/// Stepped pixel sound-wave arcs above a speaking human, snapped to `texel` blocks.
+fn draw_pixel_acoustic_arc(img: &mut RgbImage, fx: i32, base_y: i32, texel: u32) {
+    let t = texel.max(1) as i32;
+    let col = [128, 228, 255];
+    for &(dx, dy) in &[(-2, 0), (-1, -1), (0, -1), (1, -1), (2, 0)] {
+        draw_texel_block(img, fx + dx * t - t / 2, base_y + dy * t, texel, col, 0.72);
     }
-}
-
-fn draw_pixel_arc_top(img: &mut RgbImage, cx: i32, cy: i32, r: i32, rgb: [u8; 3], alpha: f32) {
-    let steps = (r * 4).max(16);
-    for i in 0..=steps {
-        let ang = -std::f32::consts::PI * (0.82 - 0.64 * (i as f32 / steps as f32));
-        let x = cx + (ang.cos() * r as f32).round() as i32;
-        let y = cy + (ang.sin() * r as f32).round() as i32;
-        blend_pixel(img, x, y, rgb, alpha);
+    for &(dx, dy) in &[(-3, -1), (-2, -2), (-1, -3), (0, -3), (1, -3), (2, -2), (3, -1)] {
+        draw_texel_block(img, fx + dx * t - t / 2, base_y + dy * t, texel, col, 0.36);
     }
 }
 
@@ -1273,28 +1453,193 @@ pub fn select_animal_for_genome(a: &AnimalIndividual) -> &'static PixelAnimalSpr
     &catalog[best_idx]
 }
 
-/// Draw an `AnimalIndividual` on the 2D map using Method B native pixel stamps (side-profile,
-/// horizontal flip, 2-frame stride animation, grounded shadow).
+/// Chunky borderless 2-frame pixel sprites (`3×2` up to `6×5`, plus `5×7` giraffe) for all 37
+/// real-life animals in [`fauna_catalog`]. All frames face right and use [`humanbox_pixel_color`].
+pub fn chunky_fauna_frames(key: &str) -> &'static [&'static [&'static str]] {
+    match key {
+        "rabbit" => &[
+            &[".SS", "wSs", "sSS"],
+            &[".SS", "wSs", ".sS"],
+        ],
+        "deer" => &[
+            &["...S.S", "...BBk", "BBbbD.", "BbbDD.", "b...D."],
+            &["...S.S", "...BBk", "BBbbD.", "BbbDD.", ".b.D.."],
+        ],
+        "boar" => &[
+            &[".BBBB.", "BBbbDw", "BbbDD.", "D...D."],
+            &[".BBBB.", "BBbbDw", "BbbDD.", ".D.D.."],
+        ],
+        "bird" => &[
+            &["BBy", ".D."],
+            &["bBy", "D.."],
+        ],
+        "gold_bird" => &[
+            &["yyQ", ".Y."],
+            &["YyQ", "Y.."],
+        ],
+        "wolf" => &[
+            &["....n.", "n.nnnk", ".nNN22", ".2..2."],
+            &["....n.", "n.nnnk", ".nNN22", "..22.."],
+        ],
+        "dog" => &[
+            &["...xx", "x.xxk", ".xrxX", ".X..X"],
+            &["...xx", "x.xxk", ".xrxX", "..XX."],
+        ],
+        "fish" => &[
+            &["cUUc", "uUU."],
+            &[".UUc", "cUU."],
+        ],
+        "bear" => &[
+            &[".BBBB.", "BBbbkS", "BbbDDD", "D.D.D."],
+            &[".BBBB.", "BBbbkS", "BbbDDD", ".DD.D."],
+        ],
+        "sheep" => &[
+            &[".www.", "wwwWk", "wWWkk", ".k.k."],
+            &[".www.", "wwwWk", "wWWkk", "k...k"],
+        ],
+        "cow" => &[
+            &["....w.", "wkwWWp", "wwWWW.", "k...k."],
+            &["....w.", "wkwWWp", "wwWWW.", ".k.k.."],
+        ],
+        "horse" => &[
+            &["....BD", "...BBb", "D.BBbb", ".BbbDD", ".D..D."],
+            &["....BD", "...BBb", "D.BBbb", ".BbbDD", "..DD.."],
+        ],
+        "chicken" => &[
+            &["..r.", ".wwy", "wwWW", ".y.y"],
+            &["..r.", ".wwy", "wwWW", "..yy"],
+        ],
+        "fox" => &[
+            &["....Q.", "w.QQQk", ".QFF..", ".k..k."],
+            &["....Q.", "w.QQQk", ".QFF..", "..kk.."],
+        ],
+        "cat" => &[
+            &["...n.", "n.nnk", ".nN22", ".2.2."],
+            &["...n.", "n.nnk", ".nN22", "..22."],
+        ],
+        "penguin" => &[
+            &[".kk.", "kwwQ", "kWWk", "Q..Q"],
+            &[".kk.", "kwwQ", "kWWk", ".QQ."],
+        ],
+        "duck" => &[
+            &["..yy", "yyYQ", ".QQ."],
+            &["..yy", "yyYQ", "Q..Q"],
+        ],
+        "snake" => &[
+            &["KJKVK", ".d.d."],
+            &[".KJKV", "d.d.K"],
+        ],
+        "crocodile" => &[
+            &["CCdddd", "PPPddk", "d...d."],
+            &["CCdddd", "PPPddk", ".d.d.."],
+        ],
+        "monkey" => &[
+            &["...BB", "B.BBS", ".BbbD", "..D.D"],
+            &["...BB", "B.BBS", ".BbbD", "...DD"],
+        ],
+        "goat" => &[
+            &["...SS", "SbbbD", "bbbDD", "D...D"],
+            &["...SS", "SbbbD", "bbbDD", ".D.D."],
+        ],
+        "elephant" => &[
+            &["111NNN", "11NNNw", "1NN2.2", "2..2.."],
+            &["111NNN", "11NNNw", "1NN2.2", ".22..."],
+        ],
+        "lion" => &[
+            &["...444", "yyy434", "yy33X.", "X...X."],
+            &["...444", "yyy434", "yy33X.", ".X.X.."],
+        ],
+        "zebra" => &[
+            &["....wk", "wkwkwk", "wkWkW.", "k...k."],
+            &["....wk", "wkwkwk", "wkWkW.", ".k.k.."],
+        ],
+        "polar_bear" => &[
+            &[".wwww.", "wwwWWk", "wWWWWs", "W.W.W."],
+            &[".wwww.", "wwwWWk", "wWWWWs", ".WW.W."],
+        ],
+        "kangaroo" => &[
+            &["...BB", "..BBb", "BBbbD", ".D..D"],
+            &["...BB", "..BBb", "BBbbD", "..DD."],
+        ],
+        "owl" => &[
+            &["b..b", "bSSb", "SyYS", ".yy."],
+            &["b..b", "bSSb", "SyYS", "y..y"],
+        ],
+        "eagle" => &[
+            &["D.ww.", "DDwDy", ".DDD.", "..y.y"],
+            &[".Dww.", "DDwDy", "D.DD.", "..y.y"],
+        ],
+        "bee" => &[
+            &[".w.", "yky"],
+            &["w.w", "yky"],
+        ],
+        "camel" => &[
+            &[".x.x..", "xxxxXx", "xxxXX.", "X...X.", "X...X."],
+            &[".x.x..", "xxxxXx", "xxxXX.", ".X.X..", ".X.X.."],
+        ],
+        "frog" => &[
+            &["vw.vw", "vvVVV", "V...V"],
+            &["vw.vw", "vvVVV", ".V.V."],
+        ],
+        "whale" => &[
+            &["..uu..", "uuUUUu", "wwwwU."],
+            &["..uu..", "uuUUU.", "wwwwUu"],
+        ],
+        "moose" => &[
+            &["...S.S", "..DDsB", "DDDbbD", "DbbDD.", "s...s."],
+            &["...S.S", "..DDsB", "DDDbbD", "DbbDD.", ".s.s.."],
+        ],
+        "bison" => &[
+            &["..DDDS", "BBDDDk", "BbDDD.", "D...D."],
+            &["..DDDS", "BBDDDk", "BbDDD.", ".D.D.."],
+        ],
+        "otter" => &[
+            &["..BBBk", "bBBSS.", ".D..D."],
+            &["..BBBk", "bBBSS.", "..DD.."],
+        ],
+        "giraffe" => &[
+            &["..D.D", "..yyS", "..Dy.", ".by..", "yyby.", "ybXy.", "k..k."],
+            &["..D.D", "..yyS", "..Dy.", ".by..", "yyby.", "ybXy.", ".kk.."],
+        ],
+        "rhino" => &[
+            &[".....w", "nNN2NS", "nN2N2.", "2...2."],
+            &[".....w", "nNN2NS", "nN2N2.", ".2.2.."],
+        ],
+        _ => &[
+            &[".BBBB.", "BBbbkS", "BbbDDD", "D.D.D."],
+            &[".BBBB.", "BBbbkS", "BbbDDD", ".DD.D."],
+        ],
+    }
+}
+
+/// Draw an `AnimalIndividual` on the 2D map using chunky borderless integer-grid pixel art
+/// (side-profile, horizontal flip, 2-frame stride animation, texel-aligned grounded shadow).
 pub fn draw_pixel_fauna_animal(
     img: &mut RgbImage,
     a: &AnimalIndividual,
     sx: f32,
     sy: f32,
-    scale: f32,
+    texel: u32,
     sim_tick: u64,
 ) {
     let spr = select_animal_for_genome(a);
+    let frames = chunky_fauna_frames(spr.key);
     let fx = sx.round() as i32;
     let fy = sy.round() as i32;
 
     // Deterministic horizontal facing (right or left) + per-ID stride phase so herds never lockstep
     let flip_left = (a.id.wrapping_mul(2_654_435_761) >> 16) & 1 == 1;
-    let frame_count = spr.frames.len().clamp(1, 2); // cycle walk frames 0..1
-    let frame_idx = ((sim_tick / 3 + a.id) % frame_count as u64) as usize;
+    let frame_idx = ((sim_tick / 3 + a.id) % frames.len() as u64) as usize;
+    let grid = frames[frame_idx];
+    let gw = grid[0].len();
+    let gh = grid.len();
 
-    let half_w = ((spr.width as f32 * 0.5 - 1.0) * scale).round().max(1.0) as i32;
-    draw_pixel_shadow(img, fx, fy, half_w, scale.round() as i32);
-    spr.blit_nn(img, fx, fy, scale, flip_left, frame_idx);
+    let half_texels = ((gw as i32) / 2 - 1).max(1);
+    draw_pixel_shadow_texel(img, fx, fy, half_texels, texel);
+    blit_texel_grid(img, (fx, fy), (gw, gh), texel, flip_left, |x, y| {
+        let ch = grid[y].as_bytes()[x] as char;
+        if ch == '.' { None } else { humanbox_pixel_color(ch) }
+    });
 }
 
 // =================================================================================================
@@ -1700,6 +2045,58 @@ mod tests {
                 !hb_keys.contains(gk),
                 "generated real-life animal '{gk}' must not already exist in humanbox!"
             );
+        }
+    }
+
+    #[test]
+    fn chunky_fauna_covers_all_37_species_with_compact_two_frame_borderless_grids() {
+        let cat = fauna_catalog();
+        assert_eq!(cat.len(), 37);
+        for spr in cat {
+            let frames = chunky_fauna_frames(spr.key);
+            assert_eq!(frames.len(), 2, "{} must have 2 animation frames", spr.key);
+            assert_ne!(frames[0], frames[1], "{} frames must animate", spr.key);
+            let h = frames[0].len();
+            let w = frames[0][0].len();
+            assert!((3..=6).contains(&w), "{} chunky width {w} out of 3..=6", spr.key);
+            assert!((2..=7).contains(&h), "{} chunky height {h} out of 2..=7", spr.key);
+            for (fi, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.len(), h, "{} frame {fi} height mismatch", spr.key);
+                let mut filled = 0usize;
+                for row in *frame {
+                    assert_eq!(row.len(), w, "{} frame {fi} non-rectangular row '{row}'", spr.key);
+                    for ch in row.chars() {
+                        if ch == '.' {
+                            continue;
+                        }
+                        assert!(
+                            humanbox_pixel_color(ch).is_some(),
+                            "{} frame {fi} unknown palette symbol '{ch}'",
+                            spr.key
+                        );
+                        assert_ne!(ch, 'o', "{} frame {fi} should stay borderless (no ink 'o')", spr.key);
+                        filled += 1;
+                    }
+                }
+                assert!(filled >= 4, "{} frame {fi} too sparse ({filled})", spr.key);
+            }
+        }
+    }
+
+    #[test]
+    fn chunky_human_grids_are_rectangular_across_all_stages_and_walks() {
+        for stage in 0..HUMAN_STAGE_COUNT {
+            for female in [false, true] {
+                for walk in [false, true] {
+                    let grid = chunky_human_grid(stage, female, walk);
+                    let w = grid[0].len();
+                    assert!((3..=4).contains(&w));
+                    assert!((3..=5).contains(&grid.len()));
+                    for row in grid {
+                        assert_eq!(row.len(), w);
+                    }
+                }
+            }
         }
     }
 }

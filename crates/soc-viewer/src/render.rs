@@ -16,7 +16,10 @@
 //!    wound/shiver/sweat indicators, concentric acoustic wave rings, and visible `16×16` glyph marks.
 
 use crate::flora_sprites::{draw_pixel_plant, draw_plant_icon};
-use crate::sprites::{draw_humanbox_human, draw_pixel_fauna_animal};
+use crate::sprites::{
+    blit_texel_grid, draw_humanbox_human, draw_pixel_brackets, draw_pixel_fauna_animal,
+    draw_pixel_shadow_texel, draw_texel_block,
+};
 use soc_biology::PlantIndividual;
 use soc_core::{AgentId, AssemblyId};
 use soc_matter::{Element, MaterialTable, MatterSample};
@@ -122,8 +125,17 @@ impl Camera2D {
     }
 }
 
-/// Linear size of scene models relative to their authored dimensions.
-const MODEL_SCALE: f32 = 0.45;
+/// Integer screen pixels per logical sprite pixel, shared across humans, fauna, flora, items,
+/// and cutaway shelters so every sprite in the scene locks to one crisp chunky pixel grid.
+pub(crate) fn sprite_texel_px(cam: Camera2D, tier: ZoomTier) -> u32 {
+    match tier {
+        ZoomTier::RegionalCartographic => 1,
+        ZoomTier::SettlementEcological if cam.px_per_patch >= 24.0 => 2,
+        ZoomTier::SettlementEcological => 1,
+        ZoomTier::CloseUpTactical if cam.px_per_patch >= 130.0 => 4,
+        ZoomTier::CloseUpTactical => 3,
+    }
+}
 
 /// Optional UI selection highlights passed to the viewport renderer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -841,32 +853,21 @@ fn render_flora_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
     // Back to front, so nearer plants stand in front of the ones behind them.
     visible.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.id.cmp(&b.2.id)));
 
-    let scale = sprite_scale(cam, tier);
+    let texel = sprite_texel_px(cam, tier);
+    let compact = tier == ZoomTier::SettlementEcological;
     for (sy, sx, plant) in visible {
         let pi = sim.region.patch_index_at_pos(plant.pos.x_m, plant.pos.y_m);
         let temp_k = sim.region.patches[pi].air.temp_k;
         if tier == ZoomTier::RegionalCartographic {
             draw_plant_icon(img, plant, (sx, sy), cam.px_per_patch, temp_k);
         } else {
-            draw_pixel_plant(img, plant, (sx, sy), scale, temp_k);
+            draw_pixel_plant(img, plant, (sx, sy), texel, compact, temp_k);
         }
     }
 }
 
-/// Screen pixels per sprite pixel, shared by plants and animals so they stay in proportion.
-fn sprite_scale(cam: Camera2D, tier: ZoomTier) -> f32 {
-    let steps = match tier {
-        ZoomTier::RegionalCartographic => 1.0,
-        ZoomTier::SettlementEcological if cam.px_per_patch >= 32.0 => 2.0,
-        ZoomTier::SettlementEcological => 1.0,
-        ZoomTier::CloseUpTactical if cam.px_per_patch >= 120.0 => 4.0,
-        ZoomTier::CloseUpTactical => 3.0,
-    };
-    steps * MODEL_SCALE
-}
-
 // =================================================================================================
-// Pass 5: Fauna — Method B Native Integer-Grid Pixel Stamps (32 `thehumanbox` + 5 Generated New)
+// Pass 5: Fauna — Chunky Borderless Integer-Grid Pixel Stamps (37 Real-Life Species)
 // =================================================================================================
 
 fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D, tier: ZoomTier) {
@@ -874,7 +875,7 @@ fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
 
-    let scale = sprite_scale(cam, tier);
+    let texel = sprite_texel_px(cam, tier);
     let mut visible: Vec<(f32, f32, usize)> = Vec::new();
     for (idx, animal) in sim.ecology.animals.iter().enumerate() {
         if animal.dead || animal.body_kg < 0.2 {
@@ -894,12 +895,12 @@ fn render_fauna_pass(img: &mut image::RgbImage, sim: &Simulation, cam: Camera2D,
 
     for (sy, sx, idx) in visible {
         let animal = &sim.ecology.animals[idx];
-        draw_pixel_fauna_animal(img, animal, sx, sy, scale, sim.time.tick);
+        draw_pixel_fauna_animal(img, animal, sx, sy, texel, sim.time.tick);
     }
 }
 
 // =================================================================================================
-// Pass 6: Assemblies, Automatic Roof Cutaways, Hearths, Liquid Vessels, MNA Links & Surface Glyphs
+// Pass 6: Assemblies, Pixel Cutaway Shelters, Hearths, Liquid Vessels, MNA Links & Surface Glyphs
 // =================================================================================================
 
 fn render_assemblies_pass(
@@ -914,9 +915,10 @@ fn render_assemblies_pass(
     let w = img.width();
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
+    let texel = sprite_texel_px(cam, tier);
 
     for asm in &sim.assemblies {
-        // Items currently carried in hands are drawn in the articulated human's grasp at Tier 3!
+        // Items currently carried in hands are omitted from ground clutter at Tier 3.
         if asm.holder.is_some() && tier == ZoomTier::CloseUpTactical {
             continue;
         }
@@ -940,126 +942,171 @@ fn render_assemblies_pass(
         let is_burning = asm.is_burning() || primary.temp_k > 440.0;
 
         if is_shelter {
-            draw_structure_cutaway(img, asm, sx, sy, cam.px_per_patch, base_col, tier, is_burning);
+            draw_structure_cutaway(img, asm, sx, sy, texel, base_col, tier, is_burning);
         } else {
-            draw_loose_assembly(img, asm, sx, sy, cam.px_per_patch, base_col, tier, is_burning, table);
+            draw_loose_assembly(img, asm, sx, sy, texel, base_col, tier, is_burning, table);
         }
 
         if is_selected {
-            let sel_r = if is_shelter { (cam.px_per_patch * 0.42).max(8.0) } else { (cam.px_per_patch * 0.16).max(5.0) };
-            draw_circle_outline(img, sx, sy, sel_r * MODEL_SCALE, [255, 232, 92], 0.95);
+            let ti = texel as i32;
+            let cx = sx.round() as i32;
+            let cy = sy.round() as i32;
+            let span_texels = if is_shelter {
+                match tier {
+                    ZoomTier::RegionalCartographic => 5,
+                    ZoomTier::SettlementEcological => 7,
+                    ZoomTier::CloseUpTactical => 8,
+                }
+            } else {
+                5
+            };
+            let span_px = span_texels * ti;
+            draw_pixel_brackets(
+                img,
+                (cx - span_px / 2, cy - span_px / 2, span_px, span_px),
+                texel,
+                [255, 232, 92],
+                0.95,
+            );
         }
     }
 }
 
-/// Multi-part built structure rendered with **automatic interior roof cutaway** in Tier 2 & 3!
+/// Multi-part built structure rendered as a chunky bevel-shaded borderless pixel cutaway!
 #[allow(clippy::too_many_arguments)]
 fn draw_structure_cutaway(
     img: &mut image::RgbImage,
     asm: &AssemblyInstance,
     sx: f32,
     sy: f32,
-    px_per_patch: f32,
+    texel: u32,
     wall_col: [u8; 3],
     tier: ZoomTier,
     is_burning: bool,
 ) {
-    let radius_px = match tier {
-        ZoomTier::RegionalCartographic => (px_per_patch * 0.48).clamp(3.2, 6.0),
-        ZoomTier::SettlementEcological => (px_per_patch * 0.36).clamp(7.0, 22.0),
-        ZoomTier::CloseUpTactical => (px_per_patch * 0.32).clamp(18.0, 42.0),
-    } * MODEL_SCALE;
+    let cx = sx.round() as i32;
+    let cy = sy.round() as i32;
+    let wall_lit = scale_rgb(wall_col, 0.82);
+    let wall_mid = scale_rgb(wall_col, 0.68);
+    let wall_dark = scale_rgb(wall_col, 0.50);
+    let floor_lit = [194, 174, 138];
+    let floor_plank = [164, 146, 114];
+    let ember_hot = [255, 224, 92];
+    let ember_mid = [246, 138, 38];
+
     if tier == ZoomTier::RegionalCartographic {
-        // Warm cartographic architectural footprint square + firelight glow
+        // Crisp 3×3 pixel footprint + subtle 5×5 amber pixel firelight if burning
         if is_burning {
-            draw_disc_blend(img, sx, sy, radius_px * 2.2, [255, 168, 56], 0.30);
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    blend_px(img, cx + dx, cy + dy, [255, 168, 56], 0.28);
+                }
+            }
         }
-        draw_filled_rect_blend(img, sx - radius_px, sy - radius_px, radius_px * 2.0, radius_px * 2.0, scale_rgb(wall_col, 0.55), 0.92);
-        draw_filled_rect_blend(img, sx - radius_px * 0.65, sy - radius_px * 0.65, radius_px * 1.3, radius_px * 1.3, wall_col, 0.95);
+        let grid: &[&str] = if is_burning {
+            &["BBB", "BCB", "b.D"]
+        } else {
+            &["BBB", "BfB", "b.D"]
+        };
+        blit_texel_grid(img, (cx, cy + 2), (3, 3), 1, false, |x, y| {
+            Some(match grid[y].as_bytes()[x] {
+                b'B' => wall_lit,
+                b'b' => wall_mid,
+                b'D' => wall_dark,
+                b'f' => floor_lit,
+                b'C' => ember_hot,
+                _ => return None,
+            })
+        });
         return;
     }
 
-    // Tier 2 & Tier 3: Automatic Interior Roof Cutaway!
-    let half = radius_px;
-    let wall_t = (radius_px * 0.22).clamp(2.0 * MODEL_SCALE, 6.5 * MODEL_SCALE);
-    let floor_col = [194, 174, 138]; // bright swept interior floor (high contrast vs perimeter walls!)
-    let wall_body = scale_rgb(wall_col, 0.74);
-    let wall_hi = scale_rgb(wall_col, 1.05);
-    let wall_dark = scale_rgb(wall_col, 0.44);
+    // Tier 2: 5×5 bevel-shaded pixel cutaway; Tier 3: 6×6 bevel-shaded pixel cutaway!
+    let grid: &[&str] = match (tier, is_burning) {
+        (ZoomTier::SettlementEcological, true) => &[
+            "BBBBb",
+            "BfffD",
+            "BfCfD",
+            "BeeeD",
+            "Bb.DD",
+        ],
+        (ZoomTier::SettlementEcological, false) => &[
+            "BBBBb",
+            "BfffD",
+            "BeeeD",
+            "BfffD",
+            "Bb.DD",
+        ],
+        (_, true) => &[
+            "BBBBBb",
+            "BffffD",
+            "BfCcfD",
+            "BeeeeD",
+            "BffffD",
+            "Bb..DD",
+        ],
+        (_, false) => &[
+            "BBBBBb",
+            "BffffD",
+            "BeeeeD",
+            "BffffD",
+            "BeeeeD",
+            "Bb..DD",
+        ],
+    };
+    let gw = grid[0].len();
+    let gh = grid.len();
+    let t = texel.max(1) as i32;
+    let foot_y = cy + (gh as i32 * t) / 2;
 
-    // Soft roof-eave overhang drop shadow
-    draw_filled_rect_blend(img, sx - half + 2.5, sy - half + 2.8, half * 2.0, half * 2.0, [14, 16, 18], 0.36);
+    draw_pixel_shadow_texel(img, cx, foot_y, (gw as i32) / 2, texel);
+    blit_texel_grid(img, (cx, foot_y), (gw, gh), texel, false, |x, y| {
+        Some(match grid[y].as_bytes()[x] {
+            b'B' => wall_lit,
+            b'b' => wall_mid,
+            b'D' => wall_dark,
+            b'f' => floor_lit,
+            b'e' => floor_plank,
+            b'C' => ember_mid,
+            b'c' => ember_hot,
+            _ => return None,
+        })
+    });
 
-    // Interior floor slab
-    draw_filled_rect_blend(
-        img,
-        sx - half + wall_t * 0.6,
-        sy - half + wall_t * 0.6,
-        (half * 2.0 - wall_t * 1.2).max(2.0),
-        (half * 2.0 - wall_t * 1.2).max(2.0),
-        floor_col,
-        0.98,
-    );
-
-    // Subtle interior floor planking / stone flagstone lines
-    let inner = half - wall_t;
-    if inner > 5.0 {
-        let step = (inner * 0.5).max(3.5);
-        let mut yy = sy - inner + step;
-        while yy < sy + inner - 1.0 {
-            draw_line_blend(img, sx - inner, yy, sx + inner, yy, [146, 128, 98], 0.38);
-            yy += step;
-        }
+    // Crisp pixel smoke puff above burning hearth at Tier 3
+    if is_burning && tier == ZoomTier::CloseUpTactical {
+        draw_texel_block(img, cx + t / 2, cy - 2 * t, texel, [118, 114, 120], 0.36);
     }
 
-    // Cutaway structural perimeter walls (N, W, E solid; S wall has a clear doorway aperture!)
-    // North wall
-    draw_filled_rect_blend(img, sx - half, sy - half, half * 2.0, wall_t, wall_body, 0.98);
-    // West wall
-    draw_filled_rect_blend(img, sx - half, sy - half, wall_t, half * 2.0, wall_body, 0.98);
-    // East wall
-    draw_filled_rect_blend(img, sx + half - wall_t, sy - half, wall_t, half * 2.0, wall_body, 0.98);
-    // South wall left & right segments leaving an open doorway gap in center!
-    let door_half = (half * 0.32).clamp(2.2 * MODEL_SCALE, 9.0 * MODEL_SCALE);
-    let seg_w = (half - door_half).max(wall_t);
-    draw_filled_rect_blend(img, sx - half, sy + half - wall_t, seg_w, wall_t, wall_body, 0.98);
-    draw_filled_rect_blend(img, sx + door_half, sy + half - wall_t, seg_w, wall_t, wall_body, 0.98);
-
-    // Crisp dark architectural outline + cutaway bevel highlight
-    draw_rect_outline(img, sx - half, sy - half, half * 2.0, half * 2.0, wall_dark, 0.90);
-    draw_line_blend(img, sx - half + 1.0, sy - half + 1.0, sx + half - 1.0, sy - half + 1.0, wall_hi, 0.75);
-
-    // Render mechanical / MNA electrical links between connected parts inside the structure!
+    // Render mechanical / MNA electrical links between connected parts inside the structure
+    let inner = ((gw as i32 - 2) * t) as f32 * 0.45;
     for j in &asm.joints {
         let ai = usize::from(j.part_a_idx).min(asm.parts.len() - 1);
         let bi = usize::from(j.part_b_idx).min(asm.parts.len() - 1);
         let pa = &asm.parts[ai];
         let pb = &asm.parts[bi];
-        let ax = sx + pa.geom.local_offset_m[0].clamp(-1.0, 1.0) * inner * 0.7;
-        let ay = sy + pa.geom.local_offset_m[1].clamp(-1.0, 1.0) * inner * 0.7;
-        let bx = sx + pb.geom.local_offset_m[0].clamp(-1.0, 1.0) * inner * 0.7;
-        let by = sy + pb.geom.local_offset_m[1].clamp(-1.0, 1.0) * inner * 0.7;
         let energized = pa.node_voltage_v.abs() > 0.05 || pb.node_voltage_v.abs() > 0.05;
+        if !energized && tier != ZoomTier::CloseUpTactical {
+            continue;
+        }
+        let ax = sx + pa.geom.local_offset_m[0].clamp(-1.0, 1.0) * inner;
+        let ay = sy + pa.geom.local_offset_m[1].clamp(-1.0, 1.0) * inner;
+        let bx = sx + pb.geom.local_offset_m[0].clamp(-1.0, 1.0) * inner;
+        let by = sy + pb.geom.local_offset_m[1].clamp(-1.0, 1.0) * inner;
         let link_col = if energized { [92, 232, 255] } else { [186, 134, 72] };
-        draw_line_blend(img, ax, ay, bx, by, link_col, if energized { 0.95 } else { 0.60 });
-    }
-
-    // Glowing hearth embers & rising smoke puffs if fire/heat inside!
-    if is_burning {
-        draw_disc_blend(img, sx, sy, inner * 0.58, [255, 138, 36], 0.35);
-        draw_disc_blend(img, sx, sy, (inner * 0.32).max(2.5), [255, 224, 92], 0.92);
-        draw_disc_blend(img, sx + inner * 0.25, sy - inner * 0.55, (inner * 0.28).max(2.0), [110, 108, 114], 0.34);
+        draw_line_blend(img, ax, ay, bx, by, link_col, if energized { 0.92 } else { 0.45 });
     }
 }
 
-/// Loose solid object, vessel, glowing firebrand, conductor, or marked stone tablet!
+/// Loose solid object, vessel, glowing firebrand, conductor, or marked stone tablet drawn on the
+/// exact chunky borderless pixel grid.
 #[allow(clippy::too_many_arguments)]
 fn draw_loose_assembly(
     img: &mut image::RgbImage,
     asm: &AssemblyInstance,
     sx: f32,
     sy: f32,
-    px_per_patch: f32,
+    texel: u32,
     col: [u8; 3],
     tier: ZoomTier,
     is_burning: bool,
@@ -1067,85 +1114,116 @@ fn draw_loose_assembly(
 ) {
     let p0 = &asm.parts[0];
     let props = p0.effective_props(table);
-    let r = match tier {
-        ZoomTier::RegionalCartographic => {
-            if is_burning {
-                draw_disc_blend(img, sx, sy, 4.5 * MODEL_SCALE, [255, 148, 42], 0.36);
-                draw_disc_blend(img, sx, sy, 1.8 * MODEL_SCALE, [255, 228, 96], 0.96);
-            } else if asm.surface_marks.is_some() {
-                draw_disc_blend(img, sx, sy, 1.8 * MODEL_SCALE, [238, 226, 178], 0.85);
+    let cx = sx.round() as i32;
+    let cy = sy.round() as i32;
+
+    if tier == ZoomTier::RegionalCartographic {
+        if is_burning {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    blend_px(img, cx + dx, cy + dy, [255, 148, 42], 0.36);
+                }
             }
-            return;
+            blend_px(img, cx, cy, [255, 228, 96], 0.96);
+        } else if asm.surface_marks.is_some() {
+            blend_px(img, cx, cy, [238, 226, 178], 0.85);
         }
-        ZoomTier::SettlementEcological => (px_per_patch * 0.08).clamp(2.2, 6.0),
-        ZoomTier::CloseUpTactical => (px_per_patch * 0.09).clamp(5.5, 13.0),
-    } * MODEL_SCALE;
+        return;
+    }
 
-    // Cast shadow
-    draw_disc_blend(img, sx + 1.0, sy + 1.2, r * 0.95, [18, 20, 22], 0.30);
+    let lit = scale_rgb(col, 1.18);
+    let mid = col;
+    let dark = scale_rgb(col, 0.68);
+    let edge_glint = [226, 234, 242];
+    let water_col = [64, 172, 232];
 
-    // Shape-specific 2D silhouette!
     let is_sharp_blade = p0.geom.edge_radius_um < 50.0;
     let is_vessel = p0.geom.shape == ShapePrimitive::Shell || p0.geom.hollow_vol_m3 > 5e-4;
     let is_elongated = p0.geom.length_m > p0.geom.width_m * 2.2;
+    let has_water = is_vessel
+        && (p0.free_liquid_kg() / p0.liquid_capacity_kg().max(1e-6)) > 0.03;
 
-    if is_vessel {
-        // Hollow ceramic/stone basin with visible cyan liquid fill level!
-        draw_disc_blend(img, sx, sy, r, col, 0.96);
-        draw_disc_blend(img, sx, sy, r * 0.68, scale_rgb(col, 0.55), 0.95);
-        let fill_frac = (p0.free_liquid_kg() / p0.liquid_capacity_kg().max(1e-6)).clamp(0.0, 1.0) as f32;
-        if fill_frac > 0.03 {
-            draw_disc_blend(img, sx, sy, r * (0.28 + 0.38 * fill_frac), [64, 172, 232], 0.92);
+    let grid: &[&str] = if is_vessel {
+        if tier == ZoomTier::CloseUpTactical {
+            if has_water { &["LuL", "MDM"] } else { &["LDL", "MDM"] }
+        } else if has_water {
+            &["Lu", "MD"]
+        } else {
+            &["LD", "MD"]
         }
-        draw_circle_outline(img, sx, sy, r, scale_rgb(col, 0.45), 0.85);
     } else if is_sharp_blade {
-        // Triangular knapped flint/obsidian/metal cutting blade!
-        let pts = [
-            (sx + r * 1.15, sy - r * 0.25),
-            (sx - r * 0.85, sy - r * 0.65),
-            (sx - r * 0.65, sy + r * 0.72),
-        ];
-        draw_triangle_blend(img, pts[0], pts[1], pts[2], scale_rgb(col, 1.18), 0.98);
-        draw_line_blend(img, pts[0].0, pts[0].1, pts[1].0, pts[1].1, [232, 240, 248], 0.88);
+        if tier == ZoomTier::CloseUpTactical {
+            &[".g", "Mg", "DM"]
+        } else {
+            &[".g", "MD"]
+        }
     } else if is_elongated {
-        // Timber branch / wooden pole / copper rod
-        draw_thick_line_blend(img, sx - r * 1.1, sy - r * 0.35, sx + r * 1.1, sy + r * 0.35, (r * 0.38).max(1.2), col, 0.96);
-        draw_line_blend(img, sx - r * 1.0, sy - r * 0.45, sx + r * 1.0, sy + r * 0.25, scale_rgb(col, 1.2), 0.65);
+        if tier == ZoomTier::CloseUpTactical {
+            &["LMD", ".MD"]
+        } else {
+            &["LMD"]
+        }
     } else {
-        // Rounded stone / clay / food bundle
-        draw_disc_blend(img, sx, sy, r * 0.88, col, 0.96);
-        draw_circle_outline(img, sx, sy, r * 0.88, scale_rgb(col, 0.52), 0.75);
-    }
+        &["LM", "MD"]
+    };
+
+    let gw = grid[0].len();
+    let gh = grid.len();
+    let t = texel.max(1) as i32;
+    let foot_y = cy + (gh as i32 * t) / 2;
+
+    draw_pixel_shadow_texel(img, cx, foot_y, 1, texel);
+    blit_texel_grid(img, (cx, foot_y), (gw, gh), texel, false, |x, y| {
+        Some(match grid[y].as_bytes()[x] {
+            b'L' => lit,
+            b'M' => mid,
+            b'D' => dark,
+            b'g' => edge_glint,
+            b'u' => water_col,
+            _ => return None,
+        })
+    });
 
     // MNA / electrical conductor glow if voltage present
-    if p0.node_voltage_v.abs() > 0.05 || props.log10_elec_cond_s_m > 4.0 && !asm.joints.is_empty() {
-        draw_circle_outline(img, sx, sy, r + 1.5, [92, 232, 255], 0.82);
+    if p0.node_voltage_v.abs() > 0.05 || (props.log10_elec_cond_s_m > 4.0 && !asm.joints.is_empty()) {
+        draw_pixel_brackets(
+            img,
+            (
+                cx - (gw as i32 * t) / 2 - t,
+                foot_y - gh as i32 * t - t,
+                (gw as i32 + 2) * t,
+                (gh as i32 + 2) * t,
+            ),
+            texel,
+            [92, 232, 255],
+            0.84,
+        );
     }
 
-    // Burning ember core + fire glow
+    // Crisp pixel ember core & flame glow when burning
     if is_burning {
-        draw_disc_blend(img, sx, sy, r * 2.1, [255, 134, 34], 0.32);
-        draw_disc_blend(img, sx, sy, r * 0.85, [255, 224, 92], 0.94);
+        draw_texel_block(img, cx - t, foot_y - gh as i32 * t - t, texel, [255, 138, 36], 0.55);
+        draw_texel_block(img, cx - t / 2, foot_y - (gh as i32 * t) / 2 - t, texel, [255, 224, 92], 0.94);
     }
 
-    // Visible mini glyph strokes on any assembly bearing a `SurfaceMarkGrid`!
+    // Visible mini glyph strokes on any assembly bearing a `SurfaceMarkGrid` at Tier 3
     if let Some(marks) = &asm.surface_marks
         && marks.has_visible_marks()
         && tier == ZoomTier::CloseUpTactical
     {
-        let span = r * 1.3;
+        let span = (gw.max(gh) as i32 * t) as f32;
         let x0 = sx - span * 0.5;
         let y0 = sy - span * 0.5;
-        for gy in (0..16usize).step_by(2) {
-            for gx in (0..16usize).step_by(2) {
+        for gy in (0..16usize).step_by(3) {
+            for gx in (0..16usize).step_by(3) {
                 let i = gy * 16 + gx;
                 let g = marks.grooves_i8[i].unsigned_abs();
                 let p = marks.pigment_u8[i];
                 if g > 12 || p > 18 {
-                    let px = x0 + (gx as f32 / 15.0) * span;
-                    let py = y0 + (gy as f32 / 15.0) * span;
+                    let px = (x0 + (gx as f32 / 15.0) * span).round() as i32;
+                    let py = (y0 + (gy as f32 / 15.0) * span).round() as i32;
                     let mcol = if p > g { marks.pigment_rgb } else { [242, 236, 214] };
-                    draw_disc_blend(img, px, py, 0.9, mcol, 0.92);
+                    blend_px(img, px, py, mcol, 0.92);
                 }
             }
         }
@@ -1153,7 +1231,7 @@ fn draw_loose_assembly(
 }
 
 // =================================================================================================
-// Pass 7: Humans — Verbatim `1homsi/thehumanbox` `people.png` Atlas Sprites (Zero Procedural)
+// Pass 7: Humans — Chunky Borderless Integer-Grid Pixel Sprites
 // =================================================================================================
 
 fn render_humans_pass(
@@ -1168,23 +1246,7 @@ fn render_humans_pass(
     let h = img.height();
     let patch_m = sim.region.patch_size_m;
 
-    let scale = match tier {
-        ZoomTier::RegionalCartographic => 1,
-        ZoomTier::SettlementEcological => {
-            if cam.px_per_patch >= 28.0 {
-                2
-            } else {
-                1
-            }
-        }
-        ZoomTier::CloseUpTactical => {
-            if cam.px_per_patch >= 120.0 {
-                4
-            } else {
-                3
-            }
-        }
-    };
+    let texel = sprite_texel_px(cam, tier);
     let full_tactical = tier == ZoomTier::CloseUpTactical;
 
     let mut visible: Vec<(f32, f32, usize)> = Vec::new();
@@ -1223,10 +1285,19 @@ fn render_humans_pass(
         };
 
         if tier == ZoomTier::RegionalCartographic {
-            // Subtle warm regional settlement halo under the verbatim 1× `people.png` human sprite
-            draw_disc_blend(img, sx, sy - 4.0 * MODEL_SCALE, 6.5 * MODEL_SCALE, [255, 198, 92], 0.18);
+            // Subtle corner-trimmed warm pixel settlement glow beneath the 1× human sprite
+            let cx = sx.round() as i32;
+            let cy = sy.round() as i32 - 2;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    if dx.abs() == 2 && dy.abs() == 2 {
+                        continue;
+                    }
+                    blend_px(img, cx + dx, cy + dy, [255, 198, 92], 0.14);
+                }
+            }
         }
-        draw_humanbox_human(img, sim, agent, sx, sy, scale as f32 * MODEL_SCALE, accent, is_sel, full_tactical);
+        draw_humanbox_human(img, sim, agent, sx, sy, texel, accent, is_sel, full_tactical);
     }
 }
 
@@ -1294,47 +1365,6 @@ fn blend_px(img: &mut image::RgbImage, x: i32, y: i32, col: [u8; 3], alpha: f32)
     img.put_pixel(x as u32, y as u32, image::Rgb(lerp_rgb(dst, col, a)));
 }
 
-fn draw_disc_blend(img: &mut image::RgbImage, cx: f32, cy: f32, radius: f32, col: [u8; 3], alpha: f32) {
-    if radius <= 0.2 {
-        return;
-    }
-    let x0 = (cx - radius - 1.0).floor().max(0.0) as i32;
-    let x1 = (cx + radius + 1.0).ceil().min(img.width() as f32 - 1.0) as i32;
-    let y0 = (cy - radius - 1.0).floor().max(0.0) as i32;
-    let y1 = (cy + radius + 1.0).ceil().min(img.height() as f32 - 1.0) as i32;
-    for y in y0..=y1 {
-        let dy = (y as f32) - cy;
-        for x in x0..=x1 {
-            let dx = (x as f32) - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= radius + 0.6 {
-                let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
-                blend_px(img, x, y, col, alpha * cov);
-            }
-        }
-    }
-}
-
-fn draw_circle_outline(img: &mut image::RgbImage, cx: f32, cy: f32, radius: f32, col: [u8; 3], alpha: f32) {
-    if radius <= 0.5 {
-        return;
-    }
-    let x0 = (cx - radius - 1.5).floor().max(0.0) as i32;
-    let x1 = (cx + radius + 1.5).ceil().min(img.width() as f32 - 1.0) as i32;
-    let y0 = (cy - radius - 1.5).floor().max(0.0) as i32;
-    let y1 = (cy + radius + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
-    for y in y0..=y1 {
-        let dy = (y as f32) - cy;
-        for x in x0..=x1 {
-            let dx = (x as f32) - cx;
-            let d = ((dx * dx + dy * dy).sqrt() - radius).abs();
-            if d <= 1.05 {
-                blend_px(img, x, y, col, alpha * (1.05 - d).clamp(0.0, 1.0));
-            }
-        }
-    }
-}
-
 fn draw_line_blend(img: &mut image::RgbImage, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 3], alpha: f32) {
     let dx = x1 - x0;
     let dy = y1 - y0;
@@ -1380,58 +1410,11 @@ fn draw_thick_line_blend(
     }
 }
 
-fn draw_filled_rect_blend(img: &mut image::RgbImage, x: f32, y: f32, w: f32, h: f32, col: [u8; 3], alpha: f32) {
-    let x0 = x.floor().max(0.0) as i32;
-    let y0 = y.floor().max(0.0) as i32;
-    let x1 = (x + w).ceil().min(img.width() as f32) as i32;
-    let y1 = (y + h).ceil().min(img.height() as f32) as i32;
-    for py in y0..y1 {
-        for px in x0..x1 {
-            blend_px(img, px, py, col, alpha);
-        }
-    }
-}
-
 fn draw_rect_outline(img: &mut image::RgbImage, x: f32, y: f32, w: f32, h: f32, col: [u8; 3], alpha: f32) {
     draw_line_blend(img, x, y, x + w, y, col, alpha);
     draw_line_blend(img, x, y + h, x + w, y + h, col, alpha);
     draw_line_blend(img, x, y, x, y + h, col, alpha);
     draw_line_blend(img, x + w, y, x + w, y + h, col, alpha);
-}
-
-fn draw_triangle_blend(
-    img: &mut image::RgbImage,
-    a: (f32, f32),
-    b: (f32, f32),
-    c: (f32, f32),
-    col: [u8; 3],
-    alpha: f32,
-) {
-    let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
-    let max_x = a.0.max(b.0).max(c.0).ceil().min(img.width() as f32 - 1.0) as i32;
-    let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
-    let max_y = a.1.max(b.1).max(c.1).ceil().min(img.height() as f32 - 1.0) as i32;
-
-    let edge = |p0: (f32, f32), p1: (f32, f32), px: f32, py: f32| -> f32 {
-        (px - p0.0) * (p1.1 - p0.1) - (py - p0.1) * (p1.0 - p0.0)
-    };
-    let area = edge(a, b, c.0, c.1);
-    if area.abs() < 1e-4 {
-        return;
-    }
-    let sign = area.signum();
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            if edge(a, b, px, py) * sign >= 0.0
-                && edge(b, c, px, py) * sign >= 0.0
-                && edge(c, a, px, py) * sign >= 0.0
-            {
-                blend_px(img, x, y, col, alpha);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1560,16 +1543,15 @@ mod tests {
         }
         let bbox_w = max_x.saturating_sub(min_x) + 1;
         let bbox_h = max_y.saturating_sub(min_y) + 1;
-        // Adults fill at least 9×15 px of their atlas cell, which Tier 3 draws at 3× before `MODEL_SCALE`.
-        let (min_w, min_h) = ((9.0 * 3.0 * MODEL_SCALE) as u32, (15.0 * 3.0 * MODEL_SCALE) as u32);
+        // Chunky borderless adults are 3×5 texels drawn at 3×3 screen pixels (9×15 px) at Tier 3.
+        let (min_w, min_h) = (9u32, 15u32);
         assert!(bbox_w >= min_w && bbox_h >= min_h, "Tier 3 human must cover at least {min_w}x{min_h} px, got {bbox_w}x{bbox_h}");
-        assert!(distinct_colors.len() >= 6, "Articulated human must render distinct anatomical shades, got {}", distinct_colors.len());
+        assert!(distinct_colors.len() >= 5, "Chunky human must render distinct anatomical shades (hair/skin/tunic/legs), got {}", distinct_colors.len());
 
-        // Verify roof-cutaway interior shows bright interior floor contrast relative to perimeter walls!
-        // (Use `img_without` so Human #0's limbs cannot occlude the hut center pixel.)
+        // Verify 6×6 pixel roof-cutaway (18×18 px at texel=3) shows bright floor contrast vs walls!
         let (hx, hy) = cam_t3.world_to_px(h_pos.x_m + 3.0, h_pos.y_m, sim.region.patch_size_m, 256, 256);
-        let floor_px = img_without.get_pixel(hx as u32, hy as u32).0;
-        let wall_px = img_without.get_pixel((hx - 27.0 * MODEL_SCALE).clamp(0.0, 255.0) as u32, (hy - 27.0 * MODEL_SCALE).clamp(0.0, 255.0) as u32).0;
+        let floor_px = img_without.get_pixel(hx.round() as u32, hy.round() as u32).0;
+        let wall_px = img_without.get_pixel((hx.round() - 8.0).clamp(0.0, 255.0) as u32, (hy.round() - 8.0).clamp(0.0, 255.0) as u32).0;
         let floor_luma = u32::from(floor_px[0]) + u32::from(floor_px[1]) + u32::from(floor_px[2]);
         let wall_luma = u32::from(wall_px[0]) + u32::from(wall_px[1]) + u32::from(wall_px[2]);
         assert!(floor_luma > wall_luma + 30, "Cutaway interior floor ({floor_luma}) must contrast clearly against walls ({wall_luma})");
